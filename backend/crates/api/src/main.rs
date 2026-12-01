@@ -78,6 +78,9 @@ async fn async_main() {
     config.apply_docker_secrets();
     shipyard_docker::isolation::init(shipyard_docker::isolation::IsolationSettings::from_config(&config));
 
+    // Before anything can deploy: the engine clears dormancy through this.
+    shipyard_engine::dormancy::set_dynamic_config_dir(config.traefik.dynamic_config_dir.clone());
+
     // ── Security sanity checks ────────────────────────────────────────────────
     // Refuse to boot with default secrets so a misconfigured prod deploy is
     // immediately visible rather than silently exploitable.

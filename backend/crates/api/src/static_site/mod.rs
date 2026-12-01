@@ -410,8 +410,7 @@ async fn upload_static(
             state.db.clone(),
             Arc::clone(&state.registry_storage),
         ))
-        .with_registry_hostname(state.config.registry.hostname.clone())
-        .with_dynamic_config_dir(state.config.traefik.dynamic_config_dir.clone());
+        .with_registry_hostname(state.config.registry.hostname.clone());
         tokio::spawn(async move {
             if let Err(e) = engine.deploy(deployment_id, service_id, &triggered_by, "upload").await {
                 tracing::error!(deployment_id = %deployment_id, "Upload deployment error: {e}");

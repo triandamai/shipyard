@@ -420,8 +420,7 @@ async fn claim_service_transfer(
                     db.clone(),
                     registry_storage,
                 ))
-                .with_registry_hostname(config.registry.hostname.clone())
-                .with_dynamic_config_dir(config.traefik.dynamic_config_dir.clone());
+                .with_registry_hostname(config.registry.hostname.clone());
 
                 let _ = engine.deploy(deployment_id, service_id, &triggered_by, &source_ref).await;
             }

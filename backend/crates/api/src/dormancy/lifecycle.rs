@@ -9,10 +9,6 @@
 //! `dormant_at`. `projects.dormant_at` is the only source of truth; services
 //! just carry `status = 'stopped'` while dormant.
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
-
 use chrono::{DateTime, Utc};
 use shipyard_common::error::{AppError, AppResult};
 use shipyard_common::types::MqttPayload;
@@ -20,104 +16,25 @@ use shipyard_db::events::{self, Scope};
 use uuid::Uuid;
 
 use super::traefik::{remove_dormant_route, write_dormant_route};
-use crate::compose::{compose_running, compose_start, compose_stop};
+use shipyard_engine::dormancy::WakeCore;
+use crate::compose::compose_stop;
 use crate::AppState;
-
-/// How long a wake waits for the services to run before dropping the page anyway.
-const READY_TIMEOUT: Duration = Duration::from_secs(60);
-const READY_POLL: Duration = Duration::from_secs(2);
 
 // ─── In-process guard ────────────────────────────────────────────────────────
 
-/// What an in-flight claim is doing; `env_state` reports only wakes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
-    Sleep,
-    Wake,
-}
-
-/// Environments with a sleep or wake running in this process. One per env at
-/// a time, so the sweeper and a wake never overlap.
-static IN_FLIGHT: LazyLock<Mutex<HashMap<Uuid, Op>>> = LazyLock::new(Default::default);
-
-fn in_flight() -> std::sync::MutexGuard<'static, HashMap<Uuid, Op>> {
-    // A panic while holding the lock can't corrupt a set of ids.
-    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Holds an environment's claim; releasing on drop means a panic or an early
-/// return can't leave the id stuck.
-pub struct Guard(Uuid);
-
-impl Drop for Guard {
-    fn drop(&mut self) {
-        in_flight().remove(&self.0);
-    }
-}
-
-fn claim(id: Uuid, op: Op) -> Option<Guard> {
-    let mut map = in_flight();
-    if map.contains_key(&id) {
-        return None;
-    }
-    map.insert(id, op);
-    Some(Guard(id))
-}
+use shipyard_engine::dormancy::{
+    claim, is_waking, start_order, stop_order, to_svc, Guard, Op, Svc, SvcRow, SERVICE_COLUMNS,
+};
 
 /// `"waking"` while a wake runs in this process, else `"dormant"` or `"running"`.
 pub fn env_state(dormant_at: Option<DateTime<Utc>>, project_id: Uuid) -> &'static str {
-    if in_flight().get(&project_id) == Some(&Op::Wake) {
+    if is_waking(project_id) {
         "waking"
     } else if dormant_at.is_some() {
         "dormant"
     } else {
         "running"
     }
-}
-
-// ─── Services ────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Svc {
-    id: Uuid,
-    kind: String,
-    directory_path: String,
-    /// Replicas to restore on wake (`replicas` when sleeping).
-    replicas: i32,
-    /// A child of another service (compose); controlled through its parent.
-    child: bool,
-    /// Has at least one domain.
-    routed: bool,
-}
-
-impl Svc {
-    /// 0 = routed, 1 = other app services, 2 = databases.
-    fn tier(&self) -> u8 {
-        if self.kind == "database" {
-            2
-        } else if self.routed {
-            0
-        } else {
-            1
-        }
-    }
-}
-
-/// Routed services first (visitors stop reaching the app before its
-/// dependencies go), then the others, then databases.
-fn stop_order(services: &mut [Svc]) {
-    services.sort_by_key(|s| s.tier());
-}
-
-/// The reverse: databases first, routed services last.
-fn start_order(services: &mut [Svc]) {
-    services.sort_by_key(|s| std::cmp::Reverse(s.tier()));
-}
-
-type SvcRow = (Uuid, String, String, i32, bool, bool);
-
-fn to_svc((id, kind, directory_path, replicas, child, routed): SvcRow) -> Svc {
-    Svc { id, kind, directory_path, replicas, child, routed }
 }
 
 fn swarm_name(state: &AppState, service_id: Uuid) -> String {
@@ -138,61 +55,8 @@ async fn stop_one(state: &AppState, s: &Svc) -> Result<(), String> {
 }
 
 async fn start_one(state: &AppState, s: &Svc) -> Result<(), String> {
-    let replicas = s.replicas.max(1) as u64;
-    if s.kind == "docker_compose" {
-        compose_start(&s.directory_path, s.id).await
-    } else if s.child {
-        let _ = state.docker.scale_service(&swarm_name(state, s.id), replicas).await;
-        Ok(())
-    } else {
-        state
-            .docker
-            .scale_service(&swarm_name(state, s.id), replicas)
-            .await
-            .map_err(|e| e.to_string())
-    }
+    shipyard_engine::dormancy::start_one(&*state.docker, &state.config.docker.label_prefix, s).await
 }
-
-async fn is_running(state: &AppState, s: &Svc) -> bool {
-    if s.kind == "docker_compose" {
-        compose_running(&s.directory_path).await
-    } else if s.child {
-        true
-    } else {
-        state
-            .docker
-            .list_tasks(&swarm_name(state, s.id))
-            .await
-            .map(|tasks| tasks.iter().any(|t| t.desired_state == "running" && t.status == "running"))
-            .unwrap_or(false)
-    }
-}
-
-/// Polls until every service runs or [`READY_TIMEOUT`] passes. True if all run.
-async fn wait_running(state: &AppState, services: &[Svc]) -> bool {
-    let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
-    let mut pending: Vec<&Svc> = services.iter().collect();
-    loop {
-        let mut still = Vec::new();
-        for s in pending {
-            if !is_running(state, s).await {
-                still.push(s);
-            }
-        }
-        pending = still;
-        if pending.is_empty() {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(READY_POLL).await;
-    }
-}
-
-const SERVICE_COLUMNS: &str = "s.id, s.type::text, COALESCE(s.directory_path, ''), {replicas},
-       s.service_parent_id IS NOT NULL,
-       EXISTS (SELECT 1 FROM domains d WHERE d.service_id = s.id)";
 
 fn db_err(e: sqlx::Error) -> AppError {
     AppError::Database(e.to_string())
@@ -452,78 +316,21 @@ pub fn spawn_wake(state: AppState, project_id: Uuid) -> WakeOutcome {
     WakeOutcome::Woken
 }
 
-async fn wake_claimed(state: &AppState, project_id: Uuid, _guard: Guard) -> AppResult<WakeOutcome> {
-    let row: Option<(Uuid, Option<DateTime<Utc>>)> =
-        sqlx::query_as("SELECT org_id, dormant_at FROM projects WHERE id = $1")
-            .bind(project_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(db_err)?;
-    let Some((org_id, dormant_at)) = row else {
-        return Err(AppError::NotFound(format!("project {project_id} not found")));
-    };
-    if dormant_at.is_none() {
-        // Self-heal a file left behind by an earlier wake whose route removal
-        // failed after dormancy was cleared.
-        remove_dormant_route(state, project_id).await;
+async fn wake_claimed(state: &AppState, project_id: Uuid, guard: Guard) -> AppResult<WakeOutcome> {
+    let core = shipyard_engine::dormancy::wake_core(
+        &state.db,
+        &*state.docker,
+        &state.config.docker.label_prefix,
+        project_id,
+        &guard,
+    )
+    .await?;
+    let WakeCore::Woken { org_id, woken_at, service_ids } = core else {
         return Ok(WakeOutcome::AlreadyAwake);
-    }
+    };
 
-    let rows: Vec<SvcRow> = sqlx::query_as(&format!(
-        "SELECT {} FROM services s
-          WHERE s.project_id = $1 AND s.replicas_before_dormant IS NOT NULL",
-        SERVICE_COLUMNS.replace("{replicas}", "s.replicas_before_dormant")
-    ))
-    .bind(project_id)
-    .fetch_all(&state.db)
-    .await
-    .map_err(db_err)?;
-    let mut services: Vec<Svc> = rows.into_iter().map(to_svc).collect();
-    start_order(&mut services);
-
-    for s in &services {
-        if let Err(e) = start_one(state, s).await {
-            tracing::error!(%project_id, service_id = %s.id, "dormancy: starting service failed: {e}");
-        }
-    }
-    if !wait_running(state, &services).await {
-        // The app's own 502 is more honest than "sleeping" from here on.
-        tracing::warn!(%project_id, "dormancy: services not all running after {}s, removing the page anyway", READY_TIMEOUT.as_secs());
-    }
-
-    let mut tx = state.db.begin().await.map_err(db_err)?;
-    sqlx::query(
-        "UPDATE services
-            SET status = 'running', replicas = GREATEST(replicas_before_dormant, 1),
-                replicas_before_dormant = NULL, updated_at = NOW()
-          WHERE project_id = $1 AND replicas_before_dormant IS NOT NULL",
-    )
-    .bind(project_id)
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    let woken_at: DateTime<Utc> = sqlx::query_scalar(
-        "UPDATE projects SET dormant_at = NULL, woken_at = NOW() WHERE id = $1 RETURNING woken_at",
-    )
-    .bind(project_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    tx.commit().await.map_err(db_err)?;
-
-    // Clear dormancy before dropping the page: if the DB write fails the page
-    // stays up and the env stays "dormant" (consistent, retryable); if the
-    // removal fails after it, a retried wake is AlreadyAwake and self-heals.
-    if !remove_dormant_route(state, project_id).await {
-        tracing::error!(%project_id, "dormancy: dormant page left in front of running app {project_id}");
-        return Err(AppError::Internal(format!(
-            "could not remove the dormant route for project {project_id}; retry the wake to remove it"
-        )));
-    }
-
-    tracing::info!(%project_id, services = services.len(), "dormancy: environment woken");
-    let ids: Vec<Uuid> = services.iter().map(|s| s.id).collect();
-    audit(state, "env.woken", project_id, serde_json::json!({ "services": ids })).await;
+    tracing::info!(%project_id, services = service_ids.len(), "dormancy: environment woken");
+    audit(state, "env.woken", project_id, serde_json::json!({ "services": service_ids })).await;
     if let Some((org, app, env)) = integration_app(state, project_id).await {
         events::emit(
             &state.db,
@@ -542,26 +349,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn guard_rejects_second_claim() {
-        let id = Uuid::now_v7();
-        let first = claim(id, Op::Sleep).expect("first claim");
-        assert!(claim(id, Op::Wake).is_none(), "second claim must fail");
-        drop(first);
-        assert!(claim(id, Op::Wake).is_some(), "claim after release succeeds");
-    }
-
-    #[test]
-    fn guard_releases_on_panic() {
-        let id = Uuid::now_v7();
-        let r = std::panic::catch_unwind(|| {
-            let _g = claim(id, Op::Sleep).unwrap();
-            panic!("boom");
-        });
-        assert!(r.is_err());
-        assert!(claim(id, Op::Sleep).is_some());
-    }
-
-    #[test]
     fn env_state_reports_waking_only_for_wakes() {
         let id = Uuid::now_v7();
         let now = Some(Utc::now());
@@ -573,32 +360,5 @@ mod tests {
         }
         let _g = claim(id, Op::Wake).unwrap();
         assert_eq!(env_state(now, id), "waking");
-    }
-
-    fn svc(kind: &str, routed: bool) -> Svc {
-        Svc {
-            id: Uuid::now_v7(),
-            kind: kind.into(),
-            directory_path: String::new(),
-            replicas: 1,
-            child: false,
-            routed,
-        }
-    }
-
-    #[test]
-    fn stops_routed_first_and_databases_last() {
-        let mut v = vec![svc("database", false), svc("docker", false), svc("git", true)];
-        stop_order(&mut v);
-        let kinds: Vec<(&str, bool)> = v.iter().map(|s| (s.kind.as_str(), s.routed)).collect();
-        assert_eq!(kinds, [("git", true), ("docker", false), ("database", false)]);
-    }
-
-    #[test]
-    fn starts_databases_first_and_routed_last() {
-        let mut v = vec![svc("git", true), svc("database", false), svc("docker", false)];
-        start_order(&mut v);
-        let kinds: Vec<(&str, bool)> = v.iter().map(|s| (s.kind.as_str(), s.routed)).collect();
-        assert_eq!(kinds, [("database", false), ("docker", false), ("git", true)]);
     }
 }

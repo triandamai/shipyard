@@ -4,7 +4,13 @@
 //! dormancy when it deploys into a sleeping environment. The engine crate can't
 //! depend on the API crate, so the pieces both sides need live here.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 use shipyard_common::error::{AppError, AppResult};
+use shipyard_docker::engine::DockerEngine;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -28,24 +34,345 @@ pub async fn remove_dormant_file(dynamic_config_dir: &str, project_id: Uuid) -> 
     }
 }
 
-/// Clears a project's dormancy after a deploy (or teardown): DB first
-/// (`dormant_at = NULL, woken_at = NOW()`, only if it was dormant, so a deploy
-/// into an awake environment is a cheap no-op), then the dormant file. A file
-/// that can't be removed is logged; the wake path's self-heal retries it.
-pub async fn clear_dormancy(db: &PgPool, dynamic_dir: Option<&str>, project_id: Uuid) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE projects SET dormant_at = NULL, woken_at = NOW() WHERE id = $1 AND dormant_at IS NOT NULL",
-    )
-    .bind(project_id)
-    .execute(db)
-    .await
-    .map_err(|e| AppError::Database(e.to_string()))?;
-    if let Some(dir) = dynamic_dir {
-        if let Err(e) = remove_dormant_file(dir, project_id).await {
-            tracing::error!(%project_id, "dormancy: removing dormant file failed: {e}");
+// ─── Process-wide Traefik dir ────────────────────────────────────────────────
+
+static DYNAMIC_CONFIG_DIR: OnceLock<Option<String>> = OnceLock::new();
+
+/// Sets the Traefik file-provider directory once, at API startup, before
+/// anything deploys. Later calls are ignored.
+pub fn set_dynamic_config_dir(dir: Option<String>) {
+    let _ = DYNAMIC_CONFIG_DIR.set(dir);
+}
+
+/// The directory set by [`set_dynamic_config_dir`], if any.
+pub fn dynamic_config_dir() -> Option<&'static str> {
+    DYNAMIC_CONFIG_DIR.get().and_then(|d| d.as_deref())
+}
+
+// ─── In-process guard ────────────────────────────────────────────────────────
+
+/// What an in-flight claim is doing; only wakes are reported as "waking".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Sleep,
+    Wake,
+}
+
+/// Environments with a sleep or wake running in this process. One per env at
+/// a time, so the sweeper, a wake and a deploy never overlap.
+static IN_FLIGHT: LazyLock<Mutex<HashMap<Uuid, Op>>> = LazyLock::new(Default::default);
+
+fn in_flight() -> std::sync::MutexGuard<'static, HashMap<Uuid, Op>> {
+    // A panic while holding the lock can't corrupt a set of ids.
+    IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Holds an environment's claim; releasing on drop means a panic or an early
+/// return can't leave the id stuck.
+pub struct Guard(Uuid);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        in_flight().remove(&self.0);
+    }
+}
+
+/// Claims `id` for `op`, or `None` if a sleep or wake already holds it.
+pub fn claim(id: Uuid, op: Op) -> Option<Guard> {
+    let mut map = in_flight();
+    if map.contains_key(&id) {
+        return None;
+    }
+    map.insert(id, op);
+    Some(Guard(id))
+}
+
+/// True while a wake runs for `id` in this process.
+pub fn is_waking(id: Uuid) -> bool {
+    in_flight().get(&id) == Some(&Op::Wake)
+}
+
+// ─── Services ────────────────────────────────────────────────────────────────
+
+/// A service of a dormant (or sleeping) environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Svc {
+    pub id: Uuid,
+    pub kind: String,
+    pub directory_path: String,
+    /// Replicas to restore on wake (`replicas` when sleeping).
+    pub replicas: i32,
+    /// A child of another service (compose); controlled through its parent.
+    pub child: bool,
+    /// Has at least one domain.
+    pub routed: bool,
+}
+
+impl Svc {
+    /// 0 = routed, 1 = other app services, 2 = databases.
+    pub fn tier(&self) -> u8 {
+        if self.kind == "database" {
+            2
+        } else if self.routed {
+            0
+        } else {
+            1
         }
     }
-    Ok(())
+}
+
+/// Routed services first (visitors stop reaching the app before its
+/// dependencies go), then the others, then databases.
+pub fn stop_order(services: &mut [Svc]) {
+    services.sort_by_key(|s| s.tier());
+}
+
+/// The reverse: databases first, routed services last.
+pub fn start_order(services: &mut [Svc]) {
+    services.sort_by_key(|s| std::cmp::Reverse(s.tier()));
+}
+
+pub type SvcRow = (Uuid, String, String, i32, bool, bool);
+
+pub fn to_svc((id, kind, directory_path, replicas, child, routed): SvcRow) -> Svc {
+    Svc { id, kind, directory_path, replicas, child, routed }
+}
+
+/// Column list for `SELECT ... FROM services s`; `{replicas}` is the replicas expression.
+pub const SERVICE_COLUMNS: &str = "s.id, s.type::text, COALESCE(s.directory_path, ''), {replicas},
+       s.service_parent_id IS NOT NULL,
+       EXISTS (SELECT 1 FROM domains d WHERE d.service_id = s.id)";
+
+fn swarm_name(label_prefix: &str, service_id: Uuid) -> String {
+    format!("{label_prefix}-{service_id}")
+}
+
+fn compose_file_in(directory_path: &str) -> Option<String> {
+    ["docker-compose.yml", "docker-compose.yaml", ".shipyard-compose.yml", "compose.yml", "compose.yaml"]
+        .iter()
+        .map(|f| format!("{directory_path}/{f}"))
+        .find(|p| std::path::Path::new(p).exists())
+}
+
+async fn compose_start(directory_path: &str, service_id: Uuid) -> Result<(), String> {
+    let Some(cf) = compose_file_in(directory_path) else {
+        return Err(format!("compose file not found in '{directory_path}'"));
+    };
+    match tokio::process::Command::new("docker")
+        .args(["compose", "-f", &cf, "start"])
+        .current_dir(directory_path)
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            tracing::info!(%service_id, "docker compose start succeeded");
+            Ok(())
+        }
+        Ok(out) => Err(format!("docker compose start: {}", String::from_utf8_lossy(&out.stderr))),
+        Err(e) => Err(format!("docker compose start spawn failed: {e}")),
+    }
+}
+
+async fn compose_running(directory_path: &str) -> bool {
+    let Some(cf) = compose_file_in(directory_path) else { return false };
+    match tokio::process::Command::new("docker")
+        .args(["compose", "-f", &cf, "ps", "--status", "running", "-q"])
+        .current_dir(directory_path)
+        .output()
+        .await
+    {
+        Ok(out) => out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Starts one service, restoring its replicas (at least 1).
+pub async fn start_one(docker: &dyn DockerEngine, label_prefix: &str, s: &Svc) -> Result<(), String> {
+    let replicas = s.replicas.max(1) as u64;
+    if s.kind == "docker_compose" {
+        compose_start(&s.directory_path, s.id).await
+    } else if s.child {
+        // Compose children may not be Swarm services; best effort.
+        let _ = docker.scale_service(&swarm_name(label_prefix, s.id), replicas).await;
+        Ok(())
+    } else {
+        docker.scale_service(&swarm_name(label_prefix, s.id), replicas).await.map_err(|e| e.to_string())
+    }
+}
+
+async fn is_running(docker: &dyn DockerEngine, label_prefix: &str, s: &Svc) -> bool {
+    if s.kind == "docker_compose" {
+        compose_running(&s.directory_path).await
+    } else if s.child {
+        true
+    } else {
+        docker
+            .list_tasks(&swarm_name(label_prefix, s.id))
+            .await
+            .map(|tasks| tasks.iter().any(|t| t.desired_state == "running" && t.status == "running"))
+            .unwrap_or(false)
+    }
+}
+
+/// How long a wake waits for the services to run before dropping the page anyway.
+const READY_TIMEOUT: Duration = Duration::from_secs(60);
+const READY_POLL: Duration = Duration::from_secs(2);
+
+/// Polls until every service runs or [`READY_TIMEOUT`] passes. True if all run.
+async fn wait_running(docker: &dyn DockerEngine, label_prefix: &str, services: &[Svc]) -> bool {
+    let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+    let mut pending: Vec<&Svc> = services.iter().collect();
+    loop {
+        let mut still = Vec::new();
+        for s in pending {
+            if !is_running(docker, label_prefix, s).await {
+                still.push(s);
+            }
+        }
+        pending = still;
+        if pending.is_empty() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(READY_POLL).await;
+    }
+}
+
+// ─── Wake ────────────────────────────────────────────────────────────────────
+
+/// What [`wake_core`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeCore {
+    /// The environment wasn't dormant (a leftover file was removed).
+    AlreadyAwake,
+    Woken { org_id: Uuid, woken_at: DateTime<Utc>, service_ids: Vec<Uuid> },
+}
+
+fn db_err(e: sqlx::Error) -> AppError {
+    AppError::Database(e.to_string())
+}
+
+/// Wakes a dormant environment: starts its services (databases first, routed
+/// last, restoring `replicas_before_dormant`, min 1), waits for them, commits
+/// the DB clear, then removes the dormant file. The caller holds the claim
+/// (`_guard`). Without a configured Traefik dir the file can't be removed, so
+/// a dormant environment is left untouched rather than marked awake.
+pub async fn wake_core(
+    db: &PgPool,
+    docker: &dyn DockerEngine,
+    label_prefix: &str,
+    project_id: Uuid,
+    _guard: &Guard,
+) -> AppResult<WakeCore> {
+    let row: Option<(Uuid, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT org_id, dormant_at FROM projects WHERE id = $1")
+            .bind(project_id)
+            .fetch_optional(db)
+            .await
+            .map_err(db_err)?;
+    let Some((org_id, dormant_at)) = row else {
+        return Err(AppError::NotFound(format!("project {project_id} not found")));
+    };
+    let dir = dynamic_config_dir();
+    if dormant_at.is_none() {
+        // Self-heal a file left behind by an earlier wake whose removal failed
+        // after dormancy was cleared.
+        if let Some(dir) = dir {
+            if let Err(e) = remove_dormant_file(dir, project_id).await {
+                tracing::error!(%project_id, "dormancy: could not remove leftover dormant file: {e}");
+            }
+        }
+        return Ok(WakeCore::AlreadyAwake);
+    }
+    let Some(dir) = dir else {
+        tracing::error!(%project_id, "dormancy: traefik dynamic_config_dir is not set; leaving the environment dormant");
+        return Err(AppError::Internal(
+            "traefik dynamic_config_dir is not configured; cannot remove the dormant page".into(),
+        ));
+    };
+
+    let rows: Vec<SvcRow> = sqlx::query_as(&format!(
+        "SELECT {} FROM services s
+          WHERE s.project_id = $1 AND s.replicas_before_dormant IS NOT NULL",
+        SERVICE_COLUMNS.replace("{replicas}", "s.replicas_before_dormant")
+    ))
+    .bind(project_id)
+    .fetch_all(db)
+    .await
+    .map_err(db_err)?;
+    let mut services: Vec<Svc> = rows.into_iter().map(to_svc).collect();
+    start_order(&mut services);
+
+    for s in &services {
+        if let Err(e) = start_one(docker, label_prefix, s).await {
+            tracing::error!(%project_id, service_id = %s.id, "dormancy: starting service failed: {e}");
+        }
+    }
+    if !wait_running(docker, label_prefix, &services).await {
+        // The app's own 502 is more honest than "sleeping" from here on.
+        tracing::warn!(%project_id, "dormancy: services not all running after {}s, removing the page anyway", READY_TIMEOUT.as_secs());
+    }
+
+    let mut tx = db.begin().await.map_err(db_err)?;
+    sqlx::query(
+        "UPDATE services
+            SET status = 'running', replicas = GREATEST(replicas_before_dormant, 1),
+                replicas_before_dormant = NULL, updated_at = NOW()
+          WHERE project_id = $1 AND replicas_before_dormant IS NOT NULL",
+    )
+    .bind(project_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    let woken_at: DateTime<Utc> = sqlx::query_scalar(
+        "UPDATE projects SET dormant_at = NULL, woken_at = NOW() WHERE id = $1 RETURNING woken_at",
+    )
+    .bind(project_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+
+    // Clear dormancy before dropping the page: if the DB write fails the page
+    // stays up and the env stays "dormant" (consistent, retryable); if the
+    // removal fails after it, a retried wake is AlreadyAwake and self-heals.
+    if let Err(e) = remove_dormant_file(dir, project_id).await {
+        tracing::error!(%project_id, "dormancy: dormant page left in front of running app {project_id}: {e}");
+        return Err(AppError::Internal(format!(
+            "could not remove the dormant route for project {project_id}; retry the wake to remove it"
+        )));
+    }
+    Ok(WakeCore::Woken { org_id, woken_at, service_ids: services.iter().map(|s| s.id).collect() })
+}
+
+/// After a successful deploy or rollback: if the environment is dormant, wake
+/// all of it (not just the redeployed service). Skipped when a sleep or wake
+/// already holds the environment. Failures are logged, never returned: the
+/// deploy itself succeeded.
+pub async fn wake_after_deploy(db: &PgPool, docker: &dyn DockerEngine, label_prefix: &str, project_id: Uuid) {
+    let dormant: Option<bool> = match sqlx::query_scalar("SELECT dormant_at IS NOT NULL FROM projects WHERE id = $1")
+        .bind(project_id)
+        .fetch_optional(db)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(%project_id, "dormancy: checking dormancy after deploy failed: {e}");
+            return;
+        }
+    };
+    if dormant != Some(true) {
+        return;
+    }
+    let Some(guard) = claim(project_id, Op::Wake) else {
+        tracing::info!(%project_id, "dormancy: sleep or wake already running, not waking after deploy");
+        return;
+    };
+    if let Err(e) = wake_core(db, docker, label_prefix, project_id, &guard).await {
+        tracing::error!(%project_id, "dormancy: waking after deploy failed: {e}");
+    }
 }
 
 /// Parses `dormant-<full uuid>.yml` back into the project id; `None` for any
@@ -93,5 +420,57 @@ mod tests {
         assert_eq!(parse_dormant_file_name("efg-0193a1b2.yml"), None);
         assert_eq!(parse_dormant_file_name(&format!("dormant-{id}.yaml")), None);
         assert_eq!(parse_dormant_file_name(&format!("dormant-{}.yml", id.simple())), None);
+    }
+
+    #[test]
+    fn guard_rejects_second_claim() {
+        let id = Uuid::now_v7();
+        let first = claim(id, Op::Sleep).expect("first claim");
+        assert!(claim(id, Op::Wake).is_none(), "second claim must fail");
+        drop(first);
+        assert!(claim(id, Op::Wake).is_some(), "claim after release succeeds");
+    }
+
+    #[test]
+    fn guard_releases_on_panic() {
+        let id = Uuid::now_v7();
+        let r = std::panic::catch_unwind(|| {
+            let _g = claim(id, Op::Sleep).unwrap();
+            panic!("boom");
+        });
+        assert!(r.is_err());
+        assert!(claim(id, Op::Sleep).is_some());
+    }
+
+    #[test]
+    fn is_waking_only_for_wakes() {
+        let id = Uuid::now_v7();
+        assert!(!is_waking(id));
+        {
+            let _g = claim(id, Op::Sleep).unwrap();
+            assert!(!is_waking(id));
+        }
+        let _g = claim(id, Op::Wake).unwrap();
+        assert!(is_waking(id));
+    }
+
+    fn svc(kind: &str, routed: bool) -> Svc {
+        Svc { id: Uuid::now_v7(), kind: kind.into(), directory_path: String::new(), replicas: 1, child: false, routed }
+    }
+
+    #[test]
+    fn stops_routed_first_and_databases_last() {
+        let mut v = vec![svc("database", false), svc("docker", false), svc("git", true)];
+        stop_order(&mut v);
+        let kinds: Vec<(&str, bool)> = v.iter().map(|s| (s.kind.as_str(), s.routed)).collect();
+        assert_eq!(kinds, [("git", true), ("docker", false), ("database", false)]);
+    }
+
+    #[test]
+    fn starts_databases_first_and_routed_last() {
+        let mut v = vec![svc("git", true), svc("database", false), svc("docker", false)];
+        start_order(&mut v);
+        let kinds: Vec<(&str, bool)> = v.iter().map(|s| (s.kind.as_str(), s.routed)).collect();
+        assert_eq!(kinds, [("database", false), ("docker", false), ("git", true)]);
     }
 }

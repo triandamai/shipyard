@@ -174,33 +174,3 @@ async fn sweep_skips_when_heartbeat_stale() {
     put(now - Duration::minutes(5)).await;
     assert!(access_log_healthy(&pool, now).await, "5 min old heartbeat");
 }
-
-#[tokio::test]
-#[ignore = "requires a reachable Postgres database (see TEST_DATABASE_URL)"]
-async fn deploy_success_clears_dormancy() {
-    let pool = pool().await;
-    let e = seed_env(&pool, "free", true).await;
-    sqlx::query("UPDATE projects SET dormant_at = NOW() WHERE id = $1").bind(e.project_id).execute(&pool).await.unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join(shipyard_engine::dormancy::dormant_file_name(e.project_id));
-    std::fs::write(&file, "http: {}\n").unwrap();
-
-    shipyard_engine::dormancy::clear_dormancy(&pool, dir.path().to_str(), e.project_id).await.unwrap();
-
-    assert!(!file.exists());
-    let (dormant, woken): (bool, bool) =
-        sqlx::query_as("SELECT dormant_at IS NOT NULL, woken_at IS NOT NULL FROM projects WHERE id = $1")
-            .bind(e.project_id).fetch_one(&pool).await.unwrap();
-    assert!(!dormant && woken);
-}
-
-#[tokio::test]
-#[ignore = "requires a reachable Postgres database (see TEST_DATABASE_URL)"]
-async fn clear_dormancy_on_an_awake_env_leaves_woken_at_alone() {
-    let pool = pool().await;
-    let e = seed_env(&pool, "free", false).await;
-    shipyard_engine::dormancy::clear_dormancy(&pool, None, e.project_id).await.unwrap();
-    let woken: bool = sqlx::query_scalar("SELECT woken_at IS NOT NULL FROM projects WHERE id = $1")
-        .bind(e.project_id).fetch_one(&pool).await.unwrap();
-    assert!(!woken);
-}

@@ -146,8 +146,7 @@ async fn trigger_deploy(
         state.config.docker.port_proxy,
         state.config.data_dir.clone(),
         state.config.static_server.retention_versions,
-    )
-    .with_dynamic_config_dir(state.config.traefik.dynamic_config_dir.clone());
+    );
 
     let source_ref = body.source_ref.clone();
     tokio::spawn(async move {

@@ -300,6 +300,19 @@ pub async fn dir_size_bytes(path: &Path) -> i64 {
 
 /// Verifies whether an orphan path is safe to delete.
 /// Prevents deleting root directories or path-traversal escapes.
+/// True for `<dynamic_dir>/dormant-<uuid>.yml` exactly: the one file shape the
+/// orphan scan reports from the Traefik dir, which lies outside the data dirs
+/// [`is_safe_to_delete`] allows.
+pub fn is_dormant_file_path(path_str: &str, dynamic_dir: Option<&str>) -> bool {
+    let Some(dir) = dynamic_dir else { return false };
+    let path = Path::new(path_str);
+    path.parent() == Some(Path::new(dir))
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| shipyard_engine::dormancy::parse_dormant_file_name(n).is_some())
+}
+
 pub fn is_safe_to_delete(path_str: &str, data_dir: &str) -> bool {
     if path_str.starts_with("docker:") {
         let vol_name = path_str.trim_start_matches("docker:");
@@ -1601,7 +1614,9 @@ pub async fn delete_orphan(
         None => return Err(AppError::NotFound(format!("Orphan {orphan_id} not found"))),
     };
 
-    if !is_safe_to_delete(&path, data_dir) {
+    if !is_safe_to_delete(&path, data_dir)
+        && !is_dormant_file_path(&path, shipyard_engine::dormancy::dynamic_config_dir())
+    {
         return Err(AppError::Validation(format!(
             "Path '{path}' is not safe to delete"
         )));
@@ -1658,6 +1673,19 @@ pub async fn delete_orphan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dormant_file_path_predicate() {
+        let id = Uuid::now_v7();
+        let name = shipyard_engine::dormancy::dormant_file_name(id);
+        let dir = "/etc/traefik/dynamic";
+        assert!(is_dormant_file_path(&format!("{dir}/{name}"), Some(dir)));
+        assert!(!is_dormant_file_path(&format!("{dir}/{name}"), None));
+        assert!(!is_dormant_file_path(&format!("{dir}/other.yml"), Some(dir)));
+        assert!(!is_dormant_file_path(&format!("{dir}/sub/{name}"), Some(dir)));
+        assert!(!is_dormant_file_path(&format!("/etc/{name}"), Some(dir)));
+        assert!(!is_dormant_file_path(&format!("{dir}/../{name}"), Some(dir)));
+    }
 
     #[test]
     fn orphaned_dormant_files_matches_full_ids_only() {
