@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn file_name_is_derived_from_the_project_id() {
-        assert_eq!(dormant_file_name(id()), "dormant-0193a1b2.yml");
+        assert_eq!(dormant_file_name(id()), "dormant-0193a1b2-c3d4-7e5f-8071-8293a4b5c6d7.yml");
     }
 
     #[test]
