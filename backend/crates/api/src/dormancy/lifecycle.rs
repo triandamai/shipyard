@@ -17,7 +17,6 @@ use uuid::Uuid;
 
 use super::traefik::{remove_dormant_route, write_dormant_route};
 use shipyard_engine::dormancy::WakeCore;
-use crate::compose::compose_stop;
 use crate::AppState;
 
 // ─── In-process guard ────────────────────────────────────────────────────────
@@ -37,29 +36,17 @@ pub fn env_state(dormant_at: Option<DateTime<Utc>>, project_id: Uuid) -> &'stati
     }
 }
 
-fn swarm_name(state: &AppState, service_id: Uuid) -> String {
-    format!("{}-{}", state.config.docker.label_prefix, service_id)
-}
-
 /// The Docker engine for a service's node (dedicated nodes), else the local one.
 async fn docker_of(state: &AppState, service_id: Uuid) -> std::sync::Arc<dyn shipyard_docker::engine::DockerEngine> {
     shipyard_engine::docker_for_service(&state.db, std::sync::Arc::clone(&state.docker), service_id).await
 }
 
 async fn stop_one(state: &AppState, s: &Svc) -> Result<(), String> {
-    if s.kind == "docker_compose" {
-        compose_stop(&s.directory_path, s.id).await
-    } else if s.child {
-        // Compose children may not be Swarm services; the parent's `compose
-        // stop` is what stops them (same best-effort as the stop endpoint).
-        let _ = docker_of(state, s.id).await.scale_service(&swarm_name(state, s.id), 0).await;
-        Ok(())
-    } else {
-        docker_of(state, s.id).await.scale_service(&swarm_name(state, s.id), 0).await.map_err(|e| e.to_string())
-    }
+    let d = docker_of(state, s.id).await;
+    shipyard_engine::dormancy::stop_one(d.as_ref(), &state.config.docker.label_prefix, s).await
 }
 
-async fn start_one(state: &AppState, s: &Svc) -> Result<(), String> {
+pub(super) async fn start_one(state: &AppState, s: &Svc) -> Result<(), String> {
     let d = docker_of(state, s.id).await;
     shipyard_engine::dormancy::start_one(d.as_ref(), &state.config.docker.label_prefix, s).await
 }

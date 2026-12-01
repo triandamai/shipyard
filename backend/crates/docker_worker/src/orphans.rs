@@ -197,7 +197,29 @@ pub async fn referenced_service_images(db: &PgPool) -> AppResult<std::collection
     .fetch_all(db)
     .await
     .map_err(|e| AppError::Internal(format!("load referenced service images failed: {e}")))?;
-    Ok(rows.into_iter().collect())
+    let mut keep: std::collections::HashSet<String> = rows.into_iter().collect();
+
+    // Compose services keep no image in `services.image`; their stopped
+    // containers protect the images only until someone prunes containers. Read
+    // each compose service's file (the one a wake uses) for its image refs.
+    // An unreadable file can't be resolved and is logged, not fatal.
+    let dirs = sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT directory_path FROM services
+          WHERE type::text = 'docker_compose' AND directory_path IS NOT NULL AND directory_path <> ''",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(|e| AppError::Internal(format!("load compose service directories failed: {e}")))?;
+    for dir in dirs {
+        let Some(file) = shipyard_engine::dormancy::compose_wake_file(&dir, |p| Path::new(p).exists()) else {
+            continue;
+        };
+        match tokio::fs::read_to_string(&file).await {
+            Ok(yaml) => keep.extend(shipyard_engine::dormancy::compose_image_refs(&yaml, &dir)),
+            Err(e) => warn!("image prune keep set: cannot read {file}: {e}"),
+        }
+    }
+    Ok(keep)
 }
 
 /// Load the keep set, then prune unused images except those. Skips (errors) if the keep set can't be loaded.

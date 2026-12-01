@@ -153,30 +153,53 @@ fn swarm_name(label_prefix: &str, service_id: Uuid) -> String {
     format!("{label_prefix}-{service_id}")
 }
 
-fn compose_file_in(directory_path: &str) -> Option<String> {
-    ["docker-compose.yml", "docker-compose.yaml", ".shipyard-compose.yml", "compose.yml", "compose.yaml"]
+/// Compose file names in the order a wake looks for them. The engine deploys
+/// `.shipyard-compose.yml` when it had to rewrite the user's file (networks,
+/// isolation), so it comes first: `up` with the original file would recreate
+/// the containers without those changes.
+const COMPOSE_FILES: [&str; 5] =
+    [".shipyard-compose.yml", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"];
+
+/// The compose file a wake (or the image-prune keep set) uses in
+/// `directory_path`; `exists` is the filesystem check, injectable for tests.
+pub fn compose_wake_file(directory_path: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+    COMPOSE_FILES
         .iter()
         .map(|f| format!("{directory_path}/{f}"))
-        .find(|p| std::path::Path::new(p).exists())
+        .find(|p| exists(p))
 }
 
-async fn compose_start(directory_path: &str, service_id: Uuid) -> Result<(), String> {
+fn compose_file_in(directory_path: &str) -> Option<String> {
+    compose_wake_file(directory_path, |p| std::path::Path::new(p).exists())
+}
+
+async fn compose_cmd(directory_path: &str, service_id: Uuid, args: &[&str]) -> Result<(), String> {
     let Some(cf) = compose_file_in(directory_path) else {
         return Err(format!("compose file not found in '{directory_path}'"));
     };
-    match tokio::process::Command::new("docker")
-        .args(["compose", "-f", &cf, "start"])
-        .current_dir(directory_path)
-        .output()
-        .await
-    {
+    let mut full = vec!["compose", "-f", cf.as_str()];
+    full.extend_from_slice(args);
+    let what = args.join(" ");
+    match tokio::process::Command::new("docker").args(&full).current_dir(directory_path).output().await {
         Ok(out) if out.status.success() => {
-            tracing::info!(%service_id, "docker compose start succeeded");
+            tracing::info!(%service_id, "docker compose {what} succeeded");
             Ok(())
         }
-        Ok(out) => Err(format!("docker compose start: {}", String::from_utf8_lossy(&out.stderr))),
-        Err(e) => Err(format!("docker compose start spawn failed: {e}")),
+        Ok(out) => Err(format!("docker compose {what}: {}", String::from_utf8_lossy(&out.stderr))),
+        Err(e) => Err(format!("docker compose {what} spawn failed: {e}")),
     }
+}
+
+/// `up -d` rather than `start`: it recreates containers that were removed
+/// while the app slept (e.g. an admin container prune), from the images the
+/// prune keeps. Same flags as the engine's compose deploy; no `--build`, so
+/// existing images are reused (compose only builds an image that is missing).
+async fn compose_up(directory_path: &str, service_id: Uuid) -> Result<(), String> {
+    compose_cmd(directory_path, service_id, &["up", "-d", "--remove-orphans"]).await
+}
+
+async fn compose_stop(directory_path: &str, service_id: Uuid) -> Result<(), String> {
+    compose_cmd(directory_path, service_id, &["stop"]).await
 }
 
 async fn compose_running(directory_path: &str) -> bool {
@@ -196,7 +219,7 @@ async fn compose_running(directory_path: &str) -> bool {
 pub async fn start_one(docker: &dyn DockerEngine, label_prefix: &str, s: &Svc) -> Result<(), String> {
     let replicas = s.replicas.max(1) as u64;
     if s.kind == "docker_compose" {
-        compose_start(&s.directory_path, s.id).await
+        compose_up(&s.directory_path, s.id).await
     } else if s.child {
         // Compose children may not be Swarm services; best effort.
         let _ = docker.scale_service(&swarm_name(label_prefix, s.id), replicas).await;
@@ -204,6 +227,61 @@ pub async fn start_one(docker: &dyn DockerEngine, label_prefix: &str, s: &Svc) -
     } else {
         docker.scale_service(&swarm_name(label_prefix, s.id), replicas).await.map_err(|e| e.to_string())
     }
+}
+
+/// Stops one service (`compose stop`, or scales its Swarm service to 0).
+pub async fn stop_one(docker: &dyn DockerEngine, label_prefix: &str, s: &Svc) -> Result<(), String> {
+    if s.kind == "docker_compose" {
+        compose_stop(&s.directory_path, s.id).await
+    } else if s.child {
+        // Compose children may not be Swarm services; the parent's `compose
+        // stop` is what stops them (same best-effort as the stop endpoint).
+        let _ = docker.scale_service(&swarm_name(label_prefix, s.id), 0).await;
+        Ok(())
+    } else {
+        docker.scale_service(&swarm_name(label_prefix, s.id), 0).await.map_err(|e| e.to_string())
+    }
+}
+
+/// True when a service that has a domain failed to start: the wake must not
+/// drop the sleeping page in front of an app that can't answer.
+pub fn routed_start_failed(services: &[Svc], failed: &[Uuid]) -> bool {
+    services.iter().any(|s| s.routed && failed.contains(&s.id))
+}
+
+/// Image refs a compose project uses, read from its compose file: each
+/// service's `image:`, and for `build:`-only services the name compose gives
+/// the built image (`<project>-<service>`, v1's `<project>_<service>` too).
+/// The project name is the top-level `name:` or, as compose derives it, the
+/// directory's base name lowercased with anything but `[a-z0-9_-]` dropped.
+///
+/// The image prune keeps these, so a dormant compose app whose stopped
+/// containers were pruned can still be recreated on wake.
+pub fn compose_image_refs(yaml: &str, directory_path: &str) -> Vec<String> {
+    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else { return vec![] };
+    let project = doc
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let base = directory_path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+            base.to_ascii_lowercase()
+                .chars()
+                .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-')
+                .collect()
+        });
+    let Some(services) = doc.get("services").and_then(|v| v.as_mapping()) else { return vec![] };
+    let mut out = Vec::new();
+    for (name, svc) in services {
+        let Some(name) = name.as_str() else { continue };
+        if let Some(image) = svc.get("image").and_then(|v| v.as_str()) {
+            out.push(image.to_string());
+        } else if svc.get("build").is_some() && !project.is_empty() {
+            out.push(format!("{project}-{name}"));
+            out.push(format!("{project}_{name}"));
+        }
+    }
+    out
 }
 
 async fn is_running(docker: &dyn DockerEngine, label_prefix: &str, s: &Svc) -> bool {
@@ -262,7 +340,10 @@ fn db_err(e: sqlx::Error) -> AppError {
 
 /// Wakes a dormant environment: starts its services (databases first, routed
 /// last, restoring `replicas_before_dormant`, min 1), waits for them, commits
-/// the DB clear, then removes the dormant file. The caller holds the claim
+/// the DB clear, then removes the dormant file. If a routed service fails to
+/// start, everything is stopped again and the environment stays dormant
+/// behind its page (an error is returned); another service that fails is
+/// recorded as stopped and the wake goes on. The caller holds the claim
 /// (`_guard`). Without a configured Traefik dir the file can't be removed, so
 /// a dormant environment is left untouched rather than marked awake.
 pub async fn wake_core(
@@ -317,12 +398,31 @@ pub async fn wake_core(
         let d = crate::docker_for_service(db, Arc::clone(&base), s.id).await;
         placed.push((s, d));
     }
+    let mut failed: Vec<Uuid> = Vec::new();
     for (s, d) in &placed {
         if let Err(e) = start_one(d.as_ref(), label_prefix, s).await {
             tracing::error!(%project_id, service_id = %s.id, "dormancy: starting service failed: {e}");
+            failed.push(s.id);
         }
     }
-    if !wait_running(label_prefix, &placed).await {
+    let svcs: Vec<Svc> = placed.iter().map(|(s, _)| s.clone()).collect();
+    if routed_start_failed(&svcs, &failed) {
+        // Back to a consistent sleep: the page stays, `dormant_at` stays, and
+        // what did start is stopped again (never running behind the page).
+        let mut back: Vec<&(Svc, Arc<dyn DockerEngine>)> = placed.iter().collect();
+        back.sort_by_key(|(s, _)| s.tier());
+        for (s, d) in back {
+            if let Err(e) = stop_one(d.as_ref(), label_prefix, s).await {
+                tracing::error!(%project_id, service_id = %s.id, "dormancy: re-stopping after failed wake: {e}");
+            }
+        }
+        return Err(AppError::Docker(format!(
+            "could not start routed service(s) {failed:?} of project {project_id}; it stays asleep"
+        )));
+    }
+    let started: Vec<(Svc, Arc<dyn DockerEngine>)> =
+        placed.iter().filter(|(s, _)| !failed.contains(&s.id)).cloned().collect();
+    if !wait_running(label_prefix, &started).await {
         // The app's own 502 is more honest than "sleeping" from here on.
         tracing::warn!(%project_id, "dormancy: services not all running after {}s, removing the page anyway", READY_TIMEOUT.as_secs());
     }
@@ -332,9 +432,21 @@ pub async fn wake_core(
         "UPDATE services
             SET status = 'running', replicas = GREATEST(replicas_before_dormant, 1),
                 replicas_before_dormant = NULL, updated_at = NOW()
-          WHERE project_id = $1 AND replicas_before_dormant IS NOT NULL",
+          WHERE project_id = $1 AND replicas_before_dormant IS NOT NULL AND NOT (id = ANY($2))",
     )
     .bind(project_id)
+    .bind(&failed)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    // A non-routed service that wouldn't start is recorded as stopped, not
+    // running; the rest of the app wakes without it.
+    sqlx::query(
+        "UPDATE services
+            SET status = 'stopped', replicas = 0, replicas_before_dormant = NULL, updated_at = NOW()
+          WHERE id = ANY($1)",
+    )
+    .bind(&failed)
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
@@ -604,6 +716,47 @@ mod tests {
 
     fn svc(kind: &str, routed: bool) -> Svc {
         Svc { id: Uuid::now_v7(), kind: kind.into(), directory_path: String::new(), replicas: 1, child: false, routed }
+    }
+
+    #[test]
+    fn compose_wake_prefers_the_engines_rewritten_file() {
+        let all = |_: &str| true;
+        assert_eq!(compose_wake_file("/d", all).as_deref(), Some("/d/.shipyard-compose.yml"));
+        let only_original = |p: &str| p == "/d/docker-compose.yml";
+        assert_eq!(compose_wake_file("/d", only_original).as_deref(), Some("/d/docker-compose.yml"));
+        let only_short = |p: &str| p == "/d/compose.yaml";
+        assert_eq!(compose_wake_file("/d", only_short).as_deref(), Some("/d/compose.yaml"));
+        assert_eq!(compose_wake_file("/d", |_: &str| false), None);
+    }
+
+    #[test]
+    fn only_a_routed_start_failure_keeps_the_env_asleep() {
+        let web = svc("git", true);
+        let worker = svc("docker", false);
+        let db = svc("database", false);
+        let all = vec![web.clone(), worker.clone(), db.clone()];
+        assert!(!routed_start_failed(&all, &[]));
+        assert!(!routed_start_failed(&all, &[worker.id, db.id]));
+        assert!(routed_start_failed(&all, &[web.id]));
+        assert!(routed_start_failed(&all, &[db.id, web.id]));
+    }
+
+    #[test]
+    fn compose_image_refs_cover_pulled_and_built_images() {
+        let yaml = "services:\n  web:\n    build: .\n  db:\n    image: postgres:16\n  api:\n    build: ./api\n    image: acme/api:1\n  sidecar: {}\n";
+        let mut refs = compose_image_refs(yaml, "/data/projects/My_App.v2/");
+        refs.sort();
+        assert_eq!(refs, ["acme/api:1", "my_appv2-web", "my_appv2_web", "postgres:16"]);
+    }
+
+    #[test]
+    fn compose_image_refs_use_the_top_level_name() {
+        let yaml = "name: shop\nservices:\n  web:\n    build: .\n";
+        let mut refs = compose_image_refs(yaml, "/x/whatever");
+        refs.sort();
+        assert_eq!(refs, ["shop-web", "shop_web"]);
+        assert!(compose_image_refs("not: [valid", "/x").is_empty());
+        assert!(compose_image_refs("version: '3'\n", "/x").is_empty());
     }
 
     #[test]
