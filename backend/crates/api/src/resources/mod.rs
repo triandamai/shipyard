@@ -658,6 +658,8 @@ pub(crate) async fn attach_domain(
 
     // For static sites: update the nginx server_name so the site responds on the new domain immediately.
     sync_static_nginx_conf(&state.db, service_id, &state.config.data_dir).await;
+    // A dormant env's sleeping page must cover the new domain too.
+    crate::dormancy::traefik::refresh_if_dormant(state, service_id).await;
 
     // Publish MQTT topology event so the canvas adds the new domain node.
     if let Ok(Some((project_id, org_id))) = sqlx::query_as::<_, (Uuid, Uuid)>(
@@ -746,6 +748,8 @@ pub(crate) async fn detach_domain(
 
     // For static sites: update nginx server_name after the domain is removed.
     sync_static_nginx_conf(&state.db, service_id, &state.config.data_dir).await;
+    // ...and stop the sleeping page claiming the removed domain.
+    crate::dormancy::traefik::refresh_if_dormant(state, service_id).await;
 
     if let Ok(Some((project_id, org_id))) = sqlx::query_as::<_, (Uuid, Uuid)>(
         "SELECT p.id, p.org_id FROM services s JOIN projects p ON p.id = s.project_id WHERE s.id = $1",
