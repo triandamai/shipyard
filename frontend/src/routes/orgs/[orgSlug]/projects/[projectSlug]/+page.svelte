@@ -60,7 +60,11 @@
 	let projectInfo = $state<Project | null>(null);
 	let waking = $state(false);
 	let wakeError = $state<string | null>(null);
-	let isDormant = $derived(projectInfo?.state === 'dormant' || projectInfo?.state === 'waking' || waking);
+	let wakePosting = $state(false);
+	const WAKE_FAIL_MSG = 'Wake did not complete. Try again.';
+	const WAKE_TIMEOUT_MS = 3 * 60 * 1000;
+	let wakeInFlight = $derived((waking || projectInfo?.state === 'waking') && !wakeError);
+	let isDormant = $derived(projectInfo?.state === 'dormant' || projectInfo?.state === 'waking' || waking || !!wakeError);
 
 	async function refreshProject() {
 		if (!orgId || !projectId) return;
@@ -75,6 +79,7 @@
 	async function wakeEnv() {
 		wakeError = null;
 		waking = true;
+		wakePosting = true;
 		try {
 			const res = await api.wakeProject(projectId);
 			if (res.data?.state === 'running') {
@@ -84,6 +89,8 @@
 		} catch (e) {
 			waking = false;
 			wakeError = e instanceof Error ? e.message : 'Failed to wake the environment';
+		} finally {
+			wakePosting = false;
 		}
 	}
 
@@ -91,13 +98,21 @@
 		if (orgId && projectId) void refreshProject();
 	});
 
+	// Starts once when a wake is in flight (the condition is a boolean, so polls
+	// don't re-create the interval); stops on success, failure, timeout or destroy.
 	$effect(() => {
-		if (!waking && projectInfo?.state !== 'waking') return;
+		if (!wakeInFlight) return;
+		const startedAt = Date.now();
 		const timer = setInterval(async () => {
 			await refreshProject();
-			if (projectInfo?.state === 'running') {
+			const st = projectInfo?.state;
+			if (st === 'running') {
 				waking = false;
 				syncTopology(orgId, projectId);
+			} else if (st === 'dormant' || Date.now() - startedAt > WAKE_TIMEOUT_MS) {
+				// The server only reports dormant again if the background wake failed.
+				waking = false;
+				wakeError = WAKE_FAIL_MSG;
 			}
 		}, 3000);
 		return () => clearInterval(timer);
@@ -670,14 +685,14 @@
 			<InlineAlert tone="info">
 				<div class="dormant-row">
 					<span>
-						{#if waking || projectInfo?.state === 'waking'}
+						{#if wakeInFlight}
 							◔ Waking…
 						{:else}
 							☾ This environment is sleeping.{#if projectInfo?.dormant_after_days} It had no visitors for {projectInfo.dormant_after_days} days.{/if}
 						{/if}
 					</span>
-					{#if !(waking || projectInfo?.state === 'waking')}
-						<Button size="sm" onclick={wakeEnv}>Wake</Button>
+					{#if !wakeInFlight}
+						<Button size="sm" onclick={wakeEnv} disabled={wakePosting}>Wake</Button>
 					{/if}
 				</div>
 				{#if wakeError}<div>{wakeError}</div>{/if}

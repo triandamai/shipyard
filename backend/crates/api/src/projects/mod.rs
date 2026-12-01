@@ -59,8 +59,9 @@ async fn project_views(
     projects: Vec<Project>,
 ) -> Result<Vec<ProjectView>, ApiAppError> {
     let rows: Vec<(Uuid, Option<chrono::DateTime<chrono::Utc>>)> =
-        sqlx::query_as("SELECT id, dormant_at FROM projects WHERE org_id = $1")
+        sqlx::query_as("SELECT id, dormant_at FROM projects WHERE org_id = $1 AND id = ANY($2)")
             .bind(org_id)
+            .bind(projects.iter().map(|p| p.id).collect::<Vec<Uuid>>())
             .fetch_all(&state.db)
             .await
             .map_err(db_error)?;
