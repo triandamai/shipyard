@@ -6,6 +6,7 @@ use uuid::Uuid;
 ///
 /// Override semantics: `None` = inherit the plan, `-1` = never sleep, `>= 1` = days.
 /// A result of `None` means the app never goes dormant.
+// NOTE: the same rule is duplicated in SQL in `sweeper::select_idle_envs`; keep them in sync.
 pub fn resolve_dormant(plan: Option<i32>, override_: Option<i32>) -> Option<i32> {
     match override_ {
         Some(-1) => None,

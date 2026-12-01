@@ -84,13 +84,21 @@ impl VisitBuffer {
         Self::default()
     }
 
+    /// Lock the state, recovering from poisoning rather than dropping visits.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Record one parsed Traefik access-log record.
     pub fn record(&self, line: &serde_json::Value) {
-        let Ok(mut inner) = self.inner.lock() else { return };
-        // Any access-log line proves the collector is alive, bots included.
+        // Without the header key, header logging is off: the line says nothing
+        // about who visited, so it is neither a visit nor a heartbeat.
+        let Some(ua_value) = line.get("request_User-Agent") else { return };
+        let mut inner = self.lock();
+        // A line carrying the key (even empty) proves header logging is on.
         inner.seen_any = true;
 
-        let ua = line.get("request_User-Agent").and_then(|v| v.as_str());
+        let ua = ua_value.as_str();
         if is_bot_user_agent(ua) {
             return;
         }
@@ -112,7 +120,7 @@ impl VisitBuffer {
     /// put back so the next flush retries.
     pub async fn flush(&self, db: &PgPool) {
         let (ids, hosts, seen_any) = {
-            let Ok(mut inner) = self.inner.lock() else { return };
+            let mut inner = self.lock();
             let taken = std::mem::take(&mut *inner);
             (taken.service_ids, taken.hosts, taken.seen_any)
         };
@@ -124,11 +132,10 @@ impl VisitBuffer {
 
         if let Err(e) = Self::write(db, &id_vec, &host_vec).await {
             tracing::warn!("Failed to flush visit buffer: {e}");
-            if let Ok(mut inner) = self.inner.lock() {
-                inner.service_ids.extend(ids);
-                inner.hosts.extend(hosts);
-                inner.seen_any = true;
-            }
+            let mut inner = self.lock();
+            inner.service_ids.extend(ids);
+            inner.hosts.extend(hosts);
+            inner.seen_any = true;
         }
     }
 
@@ -211,9 +218,24 @@ mod tests {
         buf.record(&json!({"ServiceName":"svc0193a1b2c3d4e5f60718293a4b5c6d7e@docker","request_User-Agent":ua}));
         buf.record(&json!({"ServiceName":"x@file","RequestHost":"App.Example.com","request_User-Agent":ua}));
         buf.record(&json!({"RequestHost":"bot.example.com","request_User-Agent":"curl/8"}));
-        let inner = buf.inner.lock().unwrap();
+        let inner = buf.lock();
         assert!(inner.seen_any);
         assert_eq!(inner.service_ids.len(), 1);
         assert_eq!(inner.hosts.iter().collect::<Vec<_>>(), vec!["app.example.com"]);
+    }
+
+    #[test]
+    fn line_without_user_agent_key_is_not_seen() {
+        let buf = VisitBuffer::new();
+        buf.record(&json!({"ServiceName":"svc0193a1b2c3d4e5f60718293a4b5c6d7e@docker","RequestHost":"a.example.com"}));
+        let inner = buf.lock();
+        assert!(!inner.seen_any);
+        assert!(inner.service_ids.is_empty() && inner.hosts.is_empty());
+        drop(inner);
+        // An empty UA proves header logging is on: heartbeat yes, visit no.
+        buf.record(&json!({"RequestHost":"a.example.com","request_User-Agent":""}));
+        let inner = buf.lock();
+        assert!(inner.seen_any);
+        assert!(inner.hosts.is_empty());
     }
 }
