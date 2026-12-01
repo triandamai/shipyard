@@ -5,6 +5,7 @@
 
 pub mod engine;
 pub mod isolation;
+pub mod prune;
 pub mod types;
 
 pub use engine::BollardDockerEngine;

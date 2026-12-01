@@ -1402,7 +1402,7 @@ async fn docker_prune(
         "volumes" => state.docker.prune_volumes().await
             .map_err(|e| ApiAppError(AppError::Internal(e.to_string())))?,
         "images" => {
-            let count = state.docker.prune_unused_images().await
+            let count = state.docker.prune_unused_images_except(&shipyard_docker_worker::orphans::referenced_service_images(&state.db).await).await
                 .map_err(|e| ApiAppError(AppError::Internal(e.to_string())))?;
             let _ = shipyard_docker_worker::orphans::record_docker_image_prune(&state.db).await;
             count

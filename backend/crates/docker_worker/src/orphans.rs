@@ -188,6 +188,20 @@ pub async fn record_docker_image_prune(db: &PgPool) -> AppResult<()> {
     Ok(())
 }
 
+/// Image refs that any service still points to (including dormant, scaled-to-0 apps).
+pub async fn referenced_service_images(db: &PgPool) -> std::collections::HashSet<String> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT DISTINCT image FROM services WHERE image IS NOT NULL AND image <> ''",
+    )
+    .fetch_all(db)
+    .await
+    .map(|v| v.into_iter().collect())
+    .unwrap_or_else(|e| {
+        warn!("Failed to load referenced service images: {e}");
+        std::collections::HashSet::new()
+    })
+}
+
 pub async fn prune_unused_docker_images_if_due(
     db: &PgPool,
     docker: &dyn DockerEngine,
@@ -204,7 +218,8 @@ pub async fn prune_unused_docker_images_if_due(
     }
 
     info!("Starting scheduled daily prune of unused Docker images...");
-    match docker.prune_unused_images().await {
+    let keep = referenced_service_images(db).await;
+    match docker.prune_unused_images_except(&keep).await {
         Ok(count) => {
             info!(count, "Scheduled Docker image prune completed successfully");
             if let Err(e) = record_docker_image_prune(db).await {
