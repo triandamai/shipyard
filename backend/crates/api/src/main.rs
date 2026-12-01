@@ -38,7 +38,7 @@ use shipyard_api::{
     admin, alerts, auth, cache, compose, email, error, routes, setup, orgs, projects, services,
     resources, containers, deployments, topology, logs, middleware, templates, webhooks, settings,
     shorthand, dbclient, static_site, git_providers, billing, nodes, plans, provisioning, compute,
-    edge_functions, artifactory, artifact_source, sandbox_runtime, integration, static_deployments,
+    edge_functions, artifactory, artifact_source, sandbox_runtime, dormancy, integration, static_deployments,
     AppState, OAuthStates,
 };
 
@@ -637,6 +637,14 @@ async fn async_main() {
         let sandbox_state = Arc::new(state.clone());
         tokio::spawn(async move {
             sandbox_runtime::reaper::run(sandbox_state).await;
+        });
+    }
+
+    // App dormancy sweeper: selects free-tier environments idle past their limit.
+    {
+        let dormancy_state = Arc::new(state.clone());
+        tokio::spawn(async move {
+            dormancy::sweeper::run(dormancy_state).await;
         });
     }
 
