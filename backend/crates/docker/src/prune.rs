@@ -8,31 +8,42 @@ use std::collections::HashSet;
 
 use crate::types::ImageSummary;
 
-/// Strip a leading `docker.io/library/` or `docker.io/` so refs compare equal
-/// regardless of how Docker reports them.
-fn normalize_ref(r: &str) -> &str {
-    r.strip_prefix("docker.io/library/")
+/// Normalise a ref: strip a leading `docker.io/library/` or `docker.io/`, and
+/// treat a bare name (no tag, no digest) as `name:latest`.
+fn normalize_ref(r: &str) -> String {
+    let r = r
+        .strip_prefix("docker.io/library/")
         .or_else(|| r.strip_prefix("docker.io/"))
-        .unwrap_or(r)
+        .unwrap_or(r);
+    if r.contains('@') || r.starts_with("sha256:") {
+        return r.to_string();
+    }
+    let last = r.rsplit('/').next().unwrap_or(r);
+    if last.contains(':') {
+        r.to_string()
+    } else {
+        format!("{r}:latest")
+    }
 }
 
 /// Returns the ids of images that should be deleted.
 ///
-/// An image is kept when its id is in `in_use_ids`, when any of its tags (or an
-/// in-use ref) matches a `keep_refs` entry, or when a `repo@sha256:...` keep ref
-/// points at its id.
+/// An image is kept when its id is in `in_use_ids`, when any of its tags matches
+/// a (normalised) `keep_refs` / in-use ref, or when a `repo@sha256:...` ref in
+/// either set points at its id.
 pub fn images_to_remove(
     images: &[ImageSummary],
     in_use_ids: &HashSet<String>,
     keep_refs: &HashSet<String>,
 ) -> Vec<String> {
-    let keep_tags: HashSet<&str> = keep_refs
+    let keep_tags: HashSet<String> = keep_refs
         .iter()
         .chain(in_use_ids.iter())
         .map(|r| normalize_ref(r))
         .collect();
     let keep_digests: Vec<&str> = keep_refs
         .iter()
+        .chain(in_use_ids.iter())
         .filter_map(|r| r.split_once("@sha256:").map(|(_, d)| d))
         .collect();
 
@@ -42,7 +53,7 @@ pub fn images_to_remove(
             if in_use_ids.contains(&img.id) {
                 return false;
             }
-            if img.tags.iter().any(|t| keep_tags.contains(normalize_ref(t))) {
+            if img.tags.iter().any(|t| keep_tags.contains(&normalize_ref(t))) {
                 return false;
             }
             let hex = img.id.strip_prefix("sha256:").unwrap_or(&img.id);
@@ -111,5 +122,20 @@ mod tests {
         let imgs = [img("sha256:aaa", &[])];
         let out = images_to_remove(&imgs, &set(&[]), &set(&["x/y:1"]));
         assert_eq!(out, vec!["sha256:aaa".to_string()]);
+    }
+
+    #[test]
+    fn in_use_digest_ref_keeps_image() {
+        let imgs = [img("sha256:deadbeef", &[])];
+        let in_use = set(&["registry.local/ns/app@sha256:deadbeef"]);
+        assert!(images_to_remove(&imgs, &in_use, &set(&[])).is_empty());
+    }
+
+    #[test]
+    fn bare_name_matches_latest_tag() {
+        let imgs = [img("sha256:aaa", &["nginx:latest"])];
+        assert!(images_to_remove(&imgs, &set(&[]), &set(&["nginx"])).is_empty());
+        let imgs = [img("sha256:aaa", &["docker.io/library/nginx:latest"])];
+        assert!(images_to_remove(&imgs, &set(&["nginx"]), &set(&[])).is_empty());
     }
 }

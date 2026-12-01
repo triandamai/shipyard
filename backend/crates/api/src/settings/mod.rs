@@ -1761,7 +1761,7 @@ async fn docker_prune_images(
     Query(q): Query<OrgPermQuery>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_docker_write(&state.db, &auth, q.org_id).await?;
-    let removed = state.docker.prune_unused_images_except(&shipyard_docker_worker::orphans::referenced_service_images(&state.db).await).await
+    let removed = shipyard_docker_worker::orphans::prune_images_keeping_referenced(&state.db, state.docker.as_ref()).await
         .map_err(|e| ApiAppError(AppError::Internal(e.to_string())))?;
     let _ = shipyard_docker_worker::orphans::record_docker_image_prune(&state.db).await;
     Ok(Json(ApiResponse::ok(serde_json::json!({ "removed": removed }))))

@@ -189,17 +189,21 @@ pub async fn record_docker_image_prune(db: &PgPool) -> AppResult<()> {
 }
 
 /// Image refs that any service still points to (including dormant, scaled-to-0 apps).
-pub async fn referenced_service_images(db: &PgPool) -> std::collections::HashSet<String> {
-    sqlx::query_scalar::<_, String>(
+/// Fails closed: a DB error is returned so callers skip the prune.
+pub async fn referenced_service_images(db: &PgPool) -> AppResult<std::collections::HashSet<String>> {
+    let rows = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT image FROM services WHERE image IS NOT NULL AND image <> ''",
     )
     .fetch_all(db)
     .await
-    .map(|v| v.into_iter().collect())
-    .unwrap_or_else(|e| {
-        warn!("Failed to load referenced service images: {e}");
-        std::collections::HashSet::new()
-    })
+    .map_err(|e| AppError::Internal(format!("load referenced service images failed: {e}")))?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Load the keep set, then prune unused images except those. Skips (errors) if the keep set can't be loaded.
+pub async fn prune_images_keeping_referenced(db: &PgPool, docker: &dyn DockerEngine) -> AppResult<u64> {
+    let keep = referenced_service_images(db).await?;
+    docker.prune_unused_images_except(&keep).await
 }
 
 pub async fn prune_unused_docker_images_if_due(
@@ -218,8 +222,7 @@ pub async fn prune_unused_docker_images_if_due(
     }
 
     info!("Starting scheduled daily prune of unused Docker images...");
-    let keep = referenced_service_images(db).await;
-    match docker.prune_unused_images_except(&keep).await {
+    match prune_images_keeping_referenced(db, docker).await {
         Ok(count) => {
             info!(count, "Scheduled Docker image prune completed successfully");
             if let Err(e) = record_docker_image_prune(db).await {
