@@ -431,22 +431,49 @@ async fn wake_claimed_after_deploy(db: &PgPool, base: Arc<dyn DockerEngine>, lab
 const SLEEP_WAIT_POLL: Duration = Duration::from_secs(2);
 const SLEEP_WAIT_MAX: Duration = Duration::from_secs(120);
 
+/// What a finished deploy does about dormancy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    WakeNow,
+    WaitForSleep,
+    Skip,
+}
+
+/// Decides from who holds the environment and whether it is dormant. A sleep
+/// in flight hasn't set `dormant_at` yet, so the holder wins over `dormant`.
+pub fn deploy_act(holder: Option<Op>, dormant: bool) -> Act {
+    match (holder, dormant) {
+        (Some(Op::Sleep), _) => Act::WaitForSleep,
+        (Some(Op::Wake), _) => Act::Skip,
+        (None, true) => Act::WakeNow,
+        (None, false) => Act::Skip,
+    }
+}
+
 /// After a successful deploy or rollback: if the environment is dormant, wake
 /// all of it (not just the redeployed service), each service on its own node's
 /// Docker (`base` is the local engine). A wake already running makes this a
-/// no-op; a sleep holding the environment is waited out in the background and
-/// the environment is re-checked afterwards. Failures are logged, never
-/// returned: the deploy itself succeeded.
+/// no-op; a sleep holding the environment (even before it has committed
+/// `dormant_at`) is waited out in the background and the environment is
+/// re-checked afterwards. Failures are logged, never returned: the deploy
+/// itself succeeded.
 pub async fn wake_after_deploy(db: &PgPool, base: Arc<dyn DockerEngine>, label_prefix: &str, project_id: Uuid) {
-    if is_dormant(db, project_id).await != Some(true) {
-        return;
-    }
-    if let Some(guard) = claim(project_id, Op::Wake) {
-        wake_claimed_after_deploy(db, base, label_prefix, project_id, guard).await;
-        return;
+    // Twice: a claim can lose a race to a sleep that started in between.
+    for _ in 0..2 {
+        let held = holder(project_id);
+        let dormant = held.is_none() && is_dormant(db, project_id).await == Some(true);
+        match deploy_act(held, dormant) {
+            Act::Skip => return,
+            Act::WakeNow => {
+                if let Some(guard) = claim(project_id, Op::Wake) {
+                    wake_claimed_after_deploy(db, base, label_prefix, project_id, guard).await;
+                    return;
+                }
+            }
+            Act::WaitForSleep => break,
+        }
     }
     if holder(project_id) != Some(Op::Sleep) {
-        tracing::info!(%project_id, "dormancy: wake already running, not waking after deploy");
         return;
     }
     let (db, prefix) = (db.clone(), label_prefix.to_string());
@@ -460,9 +487,16 @@ pub async fn wake_after_deploy(db: &PgPool, base: Arc<dyn DockerEngine>, label_p
                 }
                 return;
             }
-            if holder(project_id) != Some(Op::Sleep) || tokio::time::Instant::now() >= deadline {
-                tracing::warn!(%project_id, "dormancy: gave up waking after deploy while a sleep held the environment");
-                return;
+            match holder(project_id) {
+                Some(Op::Sleep) if tokio::time::Instant::now() < deadline => {}
+                Some(Op::Sleep) => {
+                    tracing::warn!(%project_id, "dormancy: gave up waking after deploy while a sleep held the environment");
+                    return;
+                }
+                _ => {
+                    tracing::info!(%project_id, "dormancy: a wake took over; skipping deploy wake");
+                    return;
+                }
             }
         }
     });
@@ -533,6 +567,16 @@ mod tests {
         });
         assert!(r.is_err());
         assert!(claim(id, Op::Sleep).is_some());
+    }
+
+    #[test]
+    fn deploy_act_covers_all_holder_and_dormancy_combinations() {
+        assert_eq!(deploy_act(None, true), Act::WakeNow);
+        assert_eq!(deploy_act(None, false), Act::Skip);
+        assert_eq!(deploy_act(Some(Op::Sleep), true), Act::WaitForSleep);
+        assert_eq!(deploy_act(Some(Op::Sleep), false), Act::WaitForSleep);
+        assert_eq!(deploy_act(Some(Op::Wake), true), Act::Skip);
+        assert_eq!(deploy_act(Some(Op::Wake), false), Act::Skip);
     }
 
     #[test]
