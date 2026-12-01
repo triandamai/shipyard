@@ -27,6 +27,7 @@ use shipyard_docker;
 use shipyard_engine::DeploymentEngine;
 
 use crate::auth::AuthUser;
+use crate::compose::{compose_start, compose_stop};
 use crate::error::ApiAppError;
 use crate::middleware::rbac::{require_service_access, require_service_permission};
 use crate::AppState;
@@ -391,7 +392,8 @@ async fn stop_service(
     })?;
 
     if svc_type == "docker_compose" {
-        compose_stop(&directory_path, service_id).await;
+        // Best-effort, as before: the outcome is logged inside.
+        let _ = compose_stop(&directory_path, service_id).await;
         // Also stop child Swarm services (best-effort; they may not exist)
         let children: Vec<(Uuid,)> = sqlx::query_as(
             "SELECT id FROM services WHERE service_parent_id = $1",
@@ -471,8 +473,8 @@ async fn restart_service(
     })?;
 
     if svc_type == "docker_compose" {
-        compose_stop(&directory_path, service_id).await;
-        compose_start(&directory_path, service_id).await;
+        let _ = compose_stop(&directory_path, service_id).await;
+        let _ = compose_start(&directory_path, service_id).await;
         sqlx::query(
             "UPDATE services SET status = 'running', updated_at = NOW()
              WHERE id = $1 OR service_parent_id = $1",
@@ -525,68 +527,6 @@ pub(crate) async fn apply_current_env(state: &AppState, service_id: Uuid) -> Res
         .collect();
 
     state.docker.apply_envs_to_service(&svc_name, env_vars).await.map_err(ApiAppError)
-}
-
-/// Run `docker compose stop` for a compose-type service (best-effort).
-async fn compose_stop(directory_path: &str, service_id: Uuid) {
-    let candidates = [
-        format!("{directory_path}/docker-compose.yml"),
-        format!("{directory_path}/docker-compose.yaml"),
-        format!("{directory_path}/.shipyard-compose.yml"),
-        format!("{directory_path}/compose.yml"),
-        format!("{directory_path}/compose.yaml"),
-    ];
-    let compose_file = candidates.iter().find(|p| std::path::Path::new(p).exists());
-    if let Some(cf) = compose_file {
-        match tokio::process::Command::new("docker")
-            .args(["compose", "-f", cf, "stop"])
-            .current_dir(directory_path)
-            .output()
-            .await
-        {
-            Ok(out) if out.status.success() => {
-                tracing::info!(%service_id, "docker compose stop succeeded");
-            }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                tracing::warn!(%service_id, "docker compose stop: {stderr}");
-            }
-            Err(e) => tracing::warn!(%service_id, "docker compose stop spawn failed: {e}"),
-        }
-    } else {
-        tracing::warn!(%service_id, directory_path, "compose file not found for stop");
-    }
-}
-
-/// Run `docker compose start` for a compose-type service (best-effort).
-async fn compose_start(directory_path: &str, service_id: Uuid) {
-    let candidates = [
-        format!("{directory_path}/docker-compose.yml"),
-        format!("{directory_path}/docker-compose.yaml"),
-        format!("{directory_path}/.shipyard-compose.yml"),
-        format!("{directory_path}/compose.yml"),
-        format!("{directory_path}/compose.yaml"),
-    ];
-    let compose_file = candidates.iter().find(|p| std::path::Path::new(p).exists());
-    if let Some(cf) = compose_file {
-        match tokio::process::Command::new("docker")
-            .args(["compose", "-f", cf, "start"])
-            .current_dir(directory_path)
-            .output()
-            .await
-        {
-            Ok(out) if out.status.success() => {
-                tracing::info!(%service_id, "docker compose start succeeded");
-            }
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                tracing::warn!(%service_id, "docker compose start: {stderr}");
-            }
-            Err(e) => tracing::warn!(%service_id, "docker compose start spawn failed: {e}"),
-        }
-    } else {
-        tracing::warn!(%service_id, directory_path, "compose file not found for start");
-    }
 }
 
 async fn redeploy_service(

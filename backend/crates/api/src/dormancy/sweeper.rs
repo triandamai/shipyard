@@ -94,7 +94,8 @@ pub async fn select_idle_envs(db: &PgPool, now: DateTime<Utc>) -> AppResult<Vec<
         .collect())
 }
 
-/// One sweep. Task 4 extends this to put the selected environments to sleep.
+/// One sweep: puts every environment idle past its limit to sleep, one at a
+/// time. A failure on one environment is logged and doesn't stop the others.
 pub async fn sweep_once(state: &AppState) -> AppResult<()> {
     let now = Utc::now();
     if !access_log_healthy(&state.db, now).await {
@@ -109,6 +110,9 @@ pub async fn sweep_once(state: &AppState) -> AppResult<()> {
             idle_days = env.idle_days,
             "dormancy sweeper: environment is idle past its limit"
         );
+        if let Err(e) = super::lifecycle::sleep_env(state, env.project_id, env.idle_days).await {
+            tracing::error!(project_id = %env.project_id, "dormancy sweeper: sleep failed: {e}");
+        }
     }
     Ok(())
 }

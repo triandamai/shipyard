@@ -366,3 +366,72 @@ async fn import_compose(
         })),
     ))
 }
+
+// ─── Compose project control ─────────────────────────────────────────────────
+
+/// The compose file of a compose-type service's checkout, if one exists.
+fn compose_file_in(directory_path: &str) -> Option<String> {
+    [
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        ".shipyard-compose.yml",
+        "compose.yml",
+        "compose.yaml",
+    ]
+    .iter()
+    .map(|f| format!("{directory_path}/{f}"))
+    .find(|p| std::path::Path::new(p).exists())
+}
+
+/// Runs `docker compose <action>` for a compose-type service. Logs the outcome
+/// and returns it so callers that must not continue on failure can stop.
+async fn compose_action(directory_path: &str, service_id: Uuid, action: &str) -> Result<(), String> {
+    let Some(cf) = compose_file_in(directory_path) else {
+        tracing::warn!(%service_id, directory_path, "compose file not found for {action}");
+        return Err(format!("compose file not found in '{directory_path}'"));
+    };
+    match tokio::process::Command::new("docker")
+        .args(["compose", "-f", &cf, action])
+        .current_dir(directory_path)
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            tracing::info!(%service_id, "docker compose {action} succeeded");
+            Ok(())
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            tracing::warn!(%service_id, "docker compose {action}: {stderr}");
+            Err(format!("docker compose {action}: {stderr}"))
+        }
+        Err(e) => {
+            tracing::warn!(%service_id, "docker compose {action} spawn failed: {e}");
+            Err(format!("docker compose {action} spawn failed: {e}"))
+        }
+    }
+}
+
+/// `docker compose stop` for a compose-type service.
+pub async fn compose_stop(directory_path: &str, service_id: Uuid) -> Result<(), String> {
+    compose_action(directory_path, service_id, "stop").await
+}
+
+/// `docker compose start` for a compose-type service.
+pub async fn compose_start(directory_path: &str, service_id: Uuid) -> Result<(), String> {
+    compose_action(directory_path, service_id, "start").await
+}
+
+/// True when `docker compose ps` lists at least one running container.
+pub async fn compose_running(directory_path: &str) -> bool {
+    let Some(cf) = compose_file_in(directory_path) else { return false };
+    match tokio::process::Command::new("docker")
+        .args(["compose", "-f", &cf, "ps", "--status", "running", "-q"])
+        .current_dir(directory_path)
+        .output()
+        .await
+    {
+        Ok(out) => out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        Err(_) => false,
+    }
+}

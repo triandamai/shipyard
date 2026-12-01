@@ -742,6 +742,9 @@ async fn async_main() {
         .route("/health", get(health_check))
         // Branded error pages for Traefik's errors middleware; independent of nginx-static.
         .route("/_errors/:file", get(error_page))
+        // The page Traefik shows in front of a dormant environment (any method:
+        // the dormant route rewrites every request's path to /_dormant).
+        .route("/_dormant", axum::routing::any(dormant_page))
         .route("/metrics", get(metrics))
         // Internal MQTT auth callback — called by rmqtt-auth-http, not by clients.
         // Lives outside /api so it bypasses the init gate and rate limiter.
@@ -1105,6 +1108,19 @@ async fn write_shipyard_traefik_config(
         Ok(_) => tracing::info!("Traefik dynamic config written (bootstrap): {dest}"),
         Err(e) => tracing::warn!("Could not write traefik config '{dest}': {e}"),
     }
+}
+
+/// GET /_dormant: the "This app is sleeping" page, as a 503 so crawlers don't
+/// index it. No Retry-After: the app only wakes when its owner wakes it.
+async fn dormant_page() -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+        shipyard_engine::error_pages::render_dormant(),
+    )
+        .into_response()
 }
 
 /// GET /_errors/<status>.html: the branded error page for `status`. Traefik's

@@ -2,6 +2,7 @@
 
 pub mod static_site;
 pub mod error_pages;
+pub mod dormancy;
 pub mod ssr;
 pub mod edge_fn_config;
 pub mod edge_fn_detector;
