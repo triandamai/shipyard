@@ -413,7 +413,7 @@ async fn cancel_deployment(
 // ─── Service Control Handlers ─────────────────────────────────────────────────
 
 /// What to tell the caller after a dormant environment's wake was requested.
-fn wake_message(outcome: crate::dormancy::lifecycle::WakeOutcome) -> &'static str {
+pub(crate) fn wake_message(outcome: crate::dormancy::lifecycle::WakeOutcome) -> &'static str {
     use crate::dormancy::lifecycle::WakeOutcome;
     match outcome {
         WakeOutcome::Woken => "Environment woken",
@@ -466,6 +466,14 @@ async fn stop_service(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_service_access(&state.db, auth_user.user_id, service_id).await.map_err(ApiAppError)?;
+
+    // Asleep: already stopped; record that the wake must leave it stopped.
+    if crate::dormancy::lifecycle::stop_while_dormant(&state, service_id).await.map_err(ApiAppError)? {
+        return Ok(Json(ApiResponse::ok(serde_json::json!({
+            "message": "Service stopped",
+            "replicas": 0
+        }))));
+    }
 
     let docker_svc_name = docker_service_name(&state, service_id).await?;
 

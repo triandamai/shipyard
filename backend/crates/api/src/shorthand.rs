@@ -377,6 +377,12 @@ async fn stop_service(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_service_permission(&state.db, auth.user_id, service_id, "service:deploy").await.map_err(ApiAppError)?;
 
+    // Asleep: already stopped; record that the wake must leave it stopped
+    // instead of touching Docker.
+    if crate::dormancy::lifecycle::stop_while_dormant(&state, service_id).await.map_err(ApiAppError)? {
+        return Ok(Json(ApiResponse::ok(serde_json::json!({ "message": "Service stopped", "replicas": 0 }))));
+    }
+
     let row: Option<(String, String, Uuid, Uuid)> = sqlx::query_as(
         "SELECT s.type::text, COALESCE(s.directory_path, ''), s.project_id, p.org_id
          FROM services s JOIN projects p ON p.id = s.project_id
@@ -459,6 +465,14 @@ async fn restart_service(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_service_permission(&state.db, auth.user_id, service_id, "service:deploy").await.map_err(ApiAppError)?;
+
+    // A dormant environment wakes as a whole instead of restarting one
+    // service behind the sleeping page.
+    if let Some(outcome) = crate::dormancy::lifecycle::wake_if_service_dormant(&state, service_id).await.map_err(ApiAppError)? {
+        return Ok(Json(ApiResponse::ok(serde_json::json!({
+            "message": crate::deployments::wake_message(outcome),
+        }))));
+    }
 
     let row: Option<(String, String)> = sqlx::query_as(
         "SELECT type::text, COALESCE(directory_path, '') FROM services WHERE id = $1",

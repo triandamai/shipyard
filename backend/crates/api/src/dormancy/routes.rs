@@ -51,6 +51,10 @@ async fn wake_project(
     require_org_member(&state.db, auth_user.user_id, org_id).await.map_err(ApiAppError)?;
 
     let waking = env_state(None, project_id) == "waking";
+    if dormant_at.is_some() || waking {
+        // Waking starts containers: same billing gate as a deploy or restart.
+        crate::deployments::check_billing_for_org(&state.db, org_id).await?;
+    }
     let (status, st) = wake_response(dormant_at.is_some(), waking, || spawn_wake(state.clone(), project_id));
     Ok((status, Json(ApiResponse::ok(serde_json::json!({ "state": st })))))
 }

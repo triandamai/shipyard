@@ -22,7 +22,7 @@ use crate::AppState;
 // ─── In-process guard ────────────────────────────────────────────────────────
 
 use shipyard_engine::dormancy::{
-    claim, is_waking, start_order, stop_order, to_svc, Guard, Op, Svc, SvcRow, SERVICE_COLUMNS,
+    claim, holder, is_waking, start_order, stop_order, to_svc, Guard, Op, Svc, SvcRow, SERVICE_COLUMNS,
 };
 
 /// `"waking"` while a wake runs in this process, else `"dormant"` or `"running"`.
@@ -264,18 +264,105 @@ pub enum WakeOutcome {
     InProgress,
 }
 
+const BUSY: &str = "This environment is going to sleep or waking up; try again in a moment";
+
 /// If `project_id` is dormant, wakes it (waiting for it) and returns the
-/// outcome; `None` when it isn't dormant, so the caller carries on as usual.
+/// outcome; `None` when it isn't dormant, so the caller carries on with its
+/// start/restart. That also restarts the idle clock (`woken_at`), so an env
+/// a user just started isn't put back to sleep at the next sweep. A sleep in
+/// flight is a conflict: starting containers now would leave them running
+/// behind the page it is putting up.
 pub async fn wake_if_dormant(state: &AppState, project_id: Uuid) -> AppResult<Option<WakeOutcome>> {
     let dormant: Option<bool> = sqlx::query_scalar("SELECT dormant_at IS NOT NULL FROM projects WHERE id = $1")
         .bind(project_id)
         .fetch_optional(&state.db)
         .await
         .map_err(db_err)?;
-    if dormant != Some(true) {
-        return Ok(None);
+    match dormant {
+        Some(true) => wake_env(state, project_id).await.map(Some),
+        Some(false) => {
+            if holder(project_id) == Some(Op::Sleep) {
+                return Err(AppError::Conflict(BUSY.into()));
+            }
+            mark_active(state, project_id).await?;
+            Ok(None)
+        }
+        None => Ok(None),
     }
-    wake_env(state, project_id).await.map(Some)
+}
+
+/// Restarts the idle clock of an awake environment.
+async fn mark_active(state: &AppState, project_id: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE projects SET woken_at = NOW() WHERE id = $1 AND dormant_at IS NULL")
+        .bind(project_id)
+        .execute(&state.db)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
+/// How a user's Stop of one service treats dormancy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopAct {
+    /// Awake env: stop it in Docker as usual.
+    Normal,
+    /// Dormant env: it is already stopped; record that the wake must leave it
+    /// stopped, without touching Docker.
+    RecordOnly,
+    /// A sleep or wake holds the env: refuse, the user retries.
+    Busy,
+}
+
+pub fn stop_act(holder: Option<Op>, dormant: bool) -> StopAct {
+    match (holder, dormant) {
+        (Some(_), _) => StopAct::Busy,
+        (None, true) => StopAct::RecordOnly,
+        (None, false) => StopAct::Normal,
+    }
+}
+
+/// Called by the Stop endpoints before they touch Docker. Returns `true` when
+/// the service's env is dormant and the stop was recorded (the caller returns
+/// success): the service and its compose children lose
+/// `replicas_before_dormant`, so the next wake doesn't start them.
+pub async fn stop_while_dormant(state: &AppState, service_id: Uuid) -> AppResult<bool> {
+    let row: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT p.id, p.dormant_at IS NOT NULL FROM services s JOIN projects p ON p.id = s.project_id WHERE s.id = $1",
+    )
+    .bind(service_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err)?;
+    let Some((project_id, dormant)) = row else { return Ok(false) };
+    match stop_act(holder(project_id), dormant) {
+        StopAct::Normal => Ok(false),
+        StopAct::Busy => Err(AppError::Conflict(BUSY.into())),
+        StopAct::RecordOnly => {
+            let Some(_guard) = claim(project_id, Op::Sleep) else {
+                return Err(AppError::Conflict(BUSY.into()));
+            };
+            let still: Option<bool> = sqlx::query_scalar("SELECT dormant_at IS NOT NULL FROM projects WHERE id = $1")
+                .bind(project_id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(db_err)?;
+            if still != Some(true) {
+                // Woken in between: stop it the normal way.
+                return Ok(false);
+            }
+            sqlx::query(
+                "UPDATE services
+                    SET replicas_before_dormant = NULL, status = 'stopped', replicas = 0, updated_at = NOW()
+                  WHERE id = $1 OR service_parent_id = $1",
+            )
+            .bind(service_id)
+            .execute(&state.db)
+            .await
+            .map_err(db_err)?;
+            tracing::info!(%project_id, %service_id, "dormancy: service stopped while asleep; the wake will leave it stopped");
+            Ok(true)
+        }
+    }
 }
 
 /// [`wake_if_dormant`] for the project that owns `service_id`.
@@ -335,6 +422,16 @@ async fn wake_claimed(state: &AppState, project_id: Uuid, guard: Guard) -> AppRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_act_respects_a_stop_during_dormancy() {
+        assert_eq!(stop_act(None, false), StopAct::Normal);
+        assert_eq!(stop_act(None, true), StopAct::RecordOnly);
+        for op in [Op::Sleep, Op::Wake] {
+            assert_eq!(stop_act(Some(op), true), StopAct::Busy);
+            assert_eq!(stop_act(Some(op), false), StopAct::Busy);
+        }
+    }
 
     #[test]
     fn env_state_reports_waking_only_for_wakes() {

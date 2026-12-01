@@ -931,7 +931,7 @@ async fn restart_env(
 
 /// Starts waking one environment if it is asleep. Returns the state to report
 /// and whether a wake is (now) under way.
-async fn wake_one(state: &AppState, project_id: Uuid) -> Result<&'static str, ApiAppError> {
+async fn wake_one(state: &AppState, org_id: Uuid, project_id: Uuid) -> Result<&'static str, ApiAppError> {
     let dormant_at: Option<DateTime<Utc>> =
         sqlx::query_scalar("SELECT dormant_at FROM projects WHERE id = $1")
             .bind(project_id)
@@ -941,6 +941,8 @@ async fn wake_one(state: &AppState, project_id: Uuid) -> Result<&'static str, Ap
     if dormant_at.is_none() && crate::dormancy::lifecycle::env_state(None, project_id) != "waking" {
         return Ok("running");
     }
+    // Waking starts containers: same billing gate as restart_env/rollback.
+    crate::deployments::check_billing_for_org(&state.db, org_id).await?;
     // Woken (started) or InProgress: either way the env is waking.
     let _ = crate::dormancy::lifecycle::spawn_wake(state.clone(), project_id);
     Ok("waking")
@@ -956,7 +958,7 @@ async fn wake_env_route(
     caller.require(SCOPE_MANAGE)?;
     let app = app_ref(&state.db, &caller, &org, &app_key).await?;
     let project_id = env_project(&state.db, &app, &env).await?;
-    let st = wake_one(&state, project_id).await?;
+    let st = wake_one(&state, app.org_id, project_id).await?;
     if st == "waking" {
         caller
             .audit(
@@ -994,7 +996,7 @@ async fn wake_app(
     let mut out = vec![];
     let mut any_waking = false;
     for (env, project_id) in envs {
-        let st = wake_one(&state, project_id).await?;
+        let st = wake_one(&state, app.org_id, project_id).await?;
         if st == "waking" {
             any_waking = true;
             caller
