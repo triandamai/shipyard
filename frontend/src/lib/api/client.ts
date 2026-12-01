@@ -11,6 +11,7 @@ import type {
 	ProjectAssignment,
 	MemberProjectAssignment,
 	Project,
+	ProjectState,
 	Service,
 	ServiceEnv,
 	ArtifactSource,
@@ -308,6 +309,11 @@ class ApiClient {
 
 	async getProject(orgId: string, projectId: string): Promise<ApiResponse<Project>> {
 		return this.get(`/orgs/${orgId}/projects/${projectId}`);
+	}
+
+	/** Wake a sleeping environment. 202 → waking, 200 → already running. */
+	async wakeProject(projectId: string): Promise<ApiResponse<{ state: ProjectState }>> {
+		return this.post(`/projects/${projectId}/wake`, {});
 	}
 
 	async deleteProject(orgId: string, projectId: string): Promise<ApiResponse<{ message: string }>> {

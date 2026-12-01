@@ -443,7 +443,14 @@ export interface Project {
 	created_at: string;
 	updated_at: string;
 	labels?: Labels;
+	/** Set when the environment is asleep (app dormancy). */
+	dormant_at?: string | null;
+	state?: ProjectState;
+	/** The org's idle threshold, for the "no visitors for N days" copy. */
+	dormant_after_days?: number | null;
 }
+
+export type ProjectState = 'running' | 'dormant' | 'waking';
 
 /** Key/value labels. Keys under `shipyard.io/` are set by Shipyard. */
 export type Labels = Record<string, string>;

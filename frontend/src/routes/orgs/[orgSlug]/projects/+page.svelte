@@ -11,7 +11,7 @@
 	import { Plus, Package } from '@lucide/svelte';
 	import {
 		PageHeader, Card, Button, Modal, FormField, TextField, InlineAlert,
-		EmptyState, Spinner, Avatar, LabelChips
+		EmptyState, Spinner, Avatar, LabelChips, Badge
 	} from '$lib/components/ui';
 
 	let orgSlug = $derived(page.params.orgSlug ?? '');
@@ -154,6 +154,11 @@
 									<div class="project-name">{project.name}</div>
 									<div class="project-slug">{project.slug}</div>
 									<LabelChips labels={project.labels} />
+									{#if project.state === 'dormant' || project.state === 'waking'}
+										<div class="project-state">
+											<Badge tone="neutral">{project.state === 'waking' ? '◔ Waking' : '☾ Sleeping'}</Badge>
+										</div>
+									{/if}
 								</div>
 							</button>
 						</Card>
@@ -208,6 +213,7 @@
 </Modal>
 
 <style>
+	.project-state { margin-top: 6px; }
 	.projects-scroll {
 		padding: 32px;
 		overflow-y: auto;
