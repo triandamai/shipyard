@@ -98,9 +98,11 @@ pub async fn select_idle_envs(db: &PgPool, now: DateTime<Utc>) -> AppResult<Vec<
         .collect())
 }
 
-/// One sweep: puts every environment idle past its limit to sleep, one at a
+/// One sweep: reconciles leftover dormancy state, then puts every environment idle past its limit to sleep, one at a
 /// time. A failure on one environment is logged and doesn't stop the others.
 pub async fn sweep_once(state: &AppState) -> AppResult<()> {
+    // Repairs don't depend on visit data, so they run even without a heartbeat.
+    super::reconcile::reconcile_dormancy(state, false).await;
     let now = Utc::now();
     if !access_log_healthy(&state.db, now).await {
         tracing::warn!("dormancy sweeper: access-log heartbeat missing or stale, skipping");
@@ -121,8 +123,10 @@ pub async fn sweep_once(state: &AppState) -> AppResult<()> {
     Ok(())
 }
 
-/// Runs `sweep_once` every [`SWEEP_INTERVAL`].
+/// Reconciles once at startup (re-stopping dormant envs a crash may have
+/// left half-woken), then runs `sweep_once` every [`SWEEP_INTERVAL`].
 pub async fn run(state: Arc<AppState>) {
+    super::reconcile::reconcile_dormancy(&state, true).await;
     let mut interval = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         interval.tick().await;

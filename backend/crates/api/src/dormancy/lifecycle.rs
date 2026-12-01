@@ -41,7 +41,7 @@ async fn docker_of(state: &AppState, service_id: Uuid) -> std::sync::Arc<dyn shi
     shipyard_engine::docker_for_service(&state.db, std::sync::Arc::clone(&state.docker), service_id).await
 }
 
-async fn stop_one(state: &AppState, s: &Svc) -> Result<(), String> {
+pub(super) async fn stop_one(state: &AppState, s: &Svc) -> Result<(), String> {
     let d = docker_of(state, s.id).await;
     shipyard_engine::dormancy::stop_one(d.as_ref(), &state.config.docker.label_prefix, s).await
 }
@@ -247,7 +247,7 @@ async fn undo_sleep(state: &AppState, project_id: Uuid, stopped: &[Svc]) {
         }
     }
     if !remove_dormant_route(state, project_id).await && !remove_dormant_route(state, project_id).await {
-        tracing::error!(%project_id, "dormancy: dormant page left in front of running app {project_id}");
+        tracing::error!(%project_id, "dormancy: dormant page left in front of running app {project_id}; the sweeper's reconcile will remove it");
     }
 }
 
