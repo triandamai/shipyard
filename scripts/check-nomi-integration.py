@@ -341,6 +341,8 @@ def main():
                     check("rollback deployment succeeded", status == "succeeded", status)
                 r = c.call("POST", f"/orgs/{org}/apps/{app}/envs/staging/restart", {})
                 check("restart applies current env", r[0] == 200 and "web" in (data(r) or {}).get("restarted", []), errmsg(r))
+                r = c.call("POST", f"/orgs/{org}/apps/{app}/envs/staging/wake", {})
+                check("wake on an awake env is 200 running", r[0] == 200 and (data(r) or {}).get("state") == "running", errmsg(r))
                 r = c.call("GET", f"/orgs/{org}/apps/{app}/envs/staging/services/web/logs?tail=20")
                 check("runtime logs readable", r[0] == 200, errmsg(r))
                 lines = (data(r) or {}).get("lines", [])
