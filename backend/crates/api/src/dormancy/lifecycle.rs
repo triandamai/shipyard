@@ -41,21 +41,27 @@ fn swarm_name(state: &AppState, service_id: Uuid) -> String {
     format!("{}-{}", state.config.docker.label_prefix, service_id)
 }
 
+/// The Docker engine for a service's node (dedicated nodes), else the local one.
+async fn docker_of(state: &AppState, service_id: Uuid) -> std::sync::Arc<dyn shipyard_docker::engine::DockerEngine> {
+    shipyard_engine::docker_for_service(&state.db, std::sync::Arc::clone(&state.docker), service_id).await
+}
+
 async fn stop_one(state: &AppState, s: &Svc) -> Result<(), String> {
     if s.kind == "docker_compose" {
         compose_stop(&s.directory_path, s.id).await
     } else if s.child {
         // Compose children may not be Swarm services; the parent's `compose
         // stop` is what stops them (same best-effort as the stop endpoint).
-        let _ = state.docker.scale_service(&swarm_name(state, s.id), 0).await;
+        let _ = docker_of(state, s.id).await.scale_service(&swarm_name(state, s.id), 0).await;
         Ok(())
     } else {
-        state.docker.scale_service(&swarm_name(state, s.id), 0).await.map_err(|e| e.to_string())
+        docker_of(state, s.id).await.scale_service(&swarm_name(state, s.id), 0).await.map_err(|e| e.to_string())
     }
 }
 
 async fn start_one(state: &AppState, s: &Svc) -> Result<(), String> {
-    shipyard_engine::dormancy::start_one(&*state.docker, &state.config.docker.label_prefix, s).await
+    let d = docker_of(state, s.id).await;
+    shipyard_engine::dormancy::start_one(d.as_ref(), &state.config.docker.label_prefix, s).await
 }
 
 fn db_err(e: sqlx::Error) -> AppError {
@@ -128,6 +134,10 @@ pub async fn sleep_env(state: &AppState, project_id: Uuid, idle_days: i32) -> Ap
                     p.woken_at,
                     p.created_at
                 ) <= NOW() - make_interval(days => $2), false)
+                AND NOT EXISTS (
+                    SELECT 1 FROM deployments d JOIN services s ON s.id = d.service_id
+                     WHERE s.project_id = p.id AND d.status IN ('pending', 'queued', 'running')
+                )
            FROM projects p WHERE p.id = $1",
     )
     .bind(project_id)
@@ -319,7 +329,7 @@ pub fn spawn_wake(state: AppState, project_id: Uuid) -> WakeOutcome {
 async fn wake_claimed(state: &AppState, project_id: Uuid, guard: Guard) -> AppResult<WakeOutcome> {
     let core = shipyard_engine::dormancy::wake_core(
         &state.db,
-        &*state.docker,
+        std::sync::Arc::clone(&state.docker),
         &state.config.docker.label_prefix,
         project_id,
         &guard,
@@ -330,16 +340,7 @@ async fn wake_claimed(state: &AppState, project_id: Uuid, guard: Guard) -> AppRe
     };
 
     tracing::info!(%project_id, services = service_ids.len(), "dormancy: environment woken");
-    audit(state, "env.woken", project_id, serde_json::json!({ "services": service_ids })).await;
-    if let Some((org, app, env)) = integration_app(state, project_id).await {
-        events::emit(
-            &state.db,
-            Scope::project(org_id, project_id),
-            "app.woken",
-            serde_json::json!({ "org": org, "app": app, "env": env, "woken_at": woken_at }),
-        )
-        .await;
-    }
+    shipyard_engine::dormancy::announce_woken(&state.db, org_id, project_id, woken_at, &service_ids).await;
     notify_topology(state, org_id, project_id, "env_woken").await;
     Ok(WakeOutcome::Woken)
 }

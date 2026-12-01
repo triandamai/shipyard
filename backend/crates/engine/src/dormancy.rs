@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -85,6 +86,11 @@ pub fn claim(id: Uuid, op: Op) -> Option<Guard> {
     }
     map.insert(id, op);
     Some(Guard(id))
+}
+
+/// What currently holds `id`, if anything.
+pub fn holder(id: Uuid) -> Option<Op> {
+    in_flight().get(&id).copied()
 }
 
 /// True while a wake runs for `id` in this process.
@@ -219,14 +225,14 @@ const READY_TIMEOUT: Duration = Duration::from_secs(60);
 const READY_POLL: Duration = Duration::from_secs(2);
 
 /// Polls until every service runs or [`READY_TIMEOUT`] passes. True if all run.
-async fn wait_running(docker: &dyn DockerEngine, label_prefix: &str, services: &[Svc]) -> bool {
+async fn wait_running(label_prefix: &str, services: &[(Svc, Arc<dyn DockerEngine>)]) -> bool {
     let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
-    let mut pending: Vec<&Svc> = services.iter().collect();
+    let mut pending: Vec<&(Svc, Arc<dyn DockerEngine>)> = services.iter().collect();
     loop {
         let mut still = Vec::new();
-        for s in pending {
-            if !is_running(docker, label_prefix, s).await {
-                still.push(s);
+        for entry in pending {
+            if !is_running(entry.1.as_ref(), label_prefix, &entry.0).await {
+                still.push(entry);
             }
         }
         pending = still;
@@ -261,7 +267,7 @@ fn db_err(e: sqlx::Error) -> AppError {
 /// a dormant environment is left untouched rather than marked awake.
 pub async fn wake_core(
     db: &PgPool,
-    docker: &dyn DockerEngine,
+    base: Arc<dyn DockerEngine>,
     label_prefix: &str,
     project_id: Uuid,
     _guard: &Guard,
@@ -305,12 +311,18 @@ pub async fn wake_core(
     let mut services: Vec<Svc> = rows.into_iter().map(to_svc).collect();
     start_order(&mut services);
 
-    for s in &services {
-        if let Err(e) = start_one(docker, label_prefix, s).await {
+    // Each service on its own node's engine (dedicated nodes), `base` otherwise.
+    let mut placed: Vec<(Svc, Arc<dyn DockerEngine>)> = Vec::with_capacity(services.len());
+    for s in services {
+        let d = crate::docker_for_service(db, Arc::clone(&base), s.id).await;
+        placed.push((s, d));
+    }
+    for (s, d) in &placed {
+        if let Err(e) = start_one(d.as_ref(), label_prefix, s).await {
             tracing::error!(%project_id, service_id = %s.id, "dormancy: starting service failed: {e}");
         }
     }
-    if !wait_running(docker, label_prefix, &services).await {
+    if !wait_running(label_prefix, &placed).await {
         // The app's own 502 is more honest than "sleeping" from here on.
         tracing::warn!(%project_id, "dormancy: services not all running after {}s, removing the page anyway", READY_TIMEOUT.as_secs());
     }
@@ -344,35 +356,116 @@ pub async fn wake_core(
             "could not remove the dormant route for project {project_id}; retry the wake to remove it"
         )));
     }
-    Ok(WakeCore::Woken { org_id, woken_at, service_ids: services.iter().map(|s| s.id).collect() })
+    Ok(WakeCore::Woken { org_id, woken_at, service_ids: placed.iter().map(|(s, _)| s.id).collect() })
 }
 
-/// After a successful deploy or rollback: if the environment is dormant, wake
-/// all of it (not just the redeployed service). Skipped when a sleep or wake
-/// already holds the environment. Failures are logged, never returned: the
-/// deploy itself succeeded.
-pub async fn wake_after_deploy(db: &PgPool, docker: &dyn DockerEngine, label_prefix: &str, project_id: Uuid) {
-    let dormant: Option<bool> = match sqlx::query_scalar("SELECT dormant_at IS NOT NULL FROM projects WHERE id = $1")
+/// Records a finished wake for observers: the `env.woken` audit row and, for
+/// integration apps, the `app.woken` event. Shared by the API wake and the
+/// deploy-triggered wake.
+pub async fn announce_woken(
+    db: &PgPool,
+    org_id: Uuid,
+    project_id: Uuid,
+    woken_at: DateTime<Utc>,
+    service_ids: &[Uuid],
+) {
+    let _ = sqlx::query(
+        r#"INSERT INTO audit_logs
+               (id, user_id, actor_type, actor_id, actor_name,
+                action, resource_type, resource_id, ip_address, metadata, created_at)
+           VALUES ($1, NULL, 'system', NULL, 'dormancy', 'env.woken', 'project', $2, NULL, $3, NOW())"#,
+    )
+    .bind(Uuid::now_v7())
+    .bind(project_id)
+    .bind(serde_json::json!({ "services": service_ids }))
+    .execute(db)
+    .await;
+    let app: Option<(Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT o.external_id, a.app_key, p.environment
+           FROM projects p
+           JOIN integration_apps a ON a.id = p.app_id
+           JOIN organizations o ON o.id = p.org_id
+          WHERE p.id = $1",
+    )
+    .bind(project_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    if let Some((org, app, env)) = app {
+        shipyard_db::events::emit(
+            db,
+            shipyard_db::events::Scope::project(org_id, project_id),
+            "app.woken",
+            serde_json::json!({ "org": org, "app": app, "env": env, "woken_at": woken_at }),
+        )
+        .await;
+    }
+}
+
+async fn is_dormant(db: &PgPool, project_id: Uuid) -> Option<bool> {
+    match sqlx::query_scalar("SELECT dormant_at IS NOT NULL FROM projects WHERE id = $1")
         .bind(project_id)
         .fetch_optional(db)
         .await
     {
         Ok(v) => v,
         Err(e) => {
-            tracing::error!(%project_id, "dormancy: checking dormancy after deploy failed: {e}");
-            return;
+            tracing::error!(%project_id, "dormancy: checking dormancy failed: {e}");
+            None
         }
-    };
-    if dormant != Some(true) {
+    }
+}
+
+async fn wake_claimed_after_deploy(db: &PgPool, base: Arc<dyn DockerEngine>, label_prefix: &str, project_id: Uuid, guard: Guard) {
+    match wake_core(db, base, label_prefix, project_id, &guard).await {
+        Ok(WakeCore::Woken { org_id, woken_at, service_ids }) => {
+            announce_woken(db, org_id, project_id, woken_at, &service_ids).await;
+        }
+        Ok(WakeCore::AlreadyAwake) => {}
+        Err(e) => tracing::error!(%project_id, "dormancy: waking after deploy failed: {e}"),
+    }
+}
+
+/// How long a deploy waits for a sleep to finish before giving up on waking.
+const SLEEP_WAIT_POLL: Duration = Duration::from_secs(2);
+const SLEEP_WAIT_MAX: Duration = Duration::from_secs(120);
+
+/// After a successful deploy or rollback: if the environment is dormant, wake
+/// all of it (not just the redeployed service), each service on its own node's
+/// Docker (`base` is the local engine). A wake already running makes this a
+/// no-op; a sleep holding the environment is waited out in the background and
+/// the environment is re-checked afterwards. Failures are logged, never
+/// returned: the deploy itself succeeded.
+pub async fn wake_after_deploy(db: &PgPool, base: Arc<dyn DockerEngine>, label_prefix: &str, project_id: Uuid) {
+    if is_dormant(db, project_id).await != Some(true) {
         return;
     }
-    let Some(guard) = claim(project_id, Op::Wake) else {
-        tracing::info!(%project_id, "dormancy: sleep or wake already running, not waking after deploy");
+    if let Some(guard) = claim(project_id, Op::Wake) {
+        wake_claimed_after_deploy(db, base, label_prefix, project_id, guard).await;
         return;
-    };
-    if let Err(e) = wake_core(db, docker, label_prefix, project_id, &guard).await {
-        tracing::error!(%project_id, "dormancy: waking after deploy failed: {e}");
     }
+    if holder(project_id) != Some(Op::Sleep) {
+        tracing::info!(%project_id, "dormancy: wake already running, not waking after deploy");
+        return;
+    }
+    let (db, prefix) = (db.clone(), label_prefix.to_string());
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + SLEEP_WAIT_MAX;
+        loop {
+            tokio::time::sleep(SLEEP_WAIT_POLL).await;
+            if let Some(guard) = claim(project_id, Op::Wake) {
+                if is_dormant(&db, project_id).await == Some(true) {
+                    wake_claimed_after_deploy(&db, base, &prefix, project_id, guard).await;
+                }
+                return;
+            }
+            if holder(project_id) != Some(Op::Sleep) || tokio::time::Instant::now() >= deadline {
+                tracing::warn!(%project_id, "dormancy: gave up waking after deploy while a sleep held the environment");
+                return;
+            }
+        }
+    });
 }
 
 /// Parses `dormant-<full uuid>.yml` back into the project id; `None` for any
@@ -440,6 +533,17 @@ mod tests {
         });
         assert!(r.is_err());
         assert!(claim(id, Op::Sleep).is_some());
+    }
+
+    #[test]
+    fn holder_reports_the_claiming_op() {
+        let id = Uuid::now_v7();
+        assert_eq!(holder(id), None);
+        let g = claim(id, Op::Sleep).unwrap();
+        assert_eq!(holder(id), Some(Op::Sleep));
+        drop(g);
+        let _g = claim(id, Op::Wake).unwrap();
+        assert_eq!(holder(id), Some(Op::Wake));
     }
 
     #[test]

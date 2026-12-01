@@ -174,3 +174,17 @@ async fn sweep_skips_when_heartbeat_stale() {
     put(now - Duration::minutes(5)).await;
     assert!(access_log_healthy(&pool, now).await, "5 min old heartbeat");
 }
+
+#[tokio::test]
+#[ignore = "requires a reachable Postgres database (see TEST_DATABASE_URL)"]
+async fn skips_env_with_a_deploy_in_flight() {
+    let pool = pool().await;
+    for status in ["pending", "queued", "running"] {
+        let e = seed_env(&pool, "free", true).await;
+        set_visit(&pool, &e, 10).await;
+        assert_eq!(selected(&pool, &e).await, Some(3), "idle env is selected before the deploy");
+        sqlx::query("INSERT INTO deployments (service_id, status) VALUES ($1, $2::deployment_status)")
+            .bind(e.service_id).bind(status).execute(&pool).await.unwrap();
+        assert_eq!(selected(&pool, &e).await, None, "{status} deploy keeps the env awake");
+    }
+}

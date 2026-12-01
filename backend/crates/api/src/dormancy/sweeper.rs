@@ -73,6 +73,10 @@ pub async fn select_idle_envs(db: &PgPool, now: DateTime<Utc>) -> AppResult<Vec<
                LEFT JOIN plans pl ON pl.id = o.plan_id
                LEFT JOIN org_quota q ON q.org_id = o.id
               WHERE p.dormant_at IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM deployments d JOIN services ds ON ds.id = d.service_id
+                     WHERE ds.project_id = p.id AND d.status IN ('pending', 'queued', 'running')
+                )
                 AND EXISTS (
                     SELECT 1 FROM services s
                      WHERE s.project_id = p.id
