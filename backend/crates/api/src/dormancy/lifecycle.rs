@@ -303,6 +303,10 @@ pub async fn sleep_env(state: &AppState, project_id: Uuid, idle_days: i32) -> Ap
     for s in &services {
         if let Err(e) = stop_one(state, s).await {
             tracing::error!(%project_id, service_id = %s.id, "dormancy: stopping service failed: {e}");
+            // The failed stop may have half-happened (partial compose stop, a
+            // scale that applied but errored): restart it too. Starting an
+            // already-running service is harmless.
+            stopped.push(s.clone());
             undo_sleep(state, project_id, &stopped).await;
             return Err(AppError::Docker(format!("could not stop service {}: {e}", s.id)));
         }
@@ -381,7 +385,9 @@ async fn undo_sleep(state: &AppState, project_id: Uuid, stopped: &[Svc]) {
             tracing::error!(%project_id, service_id = %s.id, "dormancy: restarting after failed sleep: {e}");
         }
     }
-    remove_dormant_route(state, project_id).await;
+    if !remove_dormant_route(state, project_id).await && !remove_dormant_route(state, project_id).await {
+        tracing::error!(%project_id, "dormancy: dormant page left in front of running app {project_id}");
+    }
 }
 
 // ─── Wake ────────────────────────────────────────────────────────────────────
@@ -430,6 +436,9 @@ async fn wake_claimed(state: &AppState, project_id: Uuid, _guard: Guard) -> AppR
         return Err(AppError::NotFound(format!("project {project_id} not found")));
     };
     if dormant_at.is_none() {
+        // Self-heal a file left behind by an earlier wake whose route removal
+        // failed after dormancy was cleared.
+        remove_dormant_route(state, project_id).await;
         return Ok(WakeOutcome::AlreadyAwake);
     }
 
@@ -455,12 +464,6 @@ async fn wake_claimed(state: &AppState, project_id: Uuid, _guard: Guard) -> AppR
         tracing::warn!(%project_id, "dormancy: services not all running after {}s, removing the page anyway", READY_TIMEOUT.as_secs());
     }
 
-    if !remove_dormant_route(state, project_id).await {
-        return Err(AppError::Internal(format!(
-            "could not remove the dormant route for project {project_id}; it stays dormant"
-        )));
-    }
-
     let mut tx = state.db.begin().await.map_err(db_err)?;
     sqlx::query(
         "UPDATE services
@@ -480,6 +483,16 @@ async fn wake_claimed(state: &AppState, project_id: Uuid, _guard: Guard) -> AppR
     .await
     .map_err(db_err)?;
     tx.commit().await.map_err(db_err)?;
+
+    // Clear dormancy before dropping the page: if the DB write fails the page
+    // stays up and the env stays "dormant" (consistent, retryable); if the
+    // removal fails after it, a retried wake is AlreadyAwake and self-heals.
+    if !remove_dormant_route(state, project_id).await {
+        tracing::error!(%project_id, "dormancy: dormant page left in front of running app {project_id}");
+        return Err(AppError::Internal(format!(
+            "could not remove the dormant route for project {project_id}; retry the wake to remove it"
+        )));
+    }
 
     tracing::info!(%project_id, services = services.len(), "dormancy: environment woken");
     let ids: Vec<Uuid> = services.iter().map(|s| s.id).collect();
