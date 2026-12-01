@@ -102,10 +102,13 @@ impl VisitBuffer {
         if is_bot_user_agent(ua) {
             return;
         }
-        let service = line
-            .get("ServiceName")
-            .and_then(|v| v.as_str())
-            .and_then(service_id_from_traefik_name);
+        let service_name = line.get("ServiceName").and_then(|v| v.as_str());
+        // The sleeping page (`/_dormant`) is served by the backend under the
+        // app's own host; a visit there must not keep a dormant app "active".
+        if service_name.is_some_and(|n| n.starts_with("shipyard-backend")) {
+            return;
+        }
+        let service = service_name.and_then(service_id_from_traefik_name);
         if let Some(id) = service {
             inner.service_ids.insert(id);
         } else if let Some(host) = line.get("RequestHost").and_then(|v| v.as_str()) {
@@ -222,6 +225,17 @@ mod tests {
         assert!(inner.seen_any);
         assert_eq!(inner.service_ids.len(), 1);
         assert_eq!(inner.hosts.iter().collect::<Vec<_>>(), vec!["app.example.com"]);
+    }
+
+    #[test]
+    fn sleeping_page_requests_are_not_visits() {
+        let buf = VisitBuffer::new();
+        let ua = "Mozilla/5.0 Chrome/120";
+        buf.record(&json!({"ServiceName":"shipyard-backend@file","RequestHost":"app.example.com","request_User-Agent":ua}));
+        buf.record(&json!({"ServiceName":"shipyard-backend","RequestHost":"b.example.com","request_User-Agent":ua}));
+        let inner = buf.lock();
+        assert!(inner.seen_any, "still a heartbeat");
+        assert!(inner.hosts.is_empty() && inner.service_ids.is_empty());
     }
 
     #[test]
