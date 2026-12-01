@@ -119,7 +119,8 @@ pub struct QuotaPatch {
     pub cpu_cores: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<i32>,
-    /// Absent/null = inherit plan; -1 = never sleep; else >= 1 days.
+    /// Absent/null = unchanged (an existing override is kept; a new org inherits
+    /// the plan); -1 = never sleep; else >= 1 days.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dormant_after_days: Option<i32>,
 }

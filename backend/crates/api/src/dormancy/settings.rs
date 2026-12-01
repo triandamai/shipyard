@@ -9,8 +9,9 @@ use uuid::Uuid;
 pub fn resolve_dormant(plan: Option<i32>, override_: Option<i32>) -> Option<i32> {
     match override_ {
         Some(-1) => None,
-        Some(v) => Some(v),
-        None => plan,
+        Some(v) if v >= 1 => Some(v),
+        // Invalid overrides (0, < -1) are ignored; fall back to the plan.
+        _ => plan,
     }
 }
 
@@ -41,5 +42,7 @@ mod tests {
         assert_eq!(resolve_dormant(None, Some(5)), Some(5));
         assert_eq!(resolve_dormant(Some(3), Some(-1)), None);
         assert_eq!(resolve_dormant(None, None), None);
+        assert_eq!(resolve_dormant(Some(3), Some(0)), Some(3));
+        assert_eq!(resolve_dormant(Some(3), Some(-5)), Some(3));
     }
 }

@@ -297,9 +297,31 @@ struct PutOrgQuotaRequest {
     node_count: i32,
     cpu_cores: i32,
     memory_mb: i32,
-    /// None = inherit plan, -1 = never, else >= 1 days.
-    #[serde(default)]
-    dormant_after_days: Option<i32>,
+    /// Absent = unchanged; null = inherit plan; -1 = never; else >= 1 days.
+    #[serde(default, deserialize_with = "double_option")]
+    dormant_after_days: Option<Option<i32>>,
+}
+
+/// Plan idle limit: null (never) or >= 1 days.
+fn validate_plan_dormant(v: Option<i32>) -> Result<(), ApiAppError> {
+    if matches!(v, Some(d) if d < 1) {
+        return Err(ApiAppError(AppError::BadRequest(
+            "dormant_after_days must be >= 1 or null (never)".to_string(),
+        )));
+    }
+    Ok(())
+}
+
+/// Org idle override: null (inherit), -1 (never) or >= 1 days.
+fn validate_org_dormant(v: Option<i32>) -> Result<(), ApiAppError> {
+    if let Some(d) = v {
+        if d < -1 || d == 0 {
+            return Err(ApiAppError(AppError::BadRequest(format!(
+                "dormant_after_days must be -1 (unlimited) or >= 1, got {d}"
+            ))));
+        }
+    }
+    Ok(())
 }
 
 async fn put_org_quota(
@@ -310,13 +332,9 @@ async fn put_org_quota(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_admin_access(&state.db, auth.user_id, "shipyard:admin:organization:manage").await?;
 
-    if let Some(d) = body.dormant_after_days {
-        if d < -1 || d == 0 {
-            return Err(ApiAppError(AppError::BadRequest(format!(
-                "dormant_after_days must be -1 (unlimited) or >= 1, got {d}"
-            ))));
-        }
-    }
+    validate_org_dormant(body.dormant_after_days.flatten())?;
+    let dormant_set = body.dormant_after_days.is_some();
+    let dormant_val = body.dormant_after_days.flatten();
 
     sqlx::query(
         "INSERT INTO org_quota
@@ -334,7 +352,8 @@ async fn put_org_quota(
              node_count               = EXCLUDED.node_count,
              cpu_cores                = EXCLUDED.cpu_cores,
              memory_mb                = EXCLUDED.memory_mb,
-             dormant_after_days       = EXCLUDED.dormant_after_days,
+             dormant_after_days       = CASE WHEN $12 THEN EXCLUDED.dormant_after_days
+                                             ELSE org_quota.dormant_after_days END,
              updated_at               = NOW()",
     )
     .bind(org_id)
@@ -347,7 +366,8 @@ async fn put_org_quota(
     .bind(body.node_count)
     .bind(body.cpu_cores)
     .bind(body.memory_mb)
-    .bind(body.dormant_after_days)
+    .bind(dormant_val)
+    .bind(dormant_set)
     .execute(&state.db)
     .await
     .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
@@ -1055,6 +1075,7 @@ async fn create_plan(
     Json(body): Json<CreatePlanRequest>,
 ) -> Result<Json<ApiResponse<Plan>>, ApiAppError> {
     require_admin_access(&state.db, auth.user_id, "shipyard:admin:plan:manage").await?;
+    validate_plan_dormant(body.dormant_after_days)?;
 
     let plan: Plan = sqlx::query_as::<_, Plan>(
         r#"INSERT INTO plans
@@ -1118,6 +1139,8 @@ async fn update_plan(
     Json(body): Json<UpdatePlanRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_admin_access(&state.db, auth.user_id, "shipyard:admin:plan:manage").await?;
+    // Validate before any write so a bad value cannot leave a partial update.
+    validate_plan_dormant(body.dormant_after_days.flatten())?;
 
     if let Some(v) = body.enabled {
         sqlx::query("UPDATE plans SET enabled = $2, updated_at = NOW() WHERE id = $1")
@@ -1170,11 +1193,6 @@ async fn update_plan(
             .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
     }
     if let Some(v) = body.dormant_after_days {
-        if matches!(v, Some(d) if d < 1) {
-            return Err(ApiAppError(AppError::BadRequest(
-                "dormant_after_days must be >= 1 or null (never)".to_string(),
-            )));
-        }
         sqlx::query("UPDATE plans SET dormant_after_days = $2, updated_at = NOW() WHERE id = $1")
             .bind(plan_id).bind(v).execute(&state.db).await
             .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
@@ -1877,3 +1895,26 @@ pub async fn admin_get_logs_stats(
 }
 
 
+
+#[cfg(test)]
+mod dormant_validation_tests {
+    use super::*;
+
+    #[test]
+    fn plan_dormant_validation() {
+        assert!(validate_plan_dormant(None).is_ok());
+        assert!(validate_plan_dormant(Some(1)).is_ok());
+        assert!(validate_plan_dormant(Some(0)).is_err());
+        assert!(validate_plan_dormant(Some(-5)).is_err());
+        assert!(validate_plan_dormant(Some(-1)).is_err());
+    }
+
+    #[test]
+    fn org_dormant_validation() {
+        assert!(validate_org_dormant(None).is_ok());
+        assert!(validate_org_dormant(Some(-1)).is_ok());
+        assert!(validate_org_dormant(Some(7)).is_ok());
+        assert!(validate_org_dormant(Some(0)).is_err());
+        assert!(validate_org_dormant(Some(-2)).is_err());
+    }
+}
