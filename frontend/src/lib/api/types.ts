@@ -182,6 +182,8 @@ export interface Plan {
 	max_orgs: number;
 	max_parallel_deployments: number;
 	max_git_providers: number;
+	/** Days idle before apps sleep; null = never. */
+	dormant_after_days: number | null;
 	price_monthly: number;
 }
 
@@ -210,6 +212,8 @@ export interface OrgQuota {
 	node_count: number;
 	cpu_cores: number;
 	memory_mb: number;
+	/** Per-org idle override: null = inherit plan, -1 = never. */
+	dormant_after_days?: number | null;
 	projects_used: number;
 	members_used: number;
 }
