@@ -109,8 +109,9 @@
 			if (st === 'running') {
 				waking = false;
 				syncTopology(orgId, projectId);
-			} else if (st === 'dormant' || Date.now() - startedAt > WAKE_TIMEOUT_MS) {
-				// The server only reports dormant again if the background wake failed.
+			} else if ((st === 'dormant' && !wakePosting) || Date.now() - startedAt > WAKE_TIMEOUT_MS) {
+				// The server only reports dormant again if the background wake failed;
+				// until the wake POST has answered (202), dormant is just the old state.
 				waking = false;
 				wakeError = WAKE_FAIL_MSG;
 			}
