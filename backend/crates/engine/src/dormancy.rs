@@ -4,6 +4,8 @@
 //! dormancy when it deploys into a sleeping environment. The engine crate can't
 //! depend on the API crate, so the pieces both sides need live here.
 
+use shipyard_common::error::{AppError, AppResult};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 /// File name of a project's dormant Traefik file-provider config, inside
@@ -24,6 +26,34 @@ pub async fn remove_dormant_file(dynamic_config_dir: &str, project_id: Uuid) -> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Clears a project's dormancy after a deploy (or teardown): DB first
+/// (`dormant_at = NULL, woken_at = NOW()`, only if it was dormant, so a deploy
+/// into an awake environment is a cheap no-op), then the dormant file. A file
+/// that can't be removed is logged; the wake path's self-heal retries it.
+pub async fn clear_dormancy(db: &PgPool, dynamic_dir: Option<&str>, project_id: Uuid) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE projects SET dormant_at = NULL, woken_at = NOW() WHERE id = $1 AND dormant_at IS NOT NULL",
+    )
+    .bind(project_id)
+    .execute(db)
+    .await
+    .map_err(|e| AppError::Database(e.to_string()))?;
+    if let Some(dir) = dynamic_dir {
+        if let Err(e) = remove_dormant_file(dir, project_id).await {
+            tracing::error!(%project_id, "dormancy: removing dormant file failed: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// Parses `dormant-<full uuid>.yml` back into the project id; `None` for any
+/// other file name.
+pub fn parse_dormant_file_name(name: &str) -> Option<Uuid> {
+    let id = name.strip_prefix("dormant-")?.strip_suffix(".yml")?;
+    let parsed = Uuid::parse_str(id).ok()?;
+    (dormant_file_name(parsed) == name).then_some(parsed)
 }
 
 #[cfg(test)]
@@ -53,5 +83,15 @@ mod tests {
         remove_dormant_file(d, id).await.unwrap();
         assert!(!path.exists());
         remove_dormant_file(d, id).await.unwrap();
+    }
+
+    #[test]
+    fn parses_dormant_file_names() {
+        let id = Uuid::now_v7();
+        assert_eq!(parse_dormant_file_name(&dormant_file_name(id)), Some(id));
+        assert_eq!(parse_dormant_file_name("dormant-0193a1b2.yml"), None);
+        assert_eq!(parse_dormant_file_name("efg-0193a1b2.yml"), None);
+        assert_eq!(parse_dormant_file_name(&format!("dormant-{id}.yaml")), None);
+        assert_eq!(parse_dormant_file_name(&format!("dormant-{}.yml", id.simple())), None);
     }
 }

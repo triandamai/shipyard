@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::resources::{hostname_to_router_name, is_convenience_domain};
 use crate::AppState;
 
-pub use shipyard_engine::dormancy::dormant_file_name;
+pub use shipyard_engine::dormancy::{clear_dormancy, dormant_file_name};
 
 /// Above every app router, so the dormant routes win while the file exists.
 pub const DORMANT_ROUTER_PRIORITY: u32 = 10_000;

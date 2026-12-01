@@ -1315,15 +1315,80 @@ pub async fn cleanup_unused_registry_artifacts(
     })
 }
 
+/// Pure part of the dormant-file scan: of `names` (entries of the Traefik
+/// dynamic dir), the `dormant-<uuid>.yml` ones whose project id is not in
+/// `existing`, with that id.
+pub fn orphaned_dormant_files(
+    names: &[String],
+    existing: &std::collections::HashSet<Uuid>,
+) -> Vec<(String, Uuid)> {
+    names
+        .iter()
+        .filter_map(|n| {
+            let id = shipyard_engine::dormancy::parse_dormant_file_name(n)?;
+            (!existing.contains(&id)).then(|| (n.clone(), id))
+        })
+        .collect()
+}
+
+/// Reports `dormant-<project id>.yml` files in the Traefik dynamic dir whose
+/// project no longer exists: left behind, they'd keep serving the sleeping page
+/// for the dead project's domains. A missing dir or failed query reports nothing.
+async fn scan_dormant_files(db: &PgPool, dir: &Path, orphans: &mut Vec<DiscoveredOrphan>) {
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let mut names = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        names.push(entry.file_name().to_string_lossy().to_string());
+    }
+    let ids: Vec<Uuid> = names
+        .iter()
+        .filter_map(|n| shipyard_engine::dormancy::parse_dormant_file_name(n))
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let existing: Vec<Uuid> = match sqlx::query_scalar("SELECT id FROM projects WHERE id = ANY($1)")
+        .bind(&ids)
+        .fetch_all(db)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("dormant file scan: project lookup failed: {e}");
+            return;
+        }
+    };
+    let existing: std::collections::HashSet<Uuid> = existing.into_iter().collect();
+    for (name, id) in orphaned_dormant_files(&names, &existing) {
+        let path = dir.join(&name);
+        let size = tokio::fs::metadata(&path).await.map(|m| m.len() as i64).unwrap_or(0);
+        orphans.push(DiscoveredOrphan {
+            orphan_type: OrphanType::Directory,
+            identifier: name,
+            path: path.to_string_lossy().to_string(),
+            size_bytes: size,
+            details: Some(format!("Dormant Traefik file for deleted project {id}")),
+        });
+    }
+}
+
 /// Walks the filesystem, checks Docker volumes, synchronizes with the `orphans` table,
 /// and returns the current set of orphaned resources.
 pub async fn scan_and_reconcile_orphans(
     db: &PgPool,
     data_dir: &str,
     docker: Option<(&dyn DockerEngine, &str)>,
+    dynamic_dir: Option<&str>,
 ) -> AppResult<Vec<OrphanResource>> {
     let settings = get_cleanup_settings(db).await;
     let mut discovered = scan_filesystem_orphans(db, data_dir).await?;
+
+    if let Some(dir) = dynamic_dir {
+        scan_dormant_files(db, Path::new(dir), &mut discovered).await;
+    }
 
     if let Some((d, prefix)) = docker {
         scan_docker_orphan_volumes(db, d, prefix, &mut discovered).await;
@@ -1593,6 +1658,22 @@ pub async fn delete_orphan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orphaned_dormant_files_matches_full_ids_only() {
+        let alive = Uuid::parse_str("0193a1b2-c3d4-7e5f-8071-8293a4b5c6d7").unwrap();
+        // Same first 8 hex chars as `alive`, but a different project.
+        let dead = Uuid::parse_str("0193a1b2-ffff-7e5f-8071-000000000001").unwrap();
+        let names = vec![
+            shipyard_engine::dormancy::dormant_file_name(alive),
+            shipyard_engine::dormancy::dormant_file_name(dead),
+            "efg-0193a1b2.yml".to_string(),
+            "dormant-notauuid.yml".to_string(),
+        ];
+        let existing = std::collections::HashSet::from([alive]);
+        let got = orphaned_dormant_files(&names, &existing);
+        assert_eq!(got, vec![(shipyard_engine::dormancy::dormant_file_name(dead), dead)]);
+    }
 
     #[test]
     fn test_is_safe_to_delete_rejects_dangerous_paths() {

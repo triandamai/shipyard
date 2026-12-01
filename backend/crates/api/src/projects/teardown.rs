@@ -121,6 +121,14 @@ pub async fn teardown_project(
     }
     report.domains = dns.len();
 
+    // The dormant file is keyed by project id, not service slug: drop it so a
+    // deleted environment doesn't keep serving the sleeping page.
+    if let Some(dir) = state.config.traefik.dynamic_config_dir.as_deref() {
+        if let Err(e) = shipyard_engine::dormancy::remove_dormant_file(dir, project_id).await {
+            tracing::warn!(%project_id, "removing dormant file: {e}");
+        }
+    }
+
     sqlx::query("DELETE FROM projects WHERE id = $1")
         .bind(project_id)
         .execute(&state.db)

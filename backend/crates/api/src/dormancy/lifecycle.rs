@@ -403,6 +403,33 @@ pub enum WakeOutcome {
     InProgress,
 }
 
+/// If `project_id` is dormant, wakes it (waiting for it) and returns the
+/// outcome; `None` when it isn't dormant, so the caller carries on as usual.
+pub async fn wake_if_dormant(state: &AppState, project_id: Uuid) -> AppResult<Option<WakeOutcome>> {
+    let dormant: Option<bool> = sqlx::query_scalar("SELECT dormant_at IS NOT NULL FROM projects WHERE id = $1")
+        .bind(project_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(db_err)?;
+    if dormant != Some(true) {
+        return Ok(None);
+    }
+    wake_env(state, project_id).await.map(Some)
+}
+
+/// [`wake_if_dormant`] for the project that owns `service_id`.
+pub async fn wake_if_service_dormant(state: &AppState, service_id: Uuid) -> AppResult<Option<WakeOutcome>> {
+    let project_id: Option<Uuid> = sqlx::query_scalar("SELECT project_id FROM services WHERE id = $1")
+        .bind(service_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(db_err)?;
+    match project_id {
+        Some(p) => wake_if_dormant(state, p).await,
+        None => Ok(None),
+    }
+}
+
 /// Wakes a dormant environment and waits for it.
 pub async fn wake_env(state: &AppState, project_id: Uuid) -> AppResult<WakeOutcome> {
     let Some(guard) = claim(project_id, Op::Wake) else {

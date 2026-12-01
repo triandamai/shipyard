@@ -316,7 +316,8 @@ async fn migrate_node_services(
             state.db.clone(),
             Arc::clone(&state.registry_storage),
         ))
-        .with_registry_hostname(state.config.registry.hostname.clone());
+        .with_registry_hostname(state.config.registry.hostname.clone())
+        .with_dynamic_config_dir(state.config.traefik.dynamic_config_dir.clone());
 
         let service_id = svc.service_id;
         let source_ref = svc.source_ref.clone();

@@ -572,6 +572,7 @@ pub(super) fn engine(state: &AppState) -> DeploymentEngine {
         Arc::clone(&state.registry_storage),
     ))
     .with_registry_hostname(state.config.registry.hostname.clone())
+    .with_dynamic_config_dir(state.config.traefik.dynamic_config_dir.clone())
 }
 
 /// The environment's project, created on first use.

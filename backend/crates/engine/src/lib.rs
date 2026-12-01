@@ -96,6 +96,9 @@ pub struct DeploymentEngine {
     /// after a successful `docker build`, making them available for cross-node pulls.
     /// When empty, only a metadata record is written (legacy behaviour).
     pub registry_hostname: String,
+    /// Traefik file-provider directory; used to drop a project's dormant file
+    /// after a successful deploy. `None` skips file handling.
+    pub dynamic_config_dir: Option<String>,
 }
 
 impl Clone for DeploymentEngine {
@@ -112,6 +115,7 @@ impl Clone for DeploymentEngine {
             static_retention: self.static_retention,
             registry: self.registry.clone(),
             registry_hostname: self.registry_hostname.clone(),
+            dynamic_config_dir: self.dynamic_config_dir.clone(),
         }
     }
 }
@@ -140,12 +144,20 @@ impl DeploymentEngine {
             static_retention,
             registry: None,
             registry_hostname: String::new(),
+            dynamic_config_dir: None,
         }
     }
 
     /// Attach a registry pusher so builds record artifacts automatically.
     pub fn with_registry(mut self, pusher: shipyard_registry::push::ArtifactPusher) -> Self {
         self.registry = Some(pusher);
+        self
+    }
+
+    /// Set the Traefik dynamic config directory so a successful deploy can
+    /// remove the project's dormant file.
+    pub fn with_dynamic_config_dir(mut self, dir: Option<String>) -> Self {
+        self.dynamic_config_dir = dir;
         self
     }
 
@@ -1526,6 +1538,12 @@ impl DeploymentEngine {
                 error = %e,
                 "failed to persist deployment final status"
             );
+        }
+
+        if result.is_ok() {
+            if let Err(e) = crate::dormancy::clear_dormancy(&self.db, self.dynamic_config_dir.as_deref(), project_id).await {
+                tracing::error!(%project_id, "dormancy: clearing after deploy failed: {e}");
+            }
         }
 
         let _ = self

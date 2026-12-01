@@ -859,6 +859,17 @@ async fn restart_env(
     let project_id = env_project(&state.db, &app, &env).await?;
     crate::deployments::check_billing_for_org(&state.db, app.org_id).await?;
 
+    // A dormant environment wakes with its last-known env vars and secrets, so
+    // waking is the restart.
+    if let Some(outcome) = crate::dormancy::lifecycle::wake_if_dormant(&state, project_id).await.map_err(ApiAppError)? {
+        return Ok(Json(ApiResponse::ok(serde_json::json!({
+            "restarted": [],
+            "skipped": [],
+            "woken": outcome == crate::dormancy::lifecycle::WakeOutcome::Woken,
+            "wake_in_progress": outcome == crate::dormancy::lifecycle::WakeOutcome::InProgress,
+        }))));
+    }
+
     let services: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, slug, type::text FROM services
          WHERE project_id = $1 AND service_parent_id IS NULL AND ($2::text IS NULL OR slug = $2)

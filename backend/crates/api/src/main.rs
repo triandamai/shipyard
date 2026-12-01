@@ -240,7 +240,9 @@ async fn async_main() {
         Arc::clone(&mqtt_publisher),
         config.docker.label_prefix.clone(),
     ) {
-        Ok(w) => w.with_data_dir(config.data_dir.clone()),
+        Ok(w) => w
+            .with_data_dir(config.data_dir.clone())
+            .with_dynamic_dir(config.traefik.dynamic_config_dir.clone()),
         Err(e) => {
             tracing::error!("Failed to create Docker event worker: {e}");
             std::process::exit(1);
