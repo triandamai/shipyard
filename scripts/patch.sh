@@ -390,11 +390,58 @@ accessLog:
   fields:
     defaultMode: keep
     headers:
-      defaultMode: keep
+      # Never log Authorization/Cookie: keep only what the collector needs.
+      defaultMode: drop
       names:
+        User-Agent: keep
         traceparent: keep
         X-Request-Id: keep
 EOF
+fi
+
+# Older installs logged every request header (Authorization, Cookie) to
+# Traefik's stdout. Switch the accessLog headers block to drop-by-default,
+# keeping only User-Agent (app dormancy), traceparent and X-Request-Id.
+if [[ -f "${TRAEFIK_STATIC}" ]] && awk '
+    /^accessLog:/ { inlog = 1; next }
+    /^[^[:space:]#]/ { inlog = 0 }
+    inlog && /^    headers:/ { inh = 1; next }
+    inlog && inh && /^      defaultMode:[[:space:]]*keep/ { found = 1 }
+    END { exit found ? 0 : 1 }
+' "${TRAEFIK_STATIC}"; then
+    info "Restricting Traefik accessLog header logging in ${TRAEFIK_STATIC} (restart Traefik to apply)..."
+    cp "${TRAEFIK_STATIC}" "${TRAEFIK_STATIC}.bak.$(date +%Y%m%d%H%M%S)"
+    awk '
+        /^accessLog:/ { inlog = 1; print; next }
+        /^[^[:space:]#]/ { inlog = 0; inh = 0 }
+        inlog && /^    headers:/ { inh = 1; print; next }
+        inlog && inh && /^    [^[:space:]]/ { inh = 0 }
+        inlog && inh && /^      defaultMode:/ { print "      defaultMode: drop"; next }
+        inlog && inh && /^        (User-Agent|traceparent|X-Request-Id):/ { next }
+        inlog && inh && /^      names:/ {
+            print
+            print "        User-Agent: keep"
+            print "        traceparent: keep"
+            print "        X-Request-Id: keep"
+            next
+        }
+        { print }
+    ' "${TRAEFIK_STATIC}" > "${TRAEFIK_STATIC}.tmp"
+    # A headers block without a names: list gets one after defaultMode.
+    if ! grep -q "^        User-Agent: keep" "${TRAEFIK_STATIC}.tmp"; then
+        awk '
+            /^accessLog:/ { inlog = 1 }
+            /^[^[:space:]#]/ && !/^accessLog:/ { inlog = 0 }
+            { print }
+            inlog && /^      defaultMode: drop/ {
+                print "      names:"
+                print "        User-Agent: keep"
+                print "        traceparent: keep"
+                print "        X-Request-Id: keep"
+            }
+        ' "${TRAEFIK_STATIC}.tmp" > "${TRAEFIK_STATIC}.tmp2" && mv "${TRAEFIK_STATIC}.tmp2" "${TRAEFIK_STATIC}.tmp"
+    fi
+    mv "${TRAEFIK_STATIC}.tmp" "${TRAEFIK_STATIC}"
 fi
 
 # ── Rewrite shipyard.yml with updated Traefik config ─────────────────────────

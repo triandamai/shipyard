@@ -38,7 +38,7 @@ use shipyard_api::{
     admin, alerts, auth, cache, compose, email, error, routes, setup, orgs, projects, services,
     resources, containers, deployments, topology, logs, middleware, templates, webhooks, settings,
     shorthand, dbclient, static_site, git_providers, billing, nodes, plans, provisioning, compute,
-    edge_functions, artifactory, artifact_source, sandbox_runtime, integration, static_deployments,
+    edge_functions, artifactory, artifact_source, sandbox_runtime, dormancy, integration, static_deployments,
     AppState, OAuthStates,
 };
 
@@ -77,6 +77,9 @@ async fn async_main() {
     });
     config.apply_docker_secrets();
     shipyard_docker::isolation::init(shipyard_docker::isolation::IsolationSettings::from_config(&config));
+
+    // Before anything can deploy: the engine clears dormancy through this.
+    shipyard_engine::dormancy::set_dynamic_config_dir(config.traefik.dynamic_config_dir.clone());
 
     // ── Security sanity checks ────────────────────────────────────────────────
     // Refuse to boot with default secrets so a misconfigured prod deploy is
@@ -240,7 +243,9 @@ async fn async_main() {
         Arc::clone(&mqtt_publisher),
         config.docker.label_prefix.clone(),
     ) {
-        Ok(w) => w.with_data_dir(config.data_dir.clone()),
+        Ok(w) => w
+            .with_data_dir(config.data_dir.clone())
+            .with_dynamic_dir(config.traefik.dynamic_config_dir.clone()),
         Err(e) => {
             tracing::error!("Failed to create Docker event worker: {e}");
             std::process::exit(1);
@@ -640,6 +645,14 @@ async fn async_main() {
         });
     }
 
+    // App dormancy sweeper: selects free-tier environments idle past their limit.
+    {
+        let dormancy_state = Arc::new(state.clone());
+        tokio::spawn(async move {
+            dormancy::sweeper::run(dormancy_state).await;
+        });
+    }
+
     // Outbound webhooks for platform events.
     {
         let webhook_state = Arc::new(state.clone());
@@ -734,6 +747,9 @@ async fn async_main() {
         .route("/health", get(health_check))
         // Branded error pages for Traefik's errors middleware; independent of nginx-static.
         .route("/_errors/:file", get(error_page))
+        // The page Traefik shows in front of a dormant environment (any method:
+        // the dormant route rewrites every request's path to /_dormant).
+        .route("/_dormant", axum::routing::any(dormant_page))
         .route("/metrics", get(metrics))
         // Internal MQTT auth callback — called by rmqtt-auth-http, not by clients.
         // Lives outside /api so it bypasses the init gate and rate limiter.
@@ -1097,6 +1113,19 @@ async fn write_shipyard_traefik_config(
         Ok(_) => tracing::info!("Traefik dynamic config written (bootstrap): {dest}"),
         Err(e) => tracing::warn!("Could not write traefik config '{dest}': {e}"),
     }
+}
+
+/// GET /_dormant: the "This app is sleeping" page, as a 503 so crawlers don't
+/// index it. No Retry-After: the app only wakes when its owner wakes it.
+async fn dormant_page() -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+        shipyard_engine::error_pages::render_dormant(),
+    )
+        .into_response()
 }
 
 /// GET /_errors/<status>.html: the branded error page for `status`. Traefik's

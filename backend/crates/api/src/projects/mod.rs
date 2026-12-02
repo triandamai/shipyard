@@ -41,6 +41,43 @@ pub struct PatchNodePositionsRequest {
     pub positions: serde_json::Value,
 }
 
+/// A project plus its dormancy state, as the dashboard reads it.
+#[derive(Debug, serde::Serialize)]
+pub struct ProjectView {
+    #[serde(flatten)]
+    pub project: Project,
+    pub dormant_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// "running" | "dormant" | "waking"
+    pub state: &'static str,
+    /// The org's effective idle threshold, for the "no visitors for N days" copy.
+    pub dormant_after_days: Option<i32>,
+}
+
+async fn project_views(
+    state: &AppState,
+    org_id: Uuid,
+    projects: Vec<Project>,
+) -> Result<Vec<ProjectView>, ApiAppError> {
+    let rows: Vec<(Uuid, Option<chrono::DateTime<chrono::Utc>>)> =
+        sqlx::query_as("SELECT id, dormant_at FROM projects WHERE org_id = $1 AND id = ANY($2)")
+            .bind(org_id)
+            .bind(projects.iter().map(|p| p.id).collect::<Vec<Uuid>>())
+            .fetch_all(&state.db)
+            .await
+            .map_err(db_error)?;
+    let days = crate::dormancy::settings::effective_dormant_after_days(&state.db, org_id)
+        .await
+        .map_err(ApiAppError)?;
+    Ok(projects
+        .into_iter()
+        .map(|p| {
+            let dormant_at = rows.iter().find(|(id, _)| *id == p.id).and_then(|(_, d)| *d);
+            let st = crate::dormancy::lifecycle::env_state(dormant_at, p.id);
+            ProjectView { project: p, dormant_at, state: st, dormant_after_days: days }
+        })
+        .collect())
+}
+
 // ─── Router ───────────────────────────────────────────────────────────────────
 
 pub fn routes() -> Router<AppState> {
@@ -118,7 +155,7 @@ async fn list_projects(
     auth_user: AuthUser,
     Path(org_id): Path<Uuid>,
     State(state): State<AppState>,
-) -> Result<Json<ApiResponse<Vec<Project>>>, ApiAppError> {
+) -> Result<Json<ApiResponse<Vec<ProjectView>>>, ApiAppError> {
     require_org_member(&state.db, auth_user.user_id, org_id).await?;
 
     let projects = sqlx::query_as::<_, Project>(
@@ -132,7 +169,7 @@ async fn list_projects(
     .await
     .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
 
-    Ok(Json(ApiResponse::ok(projects)))
+    Ok(Json(ApiResponse::ok(project_views(&state, org_id, projects).await?)))
 }
 
 /// POST /orgs/:org_id/projects
@@ -203,7 +240,7 @@ async fn get_project(
     auth_user: AuthUser,
     Path((org_id, project_id)): Path<(Uuid, Uuid)>,
     State(state): State<AppState>,
-) -> Result<Json<ApiResponse<Project>>, ApiAppError> {
+) -> Result<Json<ApiResponse<ProjectView>>, ApiAppError> {
     require_org_member(&state.db, auth_user.user_id, org_id).await?;
 
     let project = sqlx::query_as::<_, Project>(
@@ -218,7 +255,8 @@ async fn get_project(
     .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?
     .ok_or_else(|| ApiAppError(AppError::NotFound(format!("Project '{}' not found", project_id))))?;
 
-    Ok(Json(ApiResponse::ok(project)))
+    let view = project_views(&state, org_id, vec![project]).await?.remove(0);
+    Ok(Json(ApiResponse::ok(view)))
 }
 
 /// PUT /orgs/:org_id/projects/:project_id

@@ -6,6 +6,7 @@ pub mod docker_follower;
 pub mod runtime;
 pub mod stats_sampler;
 pub mod traefik_tailer;
+pub mod visits;
 
 pub use buffer::{LogBuffer, DEFAULT_BATCH_SIZE, DEFAULT_CHANNEL_CAPACITY, DEFAULT_FLUSH_INTERVAL};
 pub use docker_follower::{extract_metadata, ContainerMetadata, CursorTracker, LogIngestEngine};

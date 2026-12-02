@@ -412,6 +412,16 @@ async fn cancel_deployment(
 
 // ─── Service Control Handlers ─────────────────────────────────────────────────
 
+/// What to tell the caller after a dormant environment's wake was requested.
+pub(crate) fn wake_message(outcome: crate::dormancy::lifecycle::WakeOutcome) -> &'static str {
+    use crate::dormancy::lifecycle::WakeOutcome;
+    match outcome {
+        WakeOutcome::Woken => "Environment woken",
+        WakeOutcome::InProgress => "Environment wake already in progress",
+        WakeOutcome::AlreadyAwake => "Environment already awake",
+    }
+}
+
 /// POST /projects/:project_id/services/:service_id/start
 async fn start_service(
     auth_user: AuthUser,
@@ -419,6 +429,13 @@ async fn start_service(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_service_access(&state.db, auth_user.user_id, service_id).await.map_err(ApiAppError)?;
+
+    // A dormant environment wakes as a whole instead of scaling one service.
+    if let Some(outcome) = crate::dormancy::lifecycle::wake_if_service_dormant(&state, service_id).await.map_err(ApiAppError)? {
+        return Ok(Json(ApiResponse::ok(serde_json::json!({
+            "message": wake_message(outcome),
+        }))));
+    }
 
     let docker_svc_name = docker_service_name(&state, service_id).await?;
 
@@ -450,6 +467,14 @@ async fn stop_service(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_service_access(&state.db, auth_user.user_id, service_id).await.map_err(ApiAppError)?;
 
+    // Asleep: already stopped; record that the wake must leave it stopped.
+    if crate::dormancy::lifecycle::stop_while_dormant(&state, service_id).await.map_err(ApiAppError)? {
+        return Ok(Json(ApiResponse::ok(serde_json::json!({
+            "message": "Service stopped",
+            "replicas": 0
+        }))));
+    }
+
     let docker_svc_name = docker_service_name(&state, service_id).await?;
 
     state
@@ -479,6 +504,13 @@ async fn restart_service(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_service_access(&state.db, auth_user.user_id, service_id).await.map_err(ApiAppError)?;
+
+    // A dormant environment wakes as a whole instead of scaling one service.
+    if let Some(outcome) = crate::dormancy::lifecycle::wake_if_service_dormant(&state, service_id).await.map_err(ApiAppError)? {
+        return Ok(Json(ApiResponse::ok(serde_json::json!({
+            "message": wake_message(outcome),
+        }))));
+    }
 
     let docker_svc_name = docker_service_name(&state, service_id).await?;
 
@@ -783,4 +815,16 @@ async fn verify_deployment_service(
         ))));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod wake_message_tests {
+    use super::*;
+    use crate::dormancy::lifecycle::WakeOutcome;
+
+    #[test]
+    fn in_progress_is_not_reported_as_woken() {
+        assert_eq!(wake_message(WakeOutcome::Woken), "Environment woken");
+        assert_eq!(wake_message(WakeOutcome::InProgress), "Environment wake already in progress");
+    }
 }

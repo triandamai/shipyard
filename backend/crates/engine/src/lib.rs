@@ -2,6 +2,7 @@
 
 pub mod static_site;
 pub mod error_pages;
+pub mod dormancy;
 pub mod ssr;
 pub mod edge_fn_config;
 pub mod edge_fn_detector;
@@ -73,6 +74,9 @@ const STEPS: [(i32, &str); 8] = [
 
 pub struct DeploymentEngine {
     pub docker: Arc<dyn DockerEngine>,
+    /// The local engine, unchanged when `docker` is swapped for a dedicated
+    /// node's; fallback for per-service resolution.
+    base_docker: Arc<dyn DockerEngine>,
     pub db: PgPool,
     pub mqtt: Arc<MqttPublisher>,
     pub label_prefix: String,
@@ -101,6 +105,7 @@ impl Clone for DeploymentEngine {
     fn clone(&self) -> Self {
         Self {
             docker: Arc::clone(&self.docker),
+            base_docker: Arc::clone(&self.base_docker),
             db: self.db.clone(),
             mqtt: Arc::clone(&self.mqtt),
             label_prefix: self.label_prefix.clone(),
@@ -111,6 +116,63 @@ impl Clone for DeploymentEngine {
             static_retention: self.static_retention,
             registry: self.registry.clone(),
             registry_hostname: self.registry_hostname.clone(),
+        }
+    }
+}
+
+/// Returns the DockerEngine for a service: its dedicated node's when it has
+/// an active one with full TLS material, else `base`. See the method of the
+/// same purpose on [`DeploymentEngine`].
+pub async fn docker_for_service(
+    db: &PgPool,
+    base: Arc<dyn DockerEngine>,
+    service_id: Uuid,
+) -> Arc<dyn DockerEngine> {
+    #[allow(clippy::type_complexity)]
+    let row = sqlx::query_as::<_, (String, String, Option<String>, Option<String>, Option<String>)>(
+        r#"
+        SELECT COALESCE(cn.ip_address, cn.public_ip, ''), cn.status::text,
+               cn.tls_ca_cert, cn.tls_client_cert, cn.tls_client_key
+        FROM service_node_assignments sna
+        JOIN compute_nodes cn ON cn.id = sna.node_id
+        WHERE sna.service_id = $1
+        "#,
+    )
+    .bind(service_id)
+    .fetch_optional(db)
+    .await;
+
+    match row {
+        Ok(Some((ip, status, ca, cert, key))) if status == "active" && !ip.is_empty() => {
+            let (ca, cert, key) = match (ca, cert, key) {
+                (Some(ca), Some(cert), Some(key)) if !ca.is_empty() && !cert.is_empty() && !key.is_empty() => {
+                    (ca, cert, key)
+                }
+                _ => {
+                    tracing::warn!(service_id = %service_id, node_ip = %ip, "active node missing TLS material — refusing plaintext fallback, using local docker");
+                    return Arc::clone(&base);
+                }
+            };
+            let addr = format!("tcp://{}:2376", ip);
+            match BollardDockerEngine::with_tls(&addr, &ca, &cert, &key) {
+                Ok(engine) => {
+                    tracing::debug!(service_id = %service_id, node_ip = %ip, "routing deploy to dedicated node");
+                    Arc::new(engine) as Arc<dyn DockerEngine>
+                }
+                Err(e) => {
+                    tracing::warn!(service_id = %service_id, "failed to connect to node {}: {}, falling back to local", ip, e);
+                    Arc::clone(&base)
+                }
+            }
+        }
+        Ok(Some((_, status, ..))) => {
+            tracing::debug!(service_id = %service_id, node_status = %status, "node not active, using local docker");
+            Arc::clone(&base)
+        }
+        Ok(None) => Arc::clone(&base),
+        Err(e) => {
+            tracing::warn!(service_id = %service_id, "node assignment lookup failed: {}, using local docker", e);
+            Arc::clone(&base)
         }
     }
 }
@@ -128,6 +190,7 @@ impl DeploymentEngine {
         static_retention: usize,
     ) -> Self {
         Self {
+            base_docker: Arc::clone(&docker),
             docker,
             db,
             mqtt,
@@ -164,53 +227,7 @@ impl DeploymentEngine {
         &self,
         service_id: Uuid,
     ) -> Arc<dyn DockerEngine> {
-        #[allow(clippy::type_complexity)]
-        let row = sqlx::query_as::<_, (String, String, Option<String>, Option<String>, Option<String>)>(
-            r#"
-            SELECT COALESCE(cn.ip_address, cn.public_ip, ''), cn.status::text,
-                   cn.tls_ca_cert, cn.tls_client_cert, cn.tls_client_key
-            FROM service_node_assignments sna
-            JOIN compute_nodes cn ON cn.id = sna.node_id
-            WHERE sna.service_id = $1
-            "#,
-        )
-        .bind(service_id)
-        .fetch_optional(&self.db)
-        .await;
-
-        match row {
-            Ok(Some((ip, status, ca, cert, key))) if status == "active" && !ip.is_empty() => {
-                let (ca, cert, key) = match (ca, cert, key) {
-                    (Some(ca), Some(cert), Some(key)) if !ca.is_empty() && !cert.is_empty() && !key.is_empty() => {
-                        (ca, cert, key)
-                    }
-                    _ => {
-                        tracing::warn!(service_id = %service_id, node_ip = %ip, "active node missing TLS material — refusing plaintext fallback, using local docker");
-                        return Arc::clone(&self.docker);
-                    }
-                };
-                let addr = format!("tcp://{}:2376", ip);
-                match BollardDockerEngine::with_tls(&addr, &ca, &cert, &key) {
-                    Ok(engine) => {
-                        tracing::debug!(service_id = %service_id, node_ip = %ip, "routing deploy to dedicated node");
-                        Arc::new(engine) as Arc<dyn DockerEngine>
-                    }
-                    Err(e) => {
-                        tracing::warn!(service_id = %service_id, "failed to connect to node {}: {}, falling back to local", ip, e);
-                        Arc::clone(&self.docker)
-                    }
-                }
-            }
-            Ok(Some((_, status, ..))) => {
-                tracing::debug!(service_id = %service_id, node_status = %status, "node not active, using local docker");
-                Arc::clone(&self.docker)
-            }
-            Ok(None) => Arc::clone(&self.docker),
-            Err(e) => {
-                tracing::warn!(service_id = %service_id, "node assignment lookup failed: {}, using local docker", e);
-                Arc::clone(&self.docker)
-            }
-        }
+        docker_for_service(&self.db, Arc::clone(&self.docker), service_id).await
     }
 
     /// Entry point. Caller pre-inserts the deployment row and passes the ID so
@@ -381,6 +398,10 @@ impl DeploymentEngine {
         .bind(deployment_id)
         .execute(&self.db)
         .await;
+
+        if result.is_ok() {
+            crate::dormancy::wake_after_deploy(&self.db, Arc::clone(&self.base_docker), &self.label_prefix, project_id).await;
+        }
 
         let _ = self.mqtt.publish_status(
             &status_topic,
@@ -1525,6 +1546,10 @@ impl DeploymentEngine {
                 error = %e,
                 "failed to persist deployment final status"
             );
+        }
+
+        if result.is_ok() {
+            crate::dormancy::wake_after_deploy(&self.db, Arc::clone(&self.base_docker), &self.label_prefix, project_id).await;
         }
 
         let _ = self

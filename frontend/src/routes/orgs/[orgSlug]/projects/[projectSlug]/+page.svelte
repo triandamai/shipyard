@@ -3,7 +3,7 @@
 	import '@xyflow/svelte/dist/style.css';
 	import { Plus, ChevronDown, RefreshCw, Settings2, ShieldOff, MousePointerSquareDashed, Hand, Workflow } from '@lucide/svelte';
 	import { goto } from '$app/navigation';
-	import { Button, Badge, Spinner, EmptyState, Dropdown } from '$lib/components/ui';
+	import { Button, Badge, Spinner, EmptyState, Dropdown, InlineAlert } from '$lib/components/ui';
 
 	import { page } from '$app/state';
 	import { api } from '$lib/api/client';
@@ -14,7 +14,7 @@
 	import { toastStore } from '$lib/stores/toast.store';
 	import { subscribeToTopology } from '$lib/mqtt/subscriptions';
 	import { eventBus } from '$lib/mqtt/eventBus';
-	import type { Topology, MqttPayload } from '$lib/api/types';
+	import type { Topology, MqttPayload, Project } from '$lib/api/types';
 	import { isAdminRole, hasProjectAccess, hasProjectEditAccess } from '$lib/auth/permissions';
 
 	import ServiceNode from '$lib/flows/ServiceNode.svelte';
@@ -53,6 +53,71 @@
 	// project-scoped shipyard:<orgId>:<projectId>:* permission.
 	let canViewProject = $derived(hasProjectAccess(myRole, myPerms, orgId, projectId));
 	let canEditProject = $derived(hasProjectEditAccess(myRole, myPerms, orgId, projectId));
+
+	// ── Dormancy ───────────────────────────────────────────────────────────────
+	// The project record carries `state`; the store copy goes stale, so we read it
+	// fresh here and poll every 3s while a wake is in flight.
+	let projectInfo = $state<Project | null>(null);
+	let waking = $state(false);
+	let wakeError = $state<string | null>(null);
+	let wakePosting = $state(false);
+	const WAKE_FAIL_MSG = 'Wake did not complete. Try again.';
+	const WAKE_TIMEOUT_MS = 3 * 60 * 1000;
+	let wakeInFlight = $derived((waking || projectInfo?.state === 'waking') && !wakeError);
+	let isDormant = $derived(projectInfo?.state === 'dormant' || projectInfo?.state === 'waking' || waking || !!wakeError);
+
+	async function refreshProject() {
+		if (!orgId || !projectId) return;
+		try {
+			const res = await api.getProject(orgId, projectId);
+			if (res.data) projectInfo = res.data;
+		} catch {
+			/* transient; the next poll retries */
+		}
+	}
+
+	async function wakeEnv() {
+		wakeError = null;
+		waking = true;
+		wakePosting = true;
+		try {
+			const res = await api.wakeProject(projectId);
+			if (res.data?.state === 'running') {
+				waking = false;
+				await refreshProject();
+			}
+		} catch (e) {
+			waking = false;
+			wakeError = e instanceof Error ? e.message : 'Failed to wake the environment';
+		} finally {
+			wakePosting = false;
+		}
+	}
+
+	$effect(() => {
+		if (orgId && projectId) void refreshProject();
+	});
+
+	// Starts once when a wake is in flight (the condition is a boolean, so polls
+	// don't re-create the interval); stops on success, failure, timeout or destroy.
+	$effect(() => {
+		if (!wakeInFlight) return;
+		const startedAt = Date.now();
+		const timer = setInterval(async () => {
+			await refreshProject();
+			const st = projectInfo?.state;
+			if (st === 'running') {
+				waking = false;
+				syncTopology(orgId, projectId);
+			} else if ((st === 'dormant' && !wakePosting) || Date.now() - startedAt > WAKE_TIMEOUT_MS) {
+				// The server only reports dormant again if the background wake failed;
+				// until the wake POST has answered (202), dormant is just the old state.
+				waking = false;
+				wakeError = WAKE_FAIL_MSG;
+			}
+		}, 3000);
+		return () => clearInterval(timer);
+	});
 
 	let isLoading = $state(true);
 	let error = $state<string | null>(null);
@@ -616,6 +681,26 @@
 		{/if}
 	</div>
 
+	{#if isDormant}
+		<div class="dormant-banner" role="status">
+			<InlineAlert tone="info">
+				<div class="dormant-row">
+					<span>
+						{#if wakeInFlight}
+							◔ Waking…
+						{:else}
+							☾ This environment is sleeping.{#if projectInfo?.dormant_after_days} It had no visitors for {projectInfo.dormant_after_days} days.{/if}
+						{/if}
+					</span>
+					{#if !wakeInFlight}
+						<Button size="sm" onclick={wakeEnv} disabled={wakePosting}>Wake</Button>
+					{/if}
+				</div>
+				{#if wakeError}<div>{wakeError}</div>{/if}
+			</InlineAlert>
+		</div>
+	{/if}
+
 	<div class="canvas-wrapper">
 		{#if memberLoaded && !canViewProject}
 			<!-- Access denied — user has no project permissions -->
@@ -679,6 +764,8 @@
 </div>
 
 <style>
+	.dormant-banner { padding: 8px 12px; }
+	.dormant-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 	.canvas-container {
 		width: 100%;
 		height: 100vh;

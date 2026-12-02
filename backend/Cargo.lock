@@ -3973,6 +3973,7 @@ dependencies = [
  "shipyard-common",
  "shipyard-db",
  "shipyard-docker",
+ "shipyard-engine",
  "shipyard-mqtt",
  "sqlx",
  "thiserror 1.0.69",
