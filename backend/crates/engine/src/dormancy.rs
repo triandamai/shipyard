@@ -249,16 +249,43 @@ pub fn routed_start_failed(services: &[Svc], failed: &[Uuid]) -> bool {
     services.iter().any(|s| s.routed && failed.contains(&s.id))
 }
 
-/// Image refs a compose project uses, read from its compose file: each
-/// service's `image:`, and for `build:`-only services the name compose gives
-/// the built image (`<project>-<service>`, v1's `<project>_<service>` too).
-/// The project name is the top-level `name:` or, as compose derives it, the
-/// directory's base name lowercased with anything but `[a-z0-9_-]` dropped.
+/// A plausible image ref: no whitespace, no unresolved `$`, no empty
+/// segment left by an unset variable (`/app:`, `reg//app`, `app:`).
+fn is_plausible_ref(r: &str) -> bool {
+    !r.is_empty()
+        && !r.contains('$')
+        && r.chars().all(|c| c.is_ascii_alphanumeric() || "._-/:@".contains(c))
+        && !r.starts_with(['/', ':', '@', '.', '-'])
+        && !r.ends_with(['/', ':', '@'])
+        && !r.contains("//")
+}
+
+/// Parses `docker compose config --images` output (one ref per line).
+/// Fails closed: empty output, or any line that isn't a plausible ref
+/// (a warning, an unset variable's leftover), is an error.
+pub fn parse_config_images(stdout: &str) -> Result<Vec<String>, String> {
+    let refs: Vec<String> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect();
+    if refs.is_empty() {
+        return Err("docker compose config --images listed no images".into());
+    }
+    if let Some(bad) = refs.iter().find(|r| !is_plausible_ref(r)) {
+        return Err(format!("docker compose config --images gave an unusable ref '{bad}'"));
+    }
+    Ok(refs)
+}
+
+/// Fallback when `docker compose config --images` can't run: image refs read
+/// from the compose file itself. Each service's `image:`, and for build-only
+/// services the name compose gives the built image (`<project>-<service>`,
+/// v1's `<project>_<service>` too). The project name is the top-level `name:`
+/// or, as compose derives it, the directory's base name lowercased with
+/// anything but `[a-z0-9_-]` dropped.
 ///
-/// The image prune keeps these, so a dormant compose app whose stopped
-/// containers were pruned can still be recreated on wake.
-pub fn compose_image_refs(yaml: &str, directory_path: &str) -> Vec<String> {
-    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else { return vec![] };
+/// Fails closed whenever it can't be sure: unparseable YAML, no services,
+/// interpolation (`${...}`/`$VAR`), `extends`, merge keys, or a service with
+/// neither `image` nor `build`.
+pub fn compose_image_refs(yaml: &str, directory_path: &str) -> Result<Vec<String>, String> {
+    let doc = serde_yaml::from_str::<serde_yaml::Value>(yaml).map_err(|e| format!("invalid compose YAML: {e}"))?;
     let project = doc
         .get("name")
         .and_then(|v| v.as_str())
@@ -270,18 +297,63 @@ pub fn compose_image_refs(yaml: &str, directory_path: &str) -> Vec<String> {
                 .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_' || *c == '-')
                 .collect()
         });
-    let Some(services) = doc.get("services").and_then(|v| v.as_mapping()) else { return vec![] };
+    let services = doc
+        .get("services")
+        .and_then(|v| v.as_mapping())
+        .filter(|m| !m.is_empty())
+        .ok_or("compose file has no services")?;
     let mut out = Vec::new();
     for (name, svc) in services {
-        let Some(name) = name.as_str() else { continue };
+        let name = name.as_str().ok_or("non-string service name")?;
+        if svc.get("extends").is_some() || svc.get("<<").is_some() {
+            return Err(format!("service '{name}' uses extends or a merge key; its image can't be resolved"));
+        }
         if let Some(image) = svc.get("image").and_then(|v| v.as_str()) {
             out.push(image.to_string());
         } else if svc.get("build").is_some() && !project.is_empty() {
             out.push(format!("{project}-{name}"));
             out.push(format!("{project}_{name}"));
+        } else {
+            return Err(format!("service '{name}' has no resolvable image"));
         }
     }
-    out
+    if let Some(bad) = out.iter().find(|r| !is_plausible_ref(r)) {
+        return Err(format!("image ref '{bad}' needs interpolation"));
+    }
+    Ok(out)
+}
+
+/// Every image a compose project in `directory_path` uses, for the image
+/// prune's keep set. Asks compose itself (`docker compose -f <file> config
+/// --images`, local Docker, run in the directory so `.env` applies), which
+/// resolves interpolation, anchors, `extends` and built-image names; falls
+/// back to [`compose_image_refs`] when the command can't run. Uses the file a
+/// wake uses. `Ok(None)` when the directory is gone (nothing to wake from);
+/// any doubt otherwise is an error, so the caller skips the prune.
+pub async fn compose_project_images(directory_path: &str) -> Result<Option<Vec<String>>, String> {
+    if !std::path::Path::new(directory_path).is_dir() {
+        return Ok(None);
+    }
+    let Some(cf) = compose_file_in(directory_path) else {
+        return Err(format!("no compose file in '{directory_path}'"));
+    };
+    let out = tokio::process::Command::new("docker")
+        .args(["compose", "-f", &cf, "config", "--images"])
+        .current_dir(directory_path)
+        .output()
+        .await;
+    match out {
+        Ok(out) if out.status.success() => parse_config_images(&String::from_utf8_lossy(&out.stdout)).map(Some),
+        other => {
+            let why = match other {
+                Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+                Err(e) => e.to_string(),
+            };
+            tracing::warn!(directory_path, "docker compose config --images failed ({why}); parsing {cf} instead");
+            let yaml = tokio::fs::read_to_string(&cf).await.map_err(|e| format!("cannot read {cf}: {e}"))?;
+            compose_image_refs(&yaml, directory_path).map(Some)
+        }
+    }
 }
 
 async fn is_running(docker: &dyn DockerEngine, label_prefix: &str, s: &Svc) -> bool {
@@ -742,21 +814,56 @@ mod tests {
     }
 
     #[test]
-    fn compose_image_refs_cover_pulled_and_built_images() {
-        let yaml = "services:\n  web:\n    build: .\n  db:\n    image: postgres:16\n  api:\n    build: ./api\n    image: acme/api:1\n  sidecar: {}\n";
-        let mut refs = compose_image_refs(yaml, "/data/projects/My_App.v2/");
+    fn config_images_output_gives_the_refs() {
+        let out = "postgres:16\nmy_app-web\n\nghcr.io/acme/api@sha256:abc123\n";
+        let mut refs = parse_config_images(out).unwrap();
+        refs.sort();
+        assert_eq!(refs, ["ghcr.io/acme/api@sha256:abc123", "my_app-web", "postgres:16"]);
+    }
+
+    #[test]
+    fn config_images_empty_or_garbage_fails_closed() {
+        assert!(parse_config_images("").is_err());
+        assert!(parse_config_images("  \n\n").is_err());
+        assert!(parse_config_images("WARN[0000] The \"TAG\" variable is not set\n").is_err());
+        // An unset variable interpolates to nothing.
+        assert!(parse_config_images("/app:\n").is_err());
+        assert!(parse_config_images("registry.example.com/app:\n").is_err());
+        assert!(parse_config_images("${REGISTRY}/app:1\n").is_err());
+    }
+
+    #[test]
+    fn fallback_refs_cover_pulled_and_built_images() {
+        let yaml = "services:\n  web:\n    build: .\n  db:\n    image: postgres:16\n  api:\n    build: ./api\n    image: acme/api:1\n";
+        let mut refs = compose_image_refs(yaml, "/data/projects/My_App.v2/").unwrap();
         refs.sort();
         assert_eq!(refs, ["acme/api:1", "my_appv2-web", "my_appv2_web", "postgres:16"]);
     }
 
     #[test]
-    fn compose_image_refs_use_the_top_level_name() {
+    fn fallback_refs_use_the_top_level_name() {
         let yaml = "name: shop\nservices:\n  web:\n    build: .\n";
-        let mut refs = compose_image_refs(yaml, "/x/whatever");
+        let mut refs = compose_image_refs(yaml, "/x/whatever").unwrap();
         refs.sort();
         assert_eq!(refs, ["shop-web", "shop_web"]);
-        assert!(compose_image_refs("not: [valid", "/x").is_empty());
-        assert!(compose_image_refs("version: '3'\n", "/x").is_empty());
+    }
+
+    #[test]
+    fn fallback_refs_fail_closed_when_unsure() {
+        // Unparseable, or no services at all.
+        assert!(compose_image_refs("not: [valid", "/x").is_err());
+        assert!(compose_image_refs("version: '3'\n", "/x").is_err());
+        // Interpolation the fallback can't resolve.
+        assert!(compose_image_refs("services:\n  a:\n    image: ${REGISTRY}/app:${TAG}\n", "/x").is_err());
+        assert!(compose_image_refs("services:\n  a:\n    image: app:$TAG\n", "/x").is_err());
+        // extends / merge keys / neither image nor build: image unknown.
+        assert!(compose_image_refs("services:\n  a:\n    extends:\n      file: base.yml\n      service: web\n", "/x").is_err());
+        assert!(compose_image_refs(
+            "x-base: &base\n  image: app:1\nservices:\n  a:\n    <<: *base\n",
+            "/x"
+        )
+        .is_err());
+        assert!(compose_image_refs("services:\n  a: {}\n", "/x").is_err());
     }
 
     #[test]

@@ -188,8 +188,14 @@ pub async fn record_docker_image_prune(db: &PgPool) -> AppResult<()> {
     Ok(())
 }
 
-/// Image refs that any service still points to (including dormant, scaled-to-0 apps).
-/// Fails closed: a DB error is returned so callers skip the prune.
+/// Image refs that any service still points to (including dormant, scaled-to-0
+/// apps), plus every image of every compose service's project.
+///
+/// Fails closed: a DB error, or any compose project whose images can't be
+/// determined for sure (no compose file, unreadable or unparseable file,
+/// unresolvable refs), is returned as an error so callers skip the prune.
+/// Only a compose directory that no longer exists is skipped: there is
+/// nothing left to wake from.
 pub async fn referenced_service_images(db: &PgPool) -> AppResult<std::collections::HashSet<String>> {
     let rows = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT image FROM services WHERE image IS NOT NULL AND image <> ''",
@@ -200,9 +206,7 @@ pub async fn referenced_service_images(db: &PgPool) -> AppResult<std::collection
     let mut keep: std::collections::HashSet<String> = rows.into_iter().collect();
 
     // Compose services keep no image in `services.image`; their stopped
-    // containers protect the images only until someone prunes containers. Read
-    // each compose service's file (the one a wake uses) for its image refs.
-    // An unreadable file can't be resolved and is logged, not fatal.
+    // containers protect the images only until someone prunes containers.
     let dirs = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT directory_path FROM services
           WHERE type::text = 'docker_compose' AND directory_path IS NOT NULL AND directory_path <> ''",
@@ -211,12 +215,14 @@ pub async fn referenced_service_images(db: &PgPool) -> AppResult<std::collection
     .await
     .map_err(|e| AppError::Internal(format!("load compose service directories failed: {e}")))?;
     for dir in dirs {
-        let Some(file) = shipyard_engine::dormancy::compose_wake_file(&dir, |p| Path::new(p).exists()) else {
-            continue;
-        };
-        match tokio::fs::read_to_string(&file).await {
-            Ok(yaml) => keep.extend(shipyard_engine::dormancy::compose_image_refs(&yaml, &dir)),
-            Err(e) => warn!("image prune keep set: cannot read {file}: {e}"),
+        match shipyard_engine::dormancy::compose_project_images(&dir).await {
+            Ok(Some(refs)) => keep.extend(refs),
+            Ok(None) => warn!("image prune keep set: compose directory {dir} is gone; skipping it"),
+            Err(e) => {
+                return Err(AppError::Internal(format!(
+                    "image prune keep set: cannot determine the images of compose project {dir}: {e}"
+                )))
+            }
         }
     }
     Ok(keep)
