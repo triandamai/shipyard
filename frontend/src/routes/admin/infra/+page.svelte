@@ -2,7 +2,7 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { api } from '$lib/api/client';
 	import type { SwarmNode, SwarmJoinTokens } from '$lib/api/types';
-	import { Cpu, MemoryStick, ArrowRightLeft, Clock, HardDrive } from '@lucide/svelte';
+	import { Cpu, MemoryStick, ArrowRightLeft, Clock, HardDrive, Server, RefreshCw } from '@lucide/svelte';
 	import {
 		PageHeader,
 		SectionLabel,
@@ -19,6 +19,39 @@
 
 	interface DiskInfo { mount: string; total_gb: number; used_gb: number; used_pct: number; }
 	interface NetInfo  { iface: string; rx_bytes: number; tx_bytes: number; }
+	interface NodeMetricsSnapshot {
+		node_id:            string;
+		hostname:           string;
+		role:               string;
+		status:             string;
+		availability:       string;
+		addr:               string | null;
+		engine_version:     string | null;
+		live:               boolean;
+		last_seen_secs_ago: number | null;
+		cpu_cores:          number | null;
+		cpu_usage_pct:      number | null;
+		memory_total_mb:    number | null;
+		memory_used_mb:     number | null;
+		memory_used_pct:    number | null;
+		swap_total_mb:      number | null;
+		swap_used_mb:       number | null;
+		uptime_secs:        number | null;
+		disks:              DiskInfo[];
+		networks:           NetInfo[];
+	}
+	interface ClusterMetricsSummary {
+		total_nodes:     number;
+		live_nodes:      number;
+		cpu_cores:       number;
+		cpu_usage_pct:   number;
+		memory_total_mb: number;
+		memory_used_mb:  number;
+		memory_used_pct: number;
+		disk_total_gb:   number;
+		disk_used_gb:    number;
+		disk_used_pct:   number;
+	}
 	interface SystemInfo {
 		cpu_usage_pct:    number;
 		memory_total_mb:  number;
@@ -30,12 +63,21 @@
 		disks:            DiskInfo[];
 		networks:         NetInfo[];
 		container_stats?: Record<string, ContainerRes>;
+		cluster?:         ClusterMetricsSummary;
+		nodes?:           NodeMetricsSnapshot[];
 	}
 
 	let sysInfo    = $state<SystemInfo | null>(null);
 	let sysError   = $state('');
 	let sysLoading = $state(true);
 	let connected  = $state(false);
+
+	// Selected metrics scope: 'cluster' for aggregated multi-node view, or a specific Swarm node_id.
+	let selectedScope = $state<string>('cluster');
+	let scopeInitialized = $state(false);
+	let reconcilingAgent = $state(false);
+	let reconcileMsg = $state('');
+	let reconcileErr = $state('');
 
 	let nodes        = $state<SwarmNode[]>([]);
 	let nodesLoading = $state(true);
@@ -73,6 +115,10 @@
 			try {
 				const parsed = JSON.parse(raw) as SystemInfo & { container_stats?: Record<string, ContainerRes> };
 				sysInfo = parsed;
+				if (!scopeInitialized && parsed.nodes && parsed.nodes.length > 0) {
+					selectedScope = parsed.nodes.length > 1 ? 'cluster' : parsed.nodes[0].node_id;
+					scopeInitialized = true;
+				}
 				if (parsed.container_stats && Object.keys(parsed.container_stats).length > 0) {
 					coreResStats = parsed.container_stats;
 				}
@@ -141,6 +187,37 @@
 		return 'stopped';
 	}
 
+	async function reconcileMetricsAgent() {
+		reconcilingAgent = true;
+		reconcileMsg = '';
+		reconcileErr = '';
+		const r = await api.post<{ service: string; updated: boolean }>('/admin/system/metrics-agent/reconcile', {});
+		if (r.error) {
+			reconcileErr = r.error.message ?? 'Failed to sync metrics agent';
+		} else {
+			reconcileMsg = r.data?.updated
+				? 'Global metrics agent deployed/updated — worker metrics will appear within ~10s.'
+				: 'Global metrics agent is already up to date.';
+			setTimeout(() => { reconcileMsg = ''; }, 6000);
+		}
+		reconcilingAgent = false;
+	}
+
+	function fmtMemMb(mb: number): string {
+		if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+		return `${mb.toFixed(0)} MB`;
+	}
+
+	let streamNodes = $derived<NodeMetricsSnapshot[]>(sysInfo?.nodes ?? []);
+	let selectedNode = $derived<NodeMetricsSnapshot | null>(
+		selectedScope === 'cluster'
+			? null
+			: (streamNodes.find((n) => n.node_id === selectedScope) ?? null)
+	);
+	let hasUnreportedReadyNodes = $derived(
+		streamNodes.some((n) => n.status === 'ready' && !n.live)
+	);
+
 	interface NodeRow {
 		id: string;
 		hostname: string;
@@ -149,24 +226,68 @@
 		state: string;
 		availability: string;
 		engine: string;
+		live: boolean;
+		cpu_cores: number | null;
+		cpu_usage_pct: number | null;
+		memory_used_mb: number | null;
+		memory_total_mb: number | null;
+		memory_used_pct: number | null;
+		disk_used_pct: number | null;
+		disk_used_gb: number | null;
+		disk_total_gb: number | null;
 	}
-	// Defensive field extraction preserved exactly from the old template —
-	// `/admin/docker/nodes` returns the raw Docker Swarm node shape (nested
-	// spec/status/description), not the flat `SwarmNode` type this file
-	// imports for typing convenience, hence the `as any` casts and fallbacks.
+	// Merge live per-node metrics from the SSE stream with `/admin/docker/nodes` inventory.
 	let nodeRows = $derived<NodeRow[]>(
-		nodes.map((n) => {
-			const node = n as any;
-			return {
-				id: node.id ?? '—',
-				hostname: node.description?.hostname ?? node.hostname ?? '—',
-				ip: node.addr ?? node.status?.addr ?? '—',
-				role: (node.spec?.role === 'manager' || node.role === 'manager') ? 'manager' : 'worker',
-				state: node.status?.state ?? node.state ?? 'unknown',
-				availability: node.spec?.availability ?? node.availability ?? '—',
-				engine: node.description?.engine?.engine_version ?? '—'
-			};
-		})
+		(() => {
+			const metricsById = new Map(streamNodes.map((m) => [m.node_id, m]));
+			if (nodes.length > 0) {
+				return nodes.map((n) => {
+					const node = n as any;
+					const id = node.id ?? '—';
+					const m = metricsById.get(id);
+					const rootDisk = m?.disks?.[0];
+					return {
+						id,
+						hostname: m?.hostname ?? node.description?.hostname ?? node.hostname ?? '—',
+						ip: m?.addr ?? node.addr ?? node.status?.addr ?? '—',
+						role: (node.spec?.role === 'manager' || node.role === 'manager' || m?.role === 'manager') ? 'manager' : 'worker',
+						state: m?.status ?? node.status?.state ?? node.state ?? 'unknown',
+						availability: m?.availability ?? node.spec?.availability ?? node.availability ?? '—',
+						engine: m?.engine_version ?? node.description?.engine?.engine_version ?? node.engine_version ?? '—',
+						live: m?.live ?? false,
+						cpu_cores: m?.cpu_cores ?? node.cpu_cores ?? null,
+						cpu_usage_pct: m?.cpu_usage_pct ?? null,
+						memory_used_mb: m?.memory_used_mb ?? null,
+						memory_total_mb: m?.memory_total_mb ?? node.memory_total_mb ?? null,
+						memory_used_pct: m?.memory_used_pct ?? null,
+						disk_used_pct: rootDisk?.used_pct ?? null,
+						disk_used_gb: rootDisk?.used_gb ?? null,
+						disk_total_gb: rootDisk?.total_gb ?? null
+					};
+				});
+			}
+			return streamNodes.map((m) => {
+				const rootDisk = m.disks?.[0];
+				return {
+					id: m.node_id,
+					hostname: m.hostname,
+					ip: m.addr ?? '—',
+					role: m.role === 'manager' ? 'manager' : 'worker',
+					state: m.status,
+					availability: m.availability,
+					engine: m.engine_version ?? '—',
+					live: m.live,
+					cpu_cores: m.cpu_cores,
+					cpu_usage_pct: m.cpu_usage_pct,
+					memory_used_mb: m.memory_used_mb,
+					memory_total_mb: m.memory_total_mb,
+					memory_used_pct: m.memory_used_pct,
+					disk_used_pct: rootDisk?.used_pct ?? null,
+					disk_used_gb: rootDisk?.used_gb ?? null,
+					disk_total_gb: rootDisk?.total_gb ?? null
+				};
+			});
+		})()
 	);
 
 	async function loadCoreServices() {
@@ -227,98 +348,242 @@
 	{/if}
 
 	<!-- System Metrics -->
-	<div class="sec-head sec-head-top"><SectionLabel>Host Metrics</SectionLabel></div>
+	<div class="sec-head sec-head-top sec-head-between">
+		<div class="sec-head-left">
+			<SectionLabel>{selectedScope === 'cluster' && streamNodes.length > 1 ? 'Cluster Metrics' : 'Host Metrics'}</SectionLabel>
+			{#if selectedNode}
+				<Badge tone={selectedNode.role === 'manager' ? 'blue' : 'neutral'}>{selectedNode.hostname}</Badge>
+				{#if !selectedNode.live}
+					<Badge tone="yellow">Waiting for agent</Badge>
+				{/if}
+			{:else if sysInfo?.cluster && streamNodes.length > 1}
+				<Badge tone="neutral">{sysInfo.cluster.live_nodes}/{sysInfo.cluster.total_nodes} nodes live</Badge>
+			{/if}
+		</div>
+		{#if hasUnreportedReadyNodes}
+			<Button variant="secondary" size="sm" onclick={reconcileMetricsAgent} disabled={reconcilingAgent}>
+				<RefreshCw size={12} />
+				{reconcilingAgent ? 'Syncing…' : 'Sync Metrics Agent'}
+			</Button>
+		{/if}
+	</div>
+
+	{#if reconcileMsg}
+		<div class="alert-gap"><InlineAlert tone="success">{reconcileMsg}</InlineAlert></div>
+	{/if}
+	{#if reconcileErr}
+		<div class="alert-gap"><InlineAlert tone="error">{reconcileErr}</InlineAlert></div>
+	{/if}
+
+	{#if streamNodes.length > 1}
+		<div class="scope-tabs" role="tablist" aria-label="Select Swarm node metrics">
+			<button
+				type="button"
+				role="tab"
+				aria-selected={selectedScope === 'cluster'}
+				class="scope-pill"
+				class:scope-active={selectedScope === 'cluster'}
+				onclick={() => (selectedScope = 'cluster')}
+			>
+				<Server size={12} />
+				<span>Cluster ({streamNodes.length})</span>
+			</button>
+			{#each streamNodes as n (n.node_id)}
+				<button
+					type="button"
+					role="tab"
+					aria-selected={selectedScope === n.node_id}
+					class="scope-pill"
+					class:scope-active={selectedScope === n.node_id}
+					onclick={() => (selectedScope = n.node_id)}
+				>
+					<span class="pill-dot" class:pill-live={n.live} class:pill-wait={!n.live && n.status === 'ready'}></span>
+					<span class="mono">{n.hostname}</span>
+					<span class="pill-role">{n.role === 'manager' ? 'mgr' : 'wrk'}</span>
+				</button>
+			{/each}
+		</div>
+	{/if}
+
 	{#if sysLoading}
 		<div class="metrics-grid">
 			{#each [0,1,2,3] as _}<Skeleton variant="card" height="112px" />{/each}
 		</div>
 	{:else if sysInfo}
-		<div class="metrics-grid">
-			<div class="metric-card">
-				<StatCard tone="blue" value="{sysInfo.cpu_usage_pct.toFixed(1)}%" label="CPU Usage">
-					{#snippet icon()}<Cpu size={16} />{/snippet}
-				</StatCard>
-				<div class="metric-foot">
-					<ProgressBar value={sysInfo.cpu_usage_pct} tone={barTone(sysInfo.cpu_usage_pct)} />
-					<span class="metric-sub">Updated live</span>
-				</div>
-			</div>
-			<div class="metric-card">
-				<StatCard tone="blue" value="{sysInfo.memory_used_pct.toFixed(1)}%" label="Memory">
-					{#snippet icon()}<MemoryStick size={16} />{/snippet}
-				</StatCard>
-				<div class="metric-foot">
-					<ProgressBar value={sysInfo.memory_used_pct} tone={barTone(sysInfo.memory_used_pct)} />
-					<span class="metric-sub">{sysInfo.memory_used_mb.toFixed(0)} / {sysInfo.memory_total_mb.toFixed(0)} MB</span>
-				</div>
-			</div>
-			{#if sysInfo.swap_total_mb > 0}
-				{@const swapPct = sysInfo.swap_used_mb / Math.max(sysInfo.swap_total_mb, 1) * 100}
+		{#if selectedScope === 'cluster' && sysInfo.cluster && streamNodes.length > 1}
+			{@const cl = sysInfo.cluster}
+			<div class="metrics-grid">
 				<div class="metric-card">
-					<StatCard tone="blue" value="{swapPct.toFixed(1)}%" label="Swap">
-						{#snippet icon()}<ArrowRightLeft size={16} />{/snippet}
+					<StatCard tone="blue" value="{cl.cpu_usage_pct.toFixed(1)}%" label="Cluster CPU">
+						{#snippet icon()}<Cpu size={16} />{/snippet}
 					</StatCard>
 					<div class="metric-foot">
-						<ProgressBar value={swapPct} tone={barTone(swapPct)} />
-						<span class="metric-sub">{sysInfo.swap_used_mb} / {sysInfo.swap_total_mb} MB</span>
+						<ProgressBar value={cl.cpu_usage_pct} tone={barTone(cl.cpu_usage_pct)} />
+						<span class="metric-sub">{cl.cpu_cores} total cores · {cl.live_nodes}/{cl.total_nodes} live</span>
 					</div>
 				</div>
-			{/if}
-			<div class="metric-card">
-				<StatCard tone="blue" value={fmtUptime(sysInfo.uptime_secs)} label="Uptime">
-					{#snippet icon()}<Clock size={16} />{/snippet}
-				</StatCard>
-				<div class="metric-foot metric-foot-text">
-					<span class="metric-sub">Platform running time</span>
-				</div>
-			</div>
-			{#if sysInfo.disks[0]}
 				<div class="metric-card">
-					<StatCard tone="blue" value="{sysInfo.disks[0].used_pct.toFixed(1)}%" label="Disk ({sysInfo.disks[0].mount})">
+					<StatCard tone="blue" value="{cl.memory_used_pct.toFixed(1)}%" label="Cluster Memory">
+						{#snippet icon()}<MemoryStick size={16} />{/snippet}
+					</StatCard>
+					<div class="metric-foot">
+						<ProgressBar value={cl.memory_used_pct} tone={barTone(cl.memory_used_pct)} />
+						<span class="metric-sub">{fmtMemMb(cl.memory_used_mb)} / {fmtMemMb(cl.memory_total_mb)}</span>
+					</div>
+				</div>
+				<div class="metric-card">
+					<StatCard tone="blue" value="{cl.disk_used_pct.toFixed(1)}%" label="Cluster Disk">
 						{#snippet icon()}<HardDrive size={16} />{/snippet}
 					</StatCard>
 					<div class="metric-foot">
-						<ProgressBar value={sysInfo.disks[0].used_pct} tone={barTone(sysInfo.disks[0].used_pct)} />
-						<span class="metric-sub">{sysInfo.disks[0].used_gb.toFixed(1)} / {sysInfo.disks[0].total_gb.toFixed(1)} GB</span>
+						<ProgressBar value={cl.disk_used_pct} tone={barTone(cl.disk_used_pct)} />
+						<span class="metric-sub">{cl.disk_used_gb.toFixed(1)} / {cl.disk_total_gb.toFixed(1)} GB</span>
+					</div>
+				</div>
+				<div class="metric-card">
+					<StatCard tone="blue" value="{cl.live_nodes} / {cl.total_nodes}" label="Reporting Nodes">
+						{#snippet icon()}<Server size={16} />{/snippet}
+					</StatCard>
+					<div class="metric-foot metric-foot-text">
+						<span class="metric-sub">Select a node above or below to inspect</span>
+					</div>
+				</div>
+			</div>
+		{:else if selectedNode && !selectedNode.live}
+			<InlineAlert tone="warning">
+				No live metrics received from <strong>{selectedNode.hostname}</strong> yet. Shipyard runs a global Swarm service (<code>shipyard-node-metrics</code>) on every node — click <strong>Sync Metrics Agent</strong> if this worker just joined.
+			</InlineAlert>
+			<div class="metrics-grid metrics-grid-top">
+				<div class="metric-card">
+					<StatCard tone="blue" value={selectedNode.cpu_cores ? `${selectedNode.cpu_cores} cores` : '—'} label="CPU Capacity">
+						{#snippet icon()}<Cpu size={16} />{/snippet}
+					</StatCard>
+					<div class="metric-foot metric-foot-text">
+						<span class="metric-sub">Reported by Docker Swarm</span>
+					</div>
+				</div>
+				<div class="metric-card">
+					<StatCard tone="blue" value={selectedNode.memory_total_mb ? fmtMemMb(selectedNode.memory_total_mb) : '—'} label="Memory Capacity">
+						{#snippet icon()}<MemoryStick size={16} />{/snippet}
+					</StatCard>
+					<div class="metric-foot metric-foot-text">
+						<span class="metric-sub">Reported by Docker Swarm</span>
+					</div>
+				</div>
+			</div>
+		{:else}
+			{@const view = selectedNode && selectedNode.live
+				? {
+					cpu_usage_pct: selectedNode.cpu_usage_pct ?? 0,
+					cpu_cores: selectedNode.cpu_cores,
+					memory_total_mb: selectedNode.memory_total_mb ?? 0,
+					memory_used_mb: selectedNode.memory_used_mb ?? 0,
+					memory_used_pct: selectedNode.memory_used_pct ?? 0,
+					swap_total_mb: selectedNode.swap_total_mb ?? 0,
+					swap_used_mb: selectedNode.swap_used_mb ?? 0,
+					uptime_secs: selectedNode.uptime_secs ?? 0,
+					disks: selectedNode.disks,
+					networks: selectedNode.networks,
+				}
+				: {
+					cpu_usage_pct: sysInfo.cpu_usage_pct,
+					cpu_cores: streamNodes[0]?.cpu_cores ?? null,
+					memory_total_mb: sysInfo.memory_total_mb,
+					memory_used_mb: sysInfo.memory_used_mb,
+					memory_used_pct: sysInfo.memory_used_pct,
+					swap_total_mb: sysInfo.swap_total_mb,
+					swap_used_mb: sysInfo.swap_used_mb,
+					uptime_secs: sysInfo.uptime_secs,
+					disks: sysInfo.disks,
+					networks: sysInfo.networks,
+				}}
+			<div class="metrics-grid">
+				<div class="metric-card">
+					<StatCard tone="blue" value="{view.cpu_usage_pct.toFixed(1)}%" label="CPU Usage">
+						{#snippet icon()}<Cpu size={16} />{/snippet}
+					</StatCard>
+					<div class="metric-foot">
+						<ProgressBar value={view.cpu_usage_pct} tone={barTone(view.cpu_usage_pct)} />
+						<span class="metric-sub">{view.cpu_cores ? `${view.cpu_cores} cores · ` : ''}Updated live</span>
+					</div>
+				</div>
+				<div class="metric-card">
+					<StatCard tone="blue" value="{view.memory_used_pct.toFixed(1)}%" label="Memory">
+						{#snippet icon()}<MemoryStick size={16} />{/snippet}
+					</StatCard>
+					<div class="metric-foot">
+						<ProgressBar value={view.memory_used_pct} tone={barTone(view.memory_used_pct)} />
+						<span class="metric-sub">{fmtMemMb(view.memory_used_mb)} / {fmtMemMb(view.memory_total_mb)}</span>
+					</div>
+				</div>
+				{#if view.swap_total_mb > 0}
+					{@const swapPct = view.swap_used_mb / Math.max(view.swap_total_mb, 1) * 100}
+					<div class="metric-card">
+						<StatCard tone="blue" value="{swapPct.toFixed(1)}%" label="Swap">
+							{#snippet icon()}<ArrowRightLeft size={16} />{/snippet}
+						</StatCard>
+						<div class="metric-foot">
+							<ProgressBar value={swapPct} tone={barTone(swapPct)} />
+							<span class="metric-sub">{view.swap_used_mb} / {view.swap_total_mb} MB</span>
+						</div>
+					</div>
+				{/if}
+				<div class="metric-card">
+					<StatCard tone="blue" value={fmtUptime(view.uptime_secs)} label="Uptime">
+						{#snippet icon()}<Clock size={16} />{/snippet}
+					</StatCard>
+					<div class="metric-foot metric-foot-text">
+						<span class="metric-sub">Node running time</span>
+					</div>
+				</div>
+				{#if view.disks[0]}
+					<div class="metric-card">
+						<StatCard tone="blue" value="{view.disks[0].used_pct.toFixed(1)}%" label="Disk ({view.disks[0].mount})">
+							{#snippet icon()}<HardDrive size={16} />{/snippet}
+						</StatCard>
+						<div class="metric-foot">
+							<ProgressBar value={view.disks[0].used_pct} tone={barTone(view.disks[0].used_pct)} />
+							<span class="metric-sub">{view.disks[0].used_gb.toFixed(1)} / {view.disks[0].total_gb.toFixed(1)} GB</span>
+						</div>
+					</div>
+				{/if}
+			</div>
+
+			{#if view.disks.length > 1}
+				<div class="sec-head sec-head-top"><SectionLabel>All Disks</SectionLabel></div>
+				<Card padding="4px 16px">
+					{#each view.disks as d}
+						<div class="disk-row">
+							<span class="mono disk-mount">{d.mount}</span>
+							<div class="disk-bar"><ProgressBar value={d.used_pct} tone={barTone(d.used_pct)} /></div>
+							<span class="cell disk-pct">{d.used_pct.toFixed(1)}%</span>
+							<span class="muted disk-size">{d.used_gb.toFixed(1)}/{d.total_gb.toFixed(1)} GB</span>
+						</div>
+					{/each}
+				</Card>
+			{/if}
+
+			{#if view.networks.length > 0}
+				<div class="sec-head sec-head-top"><SectionLabel>Network Interfaces</SectionLabel></div>
+				<div class="net-wrap">
+					<div class="net-scroll">
+						<table class="net-table">
+							<thead>
+								<tr><th>Interface</th><th>RX</th><th>TX</th></tr>
+							</thead>
+							<tbody>
+								{#each view.networks as n}
+									<tr>
+										<td class="mono">{n.iface}</td>
+										<td class="cell">{fmtBytes(n.rx_bytes)}</td>
+										<td class="cell">{fmtBytes(n.tx_bytes)}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
 					</div>
 				</div>
 			{/if}
-		</div>
-
-		{#if sysInfo.disks.length > 1}
-			<div class="sec-head sec-head-top"><SectionLabel>All Disks</SectionLabel></div>
-			<Card padding="4px 16px">
-				{#each sysInfo.disks as d}
-					<div class="disk-row">
-						<span class="mono disk-mount">{d.mount}</span>
-						<div class="disk-bar"><ProgressBar value={d.used_pct} tone={barTone(d.used_pct)} /></div>
-						<span class="cell disk-pct">{d.used_pct.toFixed(1)}%</span>
-						<span class="muted disk-size">{d.used_gb.toFixed(1)}/{d.total_gb.toFixed(1)} GB</span>
-					</div>
-				{/each}
-			</Card>
-		{/if}
-
-		{#if sysInfo.networks.length > 0}
-			<div class="sec-head sec-head-top"><SectionLabel>Network Interfaces</SectionLabel></div>
-			<div class="net-wrap">
-				<div class="net-scroll">
-					<table class="net-table">
-						<thead>
-							<tr><th>Interface</th><th>RX</th><th>TX</th></tr>
-						</thead>
-						<tbody>
-							{#each sysInfo.networks as n}
-								<tr>
-									<td class="mono">{n.iface}</td>
-									<td class="cell">{fmtBytes(n.rx_bytes)}</td>
-									<td class="cell">{fmtBytes(n.tx_bytes)}</td>
-								</tr>
-							{/each}
-						</tbody>
-					</table>
-				</div>
-			</div>
 		{/if}
 	{:else if sysError}
 		<InlineAlert tone="error">{sysError}</InlineAlert>
@@ -327,11 +592,11 @@
 	<!-- Swarm Nodes -->
 	<div class="sec-head sec-head-top">
 		<SectionLabel>Swarm Nodes</SectionLabel>
-		<Badge tone="neutral">{nodes.length}</Badge>
+		<Badge tone="neutral">{nodeRows.length}</Badge>
 	</div>
-	{#if nodesLoading}
+	{#if nodesLoading && nodeRows.length === 0}
 		<div class="skel-stack"><Skeleton variant="row" /><Skeleton variant="row" /></div>
-	{:else if nodesError}
+	{:else if nodesError && nodeRows.length === 0}
 		<InlineAlert tone="error">{nodesError}</InlineAlert>
 	{:else}
 		<DataTable
@@ -339,25 +604,56 @@
 			rowKey={(n) => n.id}
 			searchFields={['hostname', 'id', 'ip']}
 			columns={[
-				{ key: 'id', label: 'Node ID', width: '14%' },
-				{ key: 'hostname', label: 'Hostname', width: '20%' },
-				{ key: 'ip', label: 'IP', width: '14%' },
+				{ key: 'hostname', label: 'Node', width: '22%' },
 				{ key: 'role', label: 'Role', width: '10%' },
-				{ key: 'state', label: 'State', width: '14%' },
-				{ key: 'availability', label: 'Availability', width: '14%' },
-				{ key: 'engine', label: 'Engine', width: '14%' }
+				{ key: 'state', label: 'State', width: '12%' },
+				{ key: 'cpu', label: 'CPU', width: '16%' },
+				{ key: 'memory', label: 'Memory', width: '18%' },
+				{ key: 'disk', label: 'Disk', width: '12%' },
+				{ key: 'ip', label: 'IP', width: '10%' }
 			]}
 			emptyMessage="No swarm nodes found."
 		>
 			{#snippet row(n)}
-				<tr>
-					<td class="mono muted">{n.id.slice(0, 12)}</td>
-					<td class="mono">{n.hostname}</td>
-					<td class="mono cell">{n.ip}</td>
+				<tr
+					class="node-row-clickable"
+					class:node-row-selected={selectedScope === n.id}
+					onclick={() => (selectedScope = n.id)}
+				>
+					<td>
+						<div class="mono">{n.hostname}</div>
+						<div class="mono muted node-sub">{n.id.slice(0, 12)}{n.engine !== '—' ? ` · v${n.engine}` : ''}</div>
+					</td>
 					<td><Badge tone={n.role === 'manager' ? 'blue' : 'neutral'}>{n.role === 'manager' ? 'Manager' : 'Worker'}</Badge></td>
 					<td><StatusDot status={nodeStatusDot(n.state)} /> {n.state}</td>
-					<td class="cell">{n.availability}</td>
-					<td class="mono muted">{n.engine}</td>
+					<td>
+						{#if n.cpu_usage_pct !== null}
+							<span class="res-val">{n.cpu_usage_pct.toFixed(1)}%</span>
+							{#if n.cpu_cores}<span class="muted node-sub"> · {n.cpu_cores}c</span>{/if}
+						{:else if n.cpu_cores}
+							<span class="muted">{n.cpu_cores}c</span>
+						{:else}
+							<span class="muted">—</span>
+						{/if}
+					</td>
+					<td>
+						{#if n.memory_used_mb !== null && n.memory_total_mb !== null}
+							<span class="res-val">{fmtMemMb(n.memory_used_mb)}</span>
+							<span class="muted node-sub"> / {fmtMemMb(n.memory_total_mb)}</span>
+						{:else if n.memory_total_mb !== null}
+							<span class="muted">{fmtMemMb(n.memory_total_mb)}</span>
+						{:else}
+							<span class="muted">—</span>
+						{/if}
+					</td>
+					<td>
+						{#if n.disk_used_pct !== null}
+							<span class="res-val">{n.disk_used_pct.toFixed(1)}%</span>
+						{:else}
+							<span class="muted">—</span>
+						{/if}
+					</td>
+					<td class="mono cell">{n.ip}</td>
 				</tr>
 			{/snippet}
 		</DataTable>
@@ -402,8 +698,42 @@
 	.conn-label { font-size: 11.5px; color: var(--text-muted); }
 
 	.sec-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+	.sec-head-between { justify-content: space-between; flex-wrap: wrap; }
+	.sec-head-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 	.sec-head :global(.ui-section-label) { margin-bottom: 0; }
 	.sec-head-top { margin-top: 28px; }
+	.alert-gap { margin-bottom: 10px; }
+
+	.scope-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+	.scope-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		padding: 5px 10px;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border);
+		background: var(--bg-surface);
+		color: var(--text-secondary);
+		font-size: 12px;
+		cursor: pointer;
+		transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+	}
+	.scope-pill:hover { background: var(--bg-hover); color: var(--text-primary); }
+	.scope-pill.scope-active {
+		border-color: var(--accent);
+		background: var(--bg-elevated);
+		color: var(--text-primary);
+		font-weight: 600;
+	}
+	.pill-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--text-dim); flex-shrink: 0; }
+	.pill-dot.pill-live { background: var(--accent-green); }
+	.pill-dot.pill-wait { background: var(--accent-yellow); }
+	.pill-role { font-size: 10px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--text-dim); }
+
+	.metrics-grid-top { margin-top: 12px; }
+	.node-row-clickable { cursor: pointer; }
+	.node-row-selected { background: var(--bg-elevated); }
+	.node-sub { font-size: 11px; }
 
 	.skel-stack { display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; }
 

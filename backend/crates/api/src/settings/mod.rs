@@ -162,6 +162,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/mqtt/topics", get(mqtt_topics))
         .route("/admin/system", get(system_info))
         .route("/admin/system/stream", get(system_info_stream))
+        .route("/admin/system/metrics-agent/reconcile", post(reconcile_metrics_agent))
         .route("/admin/docker/containers", get(docker_containers))
         .route("/admin/docker/containers/prune", post(docker_prune_containers))
         .route("/admin/docker/services", get(docker_services))
@@ -1298,8 +1299,8 @@ async fn mqtt_topics(
 
 // ── System metrics ───────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct DiskInfo {
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DiskInfo {
     pub mount: String,
     pub total_gb: f64,
     pub used_gb: f64,
@@ -1392,7 +1393,7 @@ pub(crate) fn filter_raw_disks(raw: &[RawDiskStat]) -> Vec<DiskInfo> {
     result
 }
 
-fn collect_system_disks() -> Vec<DiskInfo> {
+pub(crate) fn collect_system_disks() -> Vec<DiskInfo> {
     use sysinfo::Disks;
     let disks = Disks::new_with_refreshed_list();
     let raw: Vec<RawDiskStat> = disks
@@ -1410,11 +1411,11 @@ fn collect_system_disks() -> Vec<DiskInfo> {
     filter_raw_disks(&raw)
 }
 
-#[derive(Serialize)]
-struct NetInfo {
-    iface: String,
-    rx_bytes: u64,
-    tx_bytes: u64,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NetInfo {
+    pub iface: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -1429,62 +1430,62 @@ struct SystemInfo {
     disks: Vec<DiskInfo>,
     networks: Vec<NetInfo>,
     container_stats: std::collections::HashMap<String, shipyard_docker::ContainerResourceStats>,
+    cluster: crate::node_metrics::ClusterMetricsSummary,
+    nodes: Vec<crate::node_metrics::NodeMetricsSnapshot>,
 }
 
 async fn system_info(
     _auth: AuthUser,
+    State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<SystemInfo>>, ApiAppError> {
-    use sysinfo::{Networks, System};
-
-    let info = tokio::task::spawn_blocking(|| {
-        let mut sys = System::new_all();
-        // Two refreshes needed for an accurate CPU snapshot
-        sys.refresh_all();
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        sys.refresh_cpu_all();
-        sys.refresh_memory();
-
-        let cpu_usage_pct = {
-            let cpus = sys.cpus();
-            if cpus.is_empty() { 0.0 }
-            else { cpus.iter().map(|c| c.cpu_usage() as f64).sum::<f64>() / cpus.len() as f64 }
-        };
-
-        let mem_total = sys.total_memory();
-        let mem_used  = sys.used_memory();
-        let mem_pct   = if mem_total > 0 { mem_used as f64 / mem_total as f64 * 100.0 } else { 0.0 };
-
-        let swap_total = sys.total_swap();
-        let swap_used  = sys.used_swap();
-
-        let disks = collect_system_disks();
-
-        let networks: Vec<NetInfo> = Networks::new_with_refreshed_list()
-            .iter()
-            .map(|(name, data)| NetInfo {
-                iface:    name.clone(),
-                rx_bytes: data.total_received(),
-                tx_bytes: data.total_transmitted(),
-            })
-            .collect();
-
-        SystemInfo {
-            cpu_usage_pct,
-            memory_total_mb: mem_total / 1_048_576,
-            memory_used_mb:  mem_used  / 1_048_576,
-            memory_used_pct: mem_pct,
-            swap_total_mb:   swap_total / 1_048_576,
-            swap_used_mb:    swap_used  / 1_048_576,
-            uptime_secs:     System::uptime(),
-            disks,
-            networks,
-            container_stats: std::collections::HashMap::new(),
-        }
+    let local_report = tokio::task::spawn_blocking(|| {
+        let mut sys = sysinfo::System::new_all();
+        let hostname = sysinfo::System::host_name().unwrap_or_else(|| "manager".to_string());
+        crate::node_metrics::collect_local_metrics(&mut sys, hostname.clone(), hostname)
     })
     .await
     .map_err(|e| ApiAppError(AppError::Internal(format!("system info error: {e}"))))?;
 
+    let swarm_nodes = state.docker.list_nodes().await.unwrap_or_default();
+    let (cluster, nodes) = crate::node_metrics::build_cluster_and_node_metrics(
+        &swarm_nodes,
+        &local_report,
+        &state.node_metrics,
+        std::time::Instant::now(),
+    );
+
+    let info = SystemInfo {
+        cpu_usage_pct: local_report.cpu_usage_pct,
+        memory_total_mb: local_report.memory_total_mb,
+        memory_used_mb: local_report.memory_used_mb,
+        memory_used_pct: local_report.memory_used_pct,
+        swap_total_mb: local_report.swap_total_mb,
+        swap_used_mb: local_report.swap_used_mb,
+        uptime_secs: local_report.uptime_secs,
+        disks: local_report.disks,
+        networks: local_report.networks,
+        container_stats: std::collections::HashMap::new(),
+        cluster,
+        nodes,
+    };
+
     Ok(Json(ApiResponse::ok(info)))
+}
+
+async fn reconcile_metrics_agent(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
+    if !superadmin_bypass(&state.db, auth.user_id).await {
+        return Err(ApiAppError(AppError::Forbidden("Superadmin access required".into())));
+    }
+    let deployed = crate::node_metrics::reconcile_global_metrics_service(&state.docker, &state.config)
+        .await
+        .map_err(|e| ApiAppError(AppError::Internal(format!("Failed to reconcile metrics agent: {e}"))))?;
+    Ok(Json(ApiResponse::ok(serde_json::json!({
+        "service": crate::node_metrics::METRICS_AGENT_SERVICE_NAME,
+        "updated": deployed,
+    }))))
 }
 
 /// GET /admin/system/stream — SSE stream of system metrics, emitted every 5 s.
@@ -1498,68 +1499,55 @@ async fn system_info_stream(
 ) -> Sse<ReceiverStream<Result<Event, Infallible>>> {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(2);
     let docker = state.docker.clone();
+    let node_metrics = state.node_metrics.clone();
 
     tokio::spawn(async move {
-        use sysinfo::{Networks, System};
-        let mut sys = System::new_all();
+        let mut sys = sysinfo::System::new_all();
+        let local_hostname = sysinfo::System::host_name().unwrap_or_else(|| "manager".to_string());
 
         loop {
+            let hname = local_hostname.clone();
             let (new_sys, snapshot) = match tokio::task::spawn_blocking(move || {
                 let mut sys = sys;
-                sys.refresh_all();
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                sys.refresh_cpu_all();
-                sys.refresh_memory();
-
-                let cpu_usage_pct = {
-                    let cpus = sys.cpus();
-                    if cpus.is_empty() { 0.0 }
-                    else { cpus.iter().map(|c| c.cpu_usage() as f64).sum::<f64>() / cpus.len() as f64 }
-                };
-                let mem_total = sys.total_memory();
-                let mem_used  = sys.used_memory();
-                let mem_pct   = if mem_total > 0 { mem_used as f64 / mem_total as f64 * 100.0 } else { 0.0 };
-                let swap_total = sys.total_swap();
-                let swap_used  = sys.used_swap();
-
-                let disks = collect_system_disks();
-
-                let networks: Vec<NetInfo> = Networks::new_with_refreshed_list()
-                    .iter()
-                    .map(|(name, data)| NetInfo {
-                        iface:    name.clone(),
-                        rx_bytes: data.total_received(),
-                        tx_bytes: data.total_transmitted(),
-                    })
-                    .collect();
-
-                let partial = SystemInfo {
-                    cpu_usage_pct,
-                    memory_total_mb: mem_total / 1_048_576,
-                    memory_used_mb:  mem_used  / 1_048_576,
-                    memory_used_pct: mem_pct,
-                    swap_total_mb:   swap_total / 1_048_576,
-                    swap_used_mb:    swap_used  / 1_048_576,
-                    uptime_secs:     System::uptime(),
-                    disks,
-                    networks,
-                    container_stats: std::collections::HashMap::new(),
-                };
-                (sys, partial)
+                let report = crate::node_metrics::collect_local_metrics(&mut sys, hname.clone(), hname);
+                (sys, report)
             })
             .await
             {
-                Ok((ns, info)) => (ns, Ok(info)),
+                Ok((ns, report)) => (ns, Ok(report)),
                 Err(e) => {
                     tracing::warn!("system_info_stream: spawn_blocking panicked: {e}");
-                    (System::new_all(), Err(e))
+                    (sysinfo::System::new_all(), Err(e))
                 }
             };
 
             sys = new_sys;
 
             match snapshot {
-                Ok(mut info) => {
+                Ok(local_report) => {
+                    let swarm_nodes = docker.list_nodes().await.unwrap_or_default();
+                    let (cluster, nodes) = crate::node_metrics::build_cluster_and_node_metrics(
+                        &swarm_nodes,
+                        &local_report,
+                        &node_metrics,
+                        std::time::Instant::now(),
+                    );
+
+                    let mut info = SystemInfo {
+                        cpu_usage_pct: local_report.cpu_usage_pct,
+                        memory_total_mb: local_report.memory_total_mb,
+                        memory_used_mb: local_report.memory_used_mb,
+                        memory_used_pct: local_report.memory_used_pct,
+                        swap_total_mb: local_report.swap_total_mb,
+                        swap_used_mb: local_report.swap_used_mb,
+                        uptime_secs: local_report.uptime_secs,
+                        disks: local_report.disks,
+                        networks: local_report.networks,
+                        container_stats: std::collections::HashMap::new(),
+                        cluster,
+                        nodes,
+                    };
+
                     // Collect per-container resource stats for core services.
                     if let Ok(containers) = docker.list_all_containers().await {
                         let core_containers: Vec<String> = containers.into_iter()

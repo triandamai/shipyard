@@ -39,10 +39,31 @@ use shipyard_api::{
     resources, containers, deployments, topology, logs, middleware, templates, webhooks, settings,
     shorthand, dbclient, static_site, git_providers, billing, nodes, plans, provisioning, compute,
     edge_functions, artifactory, artifact_source, sandbox_runtime, integration, static_deployments,
-    AppState, OAuthStates,
+    node_metrics, AppState, OAuthStates,
 };
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("metrics-agent") {
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "shipyard=info".into()))
+            .with(tracing_subscriber::fmt::layer())
+            .init();
+
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .expect("failed to install rustls crypto provider");
+
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(512 * 1024)
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(node_metrics::run_metrics_agent());
+        return;
+    }
+
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_stack_size(512 * 1024) // 512 KB — async tasks don't deep-recurse
@@ -437,7 +458,29 @@ async fn async_main() {
         auth_limiter,
         swarm_sync_trigger: Arc::clone(&swarm_sync_trigger),
         registry_storage,
+        node_metrics: node_metrics::new_store(),
     };
+
+    // ── Swarm node metrics agent reconciliation ───────────────────────────────
+    // Automatically ensures the global `shipyard-node-metrics` Swarm service is
+    // running on every Swarm node (manager + workers) so live host metrics are
+    // collected cluster-wide without manual worker setup.
+    {
+        let nm_docker = Arc::clone(&state.docker);
+        let nm_config = Arc::clone(&state.config);
+        tokio::spawn(async move {
+            // Brief delay so the HTTP listener is ready before agents post their first snapshot.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            loop {
+                match node_metrics::reconcile_global_metrics_service(&nm_docker, &nm_config).await {
+                    Ok(true) => tracing::info!("Reconciled global Swarm service '{}'", node_metrics::METRICS_AGENT_SERVICE_NAME),
+                    Ok(false) => {}
+                    Err(e) => tracing::debug!(error = %e, "Node metrics global service reconciliation skipped/failed"),
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        });
+    }
 
     // ── Deployment scheduler ──────────────────────────────────────────────────
     // Polls every 5 s for queued deployments when running count is below the
@@ -738,6 +781,8 @@ async fn async_main() {
         // Internal MQTT auth callback — called by rmqtt-auth-http, not by clients.
         // Lives outside /api so it bypasses the init gate and rate limiter.
         .route("/internal/mqtt/auth", post(mqtt_auth))
+        // Internal Swarm node metrics ingestion — called by `shipyard metrics-agent` global tasks.
+        .route("/internal/node-metrics", post(node_metrics::ingest_node_metrics))
         .nest("/api", api)
         // Edge function invocations — public, no auth, routed to per-org runtime.
         // Must be outside /api so it's not behind the init gate.

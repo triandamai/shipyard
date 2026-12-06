@@ -52,6 +52,7 @@ pub mod integration;
 pub mod static_deployments;
 pub mod transfers;
 pub mod download;
+pub mod node_metrics;
 
 /// Short-lived OAuth state entries keyed by state UUID → (provider, org_id, created_at).
 /// `org_id` is passed through the flow so the callback redirect lands on the right org settings page.
@@ -73,6 +74,8 @@ pub struct AppState {
     pub swarm_sync_trigger: Arc<Notify>,
     /// Artifact registry storage backend (local or S3).
     pub registry_storage: Arc<dyn StorageBackend>,
+    /// Live host metrics snapshots reported by `shipyard metrics-agent` across all Swarm nodes.
+    pub node_metrics: node_metrics::NodeMetricsStore,
 }
 
 /// Allow registry route handlers typed `State<RegistryState>` to be used inside
