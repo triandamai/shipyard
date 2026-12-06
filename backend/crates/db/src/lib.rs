@@ -29,7 +29,11 @@ pub async fn run_migrations(pool: &DbPool) -> Result<(), sqlx::migrate::MigrateE
     //     .execute(pool)
     //     .await;
 
-    sqlx::migrate!("./migrations").run(pool).await?;
+    // Tolerate migrations already applied by a newer release or feature branch
+    // so rolling back Shipyard never crash-loops on startup with VersionMissing.
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+    migrator.run(pool).await?;
     tracing::info!("Database migrations complete");
     Ok(())
 }
