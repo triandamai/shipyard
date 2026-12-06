@@ -1088,6 +1088,7 @@ mod tests {
             auth_limiter,
             swarm_sync_trigger,
             registry_storage,
+            node_metrics: crate::node_metrics::new_store(),
         };
 
         // Full application router configuration as in main.rs and routes.rs

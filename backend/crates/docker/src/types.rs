@@ -280,6 +280,10 @@ pub struct NodeInfo {
     pub availability: String, // "active" | "pause" | "drain"
     pub engine_version: Option<String>,
     pub addr: Option<String>,
+    #[serde(default)]
+    pub cpu_cores: Option<u64>,
+    #[serde(default)]
+    pub memory_total_mb: Option<u64>,
 }
 
 /// One-shot resource usage snapshot for a container.

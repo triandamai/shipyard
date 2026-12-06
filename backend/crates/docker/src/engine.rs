@@ -227,6 +227,20 @@ pub trait DockerEngine: Send + Sync {
     /// List all nodes in the swarm.
     async fn list_nodes(&self) -> AppResult<Vec<NodeInfo>>;
 
+    /// Inspect a container by name or ID and return its configured image reference, if found.
+    async fn inspect_container_image(&self, container_name: &str) -> AppResult<Option<String>>;
+
+    /// Ensure a global-mode Swarm service exists (creating or updating it as needed)
+    /// to run the Shipyard node metrics agent on every Swarm node.
+    /// Returns `Ok(true)` if the service was created or updated, `Ok(false)` if already up to date.
+    async fn ensure_global_metrics_service(
+        &self,
+        service_name: &str,
+        image: &str,
+        network: &str,
+        env: Vec<String>,
+    ) -> AppResult<bool>;
+
     /// Return the swarm join tokens (worker + manager) and the advertise address.
     /// Returns an error if this node is not a swarm manager.
     async fn get_join_tokens(&self) -> AppResult<SwarmJoinTokens>;
@@ -1897,8 +1911,133 @@ impl DockerEngine for BollardDockerEngine {
             let engine_version = n["Description"]["Engine"]["EngineVersion"]
                 .as_str().map(String::from);
             let addr = n["Status"]["Addr"].as_str().map(String::from);
-            NodeInfo { id, hostname, role, status, availability: avail, engine_version, addr }
+            let cpu_cores = n["Description"]["Resources"]["NanoCPUs"]
+                .as_u64()
+                .filter(|&v| v > 0)
+                .map(|nano| (nano / 1_000_000_000).max(1));
+            let memory_total_mb = n["Description"]["Resources"]["MemoryBytes"]
+                .as_u64()
+                .filter(|&v| v > 0)
+                .map(|bytes| bytes / 1_048_576);
+            NodeInfo {
+                id,
+                hostname,
+                role,
+                status,
+                availability: avail,
+                engine_version,
+                addr,
+                cpu_cores,
+                memory_total_mb,
+            }
         }).collect())
+    }
+
+    async fn inspect_container_image(&self, container_name: &str) -> AppResult<Option<String>> {
+        let path = format!("/v1.45/containers/{container_name}/json");
+        match BollardDockerEngine::raw_unix_request("GET", &path, None).await {
+            Ok(body) => {
+                let v: serde_json::Value = serde_json::from_str(&body)
+                    .map_err(|e| AppError::Docker(format!("Failed to parse container inspect: {e}")))?;
+                Ok(v["Config"]["Image"].as_str().map(String::from))
+            }
+            Err(AppError::Docker(msg)) if msg.contains("404") || msg.to_lowercase().contains("no such container") => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn ensure_global_metrics_service(
+        &self,
+        service_name: &str,
+        image: &str,
+        network: &str,
+        env: Vec<String>,
+    ) -> AppResult<bool> {
+        let desired_spec = serde_json::json!({
+            "Name": service_name,
+            "Labels": {
+                "shipyard.managed": "true",
+                "shipyard.component": "node-metrics"
+            },
+            "TaskTemplate": {
+                "ContainerSpec": {
+                    "Image": image,
+                    "Command": ["/usr/local/bin/shipyard", "metrics-agent"],
+                    "Env": env,
+                    "Labels": {
+                        "shipyard.managed": "true",
+                        "shipyard.component": "node-metrics"
+                    }
+                },
+                "Resources": {
+                    "Limits": {
+                        "NanoCPUs": 250_000_000_u64,
+                        "MemoryBytes": 134_217_728_u64
+                    },
+                    "Reservations": {
+                        "NanoCPUs": 25_000_000_u64,
+                        "MemoryBytes": 33_554_432_u64
+                    }
+                },
+                "RestartPolicy": {
+                    "Condition": "any",
+                    "Delay": 5_000_000_000_u64
+                },
+                "Networks": [
+                    { "Target": network }
+                ]
+            },
+            "Mode": {
+                "Global": {}
+            },
+            "UpdateConfig": {
+                "Parallelism": 2,
+                "FailureAction": "continue",
+                "Order": "start-first"
+            }
+        });
+
+        let inspect_path = format!("/v1.45/services/{service_name}");
+        match BollardDockerEngine::raw_unix_request("GET", &inspect_path, None).await {
+            Ok(body) => {
+                let existing: serde_json::Value = serde_json::from_str(&body)
+                    .map_err(|e| AppError::Docker(format!("Failed to parse service inspect: {e}")))?;
+
+                let existing_id = existing["ID"].as_str().unwrap_or(service_name);
+                let version = existing["Version"]["Index"].as_u64().unwrap_or(0);
+                let existing_image = existing["Spec"]["TaskTemplate"]["ContainerSpec"]["Image"]
+                    .as_str()
+                    .unwrap_or("");
+                let existing_env: Vec<String> = existing["Spec"]["TaskTemplate"]["ContainerSpec"]["Env"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let is_global = existing["Spec"]["Mode"].get("Global").is_some();
+
+                // Strip digest suffix if Docker appended @sha256:... when comparing image tag
+                let existing_image_base = existing_image.split('@').next().unwrap_or(existing_image);
+                let desired_image_base = image.split('@').next().unwrap_or(image);
+
+                if is_global && existing_image_base == desired_image_base && existing_env == env {
+                    return Ok(false);
+                }
+
+                let update_path = format!("/v1.45/services/{existing_id}/update?version={version}");
+                let payload = serde_json::to_string(&desired_spec)
+                    .map_err(|e| AppError::Docker(format!("Failed to serialize metrics service spec: {e}")))?;
+                BollardDockerEngine::raw_unix_request("POST", &update_path, Some(&payload)).await?;
+                Ok(true)
+            }
+            Err(AppError::Docker(msg)) if msg.contains("404") || msg.to_lowercase().contains("not found") => {
+                let payload = serde_json::to_string(&desired_spec)
+                    .map_err(|e| AppError::Docker(format!("Failed to serialize metrics service spec: {e}")))?;
+                BollardDockerEngine::raw_unix_request("POST", "/v1.45/services/create", Some(&payload)).await?;
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn get_join_tokens(&self) -> AppResult<SwarmJoinTokens> {
