@@ -244,6 +244,7 @@ struct AdminOrgQuota {
     node_count: i32,
     cpu_cores: i32,
     memory_mb: i32,
+    dormant_after_days: Option<i32>,
 }
 
 async fn get_org_quota(
@@ -256,7 +257,8 @@ async fn get_org_quota(
     let row: Option<AdminOrgQuota> = sqlx::query_as(
         "SELECT org_id, plan_id,
                 max_projects, max_members, max_replicas, max_parallel_deployments,
-                max_git_providers, max_orgs, node_count, cpu_cores, memory_mb
+                max_git_providers, max_orgs, node_count, cpu_cores, memory_mb,
+                dormant_after_days
          FROM org_quota WHERE org_id = $1",
     )
     .bind(org_id)
@@ -276,6 +278,7 @@ async fn get_org_quota(
         node_count: 1,
         cpu_cores: 1,
         memory_mb: 2048,
+        dormant_after_days: None,
     });
 
     Ok(Json(ApiResponse::ok(quota)))
@@ -294,6 +297,31 @@ struct PutOrgQuotaRequest {
     node_count: i32,
     cpu_cores: i32,
     memory_mb: i32,
+    /// Absent = unchanged; null = inherit plan; -1 = never; else >= 1 days.
+    #[serde(default, deserialize_with = "double_option")]
+    dormant_after_days: Option<Option<i32>>,
+}
+
+/// Plan idle limit: null (never) or >= 1 days.
+fn validate_plan_dormant(v: Option<i32>) -> Result<(), ApiAppError> {
+    if matches!(v, Some(d) if d < 1) {
+        return Err(ApiAppError(AppError::BadRequest(
+            "dormant_after_days must be >= 1 or null (never)".to_string(),
+        )));
+    }
+    Ok(())
+}
+
+/// Org idle override: null (inherit), -1 (never) or >= 1 days.
+fn validate_org_dormant(v: Option<i32>) -> Result<(), ApiAppError> {
+    if let Some(d) = v {
+        if d < -1 || d == 0 {
+            return Err(ApiAppError(AppError::BadRequest(format!(
+                "dormant_after_days must be -1 (unlimited) or >= 1, got {d}"
+            ))));
+        }
+    }
+    Ok(())
 }
 
 async fn put_org_quota(
@@ -304,12 +332,16 @@ async fn put_org_quota(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_admin_access(&state.db, auth.user_id, "shipyard:admin:organization:manage").await?;
 
+    validate_org_dormant(body.dormant_after_days.flatten())?;
+    let dormant_set = body.dormant_after_days.is_some();
+    let dormant_val = body.dormant_after_days.flatten();
+
     sqlx::query(
         "INSERT INTO org_quota
              (org_id, max_projects, max_members, max_replicas, max_parallel_deployments,
               max_git_providers, max_orgs, node_count, cpu_cores, memory_mb,
-              applied_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW())
+              dormant_after_days, applied_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW())
          ON CONFLICT (org_id) DO UPDATE SET
              max_projects             = EXCLUDED.max_projects,
              max_members              = EXCLUDED.max_members,
@@ -320,6 +352,8 @@ async fn put_org_quota(
              node_count               = EXCLUDED.node_count,
              cpu_cores                = EXCLUDED.cpu_cores,
              memory_mb                = EXCLUDED.memory_mb,
+             dormant_after_days       = CASE WHEN $12 THEN EXCLUDED.dormant_after_days
+                                             ELSE org_quota.dormant_after_days END,
              updated_at               = NOW()",
     )
     .bind(org_id)
@@ -332,6 +366,8 @@ async fn put_org_quota(
     .bind(body.node_count)
     .bind(body.cpu_cores)
     .bind(body.memory_mb)
+    .bind(dormant_val)
+    .bind(dormant_set)
     .execute(&state.db)
     .await
     .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
@@ -992,6 +1028,7 @@ struct Plan {
     max_orgs:                 i32,
     max_parallel_deployments: i32,
     max_git_providers:        i32,
+    dormant_after_days:       Option<i32>,
     price_monthly:            f64,
     created_at:               chrono::DateTime<chrono::Utc>,
     updated_at:               chrono::DateTime<chrono::Utc>,
@@ -1028,6 +1065,7 @@ struct CreatePlanRequest {
     max_orgs:                 Option<i32>,
     max_parallel_deployments: Option<i32>,
     max_git_providers:        Option<i32>,
+    dormant_after_days:       Option<i32>,
     price_monthly:            Option<f64>,
 }
 
@@ -1037,13 +1075,14 @@ async fn create_plan(
     Json(body): Json<CreatePlanRequest>,
 ) -> Result<Json<ApiResponse<Plan>>, ApiAppError> {
     require_admin_access(&state.db, auth.user_id, "shipyard:admin:plan:manage").await?;
+    validate_plan_dormant(body.dormant_after_days)?;
 
     let plan: Plan = sqlx::query_as::<_, Plan>(
         r#"INSERT INTO plans
                (name, enabled, cpu_cores, memory_mb, max_replicas, node_count,
                 max_members, max_projects, max_orgs, max_parallel_deployments,
-                max_git_providers, price_monthly)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                max_git_providers, dormant_after_days, price_monthly)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
            RETURNING *"#,
     )
     .bind(&body.name)
@@ -1057,6 +1096,7 @@ async fn create_plan(
     .bind(body.max_orgs.unwrap_or(1))
     .bind(body.max_parallel_deployments.unwrap_or(1))
     .bind(body.max_git_providers.unwrap_or(1))
+    .bind(body.dormant_after_days)
     .bind(body.price_monthly.unwrap_or(0.0))
     .fetch_one(&state.db)
     .await
@@ -1079,7 +1119,17 @@ struct UpdatePlanRequest {
     max_orgs:                 Option<i32>,
     max_parallel_deployments: Option<i32>,
     max_git_providers:        Option<i32>,
+    /// Absent = unchanged; null = never sleeps; number = days (>= 1).
+    #[serde(default, deserialize_with = "double_option")]
+    dormant_after_days:       Option<Option<i32>>,
     price_monthly:            Option<f64>,
+}
+
+fn double_option<'de, D>(d: D) -> Result<Option<Option<i32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i32>::deserialize(d).map(Some)
 }
 
 async fn update_plan(
@@ -1089,6 +1139,8 @@ async fn update_plan(
     Json(body): Json<UpdatePlanRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_admin_access(&state.db, auth.user_id, "shipyard:admin:plan:manage").await?;
+    // Validate before any write so a bad value cannot leave a partial update.
+    validate_plan_dormant(body.dormant_after_days.flatten())?;
 
     if let Some(v) = body.enabled {
         sqlx::query("UPDATE plans SET enabled = $2, updated_at = NOW() WHERE id = $1")
@@ -1137,6 +1189,11 @@ async fn update_plan(
     }
     if let Some(v) = body.max_git_providers {
         sqlx::query("UPDATE plans SET max_git_providers = $2, updated_at = NOW() WHERE id = $1")
+            .bind(plan_id).bind(v).execute(&state.db).await
+            .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+    }
+    if let Some(v) = body.dormant_after_days {
+        sqlx::query("UPDATE plans SET dormant_after_days = $2, updated_at = NOW() WHERE id = $1")
             .bind(plan_id).bind(v).execute(&state.db).await
             .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
     }
@@ -1345,7 +1402,7 @@ async fn docker_prune(
         "volumes" => state.docker.prune_volumes().await
             .map_err(|e| ApiAppError(AppError::Internal(e.to_string())))?,
         "images" => {
-            let count = state.docker.prune_unused_images().await
+            let count = shipyard_docker_worker::orphans::prune_images_keeping_referenced(&state.db, state.docker.as_ref()).await
                 .map_err(|e| ApiAppError(AppError::Internal(e.to_string())))?;
             let _ = shipyard_docker_worker::orphans::record_docker_image_prune(&state.db).await;
             count
@@ -1838,3 +1895,26 @@ pub async fn admin_get_logs_stats(
 }
 
 
+
+#[cfg(test)]
+mod dormant_validation_tests {
+    use super::*;
+
+    #[test]
+    fn plan_dormant_validation() {
+        assert!(validate_plan_dormant(None).is_ok());
+        assert!(validate_plan_dormant(Some(1)).is_ok());
+        assert!(validate_plan_dormant(Some(0)).is_err());
+        assert!(validate_plan_dormant(Some(-5)).is_err());
+        assert!(validate_plan_dormant(Some(-1)).is_err());
+    }
+
+    #[test]
+    fn org_dormant_validation() {
+        assert!(validate_org_dormant(None).is_ok());
+        assert!(validate_org_dormant(Some(-1)).is_ok());
+        assert!(validate_org_dormant(Some(7)).is_ok());
+        assert!(validate_org_dormant(Some(0)).is_err());
+        assert!(validate_org_dormant(Some(-2)).is_err());
+    }
+}

@@ -28,6 +28,14 @@ pub fn make_auth_rate_limiter() -> SharedRateLimiter {
     Arc::new(RateLimiter::keyed(quota))
 }
 
+/// Paths the limiter never counts. They serve pages Traefik shows in front of
+/// user apps (the dormant page and branded error pages), so their traffic
+/// arrives from Traefik's IP and would otherwise share one bucket with the
+/// dashboard API and turn into 429 JSON instead of the page.
+pub fn is_exempt(path: &str) -> bool {
+    path == "/_dormant" || path.starts_with("/_errors/")
+}
+
 /// Axum middleware: rejects requests from IPs that exceed the rate limit.
 pub async fn rate_limit(
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
@@ -35,6 +43,9 @@ pub async fn rate_limit(
     req: Request,
     next: Next,
 ) -> Response {
+    if is_exempt(req.uri().path()) {
+        return next.run(req).await;
+    }
     let ip = addr.ip();
 
     if limiter.check_key(&ip).is_err() {
@@ -49,4 +60,18 @@ pub async fn rate_limit(
     }
 
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dormant_and_error_pages_are_exempt() {
+        assert!(is_exempt("/_dormant"));
+        assert!(is_exempt("/_errors/503.html"));
+        assert!(!is_exempt("/api/projects"));
+        assert!(!is_exempt("/_dormantx"));
+        assert!(!is_exempt("/health"));
+    }
 }

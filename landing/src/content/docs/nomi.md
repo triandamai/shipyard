@@ -181,13 +181,15 @@ Lists all enabled Shipyard plans ordered by monthly price, with each plan's defa
     "id": "019f...", "name": "free", "price_monthly": 0.0,
     "cpu_cores": 1, "memory_mb": 2048, "max_replicas": 1, "node_count": 1,
     "max_members": 5, "max_projects": 3, "max_orgs": 1,
-    "max_parallel_deployments": 1, "max_git_providers": 1
+    "max_parallel_deployments": 1, "max_git_providers": 1,
+    "dormant_after_days": 3
   },
   {
     "id": "019f...", "name": "pro", "price_monthly": 29.0,
     "cpu_cores": 4, "memory_mb": 8192, "max_replicas": 5, "node_count": 1,
     "max_members": 10, "max_projects": 25, "max_orgs": 3,
-    "max_parallel_deployments": 3, "max_git_providers": 3
+    "max_parallel_deployments": 3, "max_git_providers": 3,
+    "dormant_after_days": null
   }
 ] }
 ```
@@ -223,6 +225,7 @@ Upgrades or changes the organization's plan, updates its billing status (`sub_st
   "max_parallel_deployments": 3,
   "max_git_providers": 3,
   "max_orgs": 3,
+  "dormant_after_days": null,
   "node_count": 1,
   "cpu_cores": 4,
   "memory_mb": 8192,
@@ -247,6 +250,7 @@ Upgrades or changes the organization's plan, updates its billing status (`sub_st
 | `max_git_providers` | `int` (optional) | Max connected Git providers (`-1` = unlimited, or `>= 1`) |
 | `max_orgs` | `int` (optional) | Max organizations (`-1` = unlimited, or `>= 1`) |
 | `node_count` | `int` (optional) | Dedicated compute node count (`-1` = unlimited, or `>= 1`) |
+| `dormant_after_days` | `int` (optional) | Days without a human visit before an environment sleeps (see [Dormancy](#dormancy)). `-1` = never sleep, `>= 1` = days; absent or `null` leaves it unchanged. Without an override the plan default applies (`free` = 3, paid plans never). Plans list the default as `dormant_after_days` (`null` = never) |
 
 - **Quota-only updates:** Omit `plan` to adjust individual quota limits without changing the org's assigned plan. Unspecified quota fields keep their current values.
 - **Events:** Emits `org.plan_changed` when `plan` or `sub_status` changes, and `org.quota_updated` when custom quota limits are applied.
@@ -529,11 +533,13 @@ The copy uses the source environment's last manifest and source, gets an **empty
 
 ### GET /openapi/v1/integration/orgs/{org}/apps/{app}/envs/{env}
 
-Services with status, running replica count, URLs, last deployment, `version` and `labels`, plus the environment's `labels` and the last publish.
+Services with status, running replica count, URLs, last deployment, `version` and `labels`, plus the environment's `labels`, the last publish, and its dormancy fields (`state`, `dormant_at`, `last_request_at`, `dormant_after_days`; see [Dormancy](#dormancy)).
 
 ```json
 { "data": {
   "environment": "production", "project_id": "01b2...",
+  "state": "running", "dormant_at": null,
+  "last_request_at": "2026-11-30T09:12:44Z", "dormant_after_days": 3,
   "labels": { "shipyard.io/integration": "nomi", "shipyard.io/app": "todo", "shipyard.io/environment": "production" },
   "services": [{
     "name": "web", "status": "running", "live": true, "urls": ["https://todo.apps.example.dev"],
@@ -779,6 +785,8 @@ Reply `2xx` within 10 seconds; do slow work after replying. Anything else is ret
 | `org.created`, `org.deleted` | Org provisioned / deleted | `name`, `plan` / `apps_terminated` |
 | `org.plan_changed`, `org.quota_updated` | Org plan, billing status, or quota updated | `plan`, `sub_status` / `plan`, `quota` |
 | `app.created`, `app.terminated` | App created / terminated | `app`, `environments` |
+| `app.dormant` | An environment went to sleep | `org`, `app`, `env`, `dormant_at`, `idle_days` |
+| `app.woken` | A dormant environment was woken | `org`, `app`, `env`, `woken_at` |
 | `project.created`, `project.duplicated`, `project.deleted` | Environment created / copied / removed | `app`, `environment`, `from_environment` |
 | `publish.started`, `publish.succeeded`, `publish.failed` | Publish lifecycle | `publish_id`, `urls`, `error`, `deployments` |
 | `deployment.started`, `deployment.succeeded`, `deployment.failed` | Per-service deploy | `deployment_id`, `urls`, `image`, `error` |
@@ -795,6 +803,56 @@ Reply `2xx` within 10 seconds; do slow work after replying. Anything else is ret
 | `database.provisioned` | An environment's Postgres was created | `service`, `host` |
 
 `GET /event-types` lists them. The same envelopes are available as a feed: `GET /orgs/{org}/events?after=<event id>&type=deployment.*&app=todo&limit=100` returns `{ "events": [...], "next_after": "<id>" }`, oldest first. Use it to catch up after downtime. Events are kept 30 days.
+
+## Dormancy {#dormancy}
+
+Environments that nobody visits go to sleep to free resources. Dormancy is **per environment**: `staging` can sleep while `production` keeps running.
+
+- **When:** an environment sleeps after `dormant_after_days` days without a human visit. The plan sets the default (`free` = 3, paid plans never sleep), and a per-org override in the quota wins (`-1` = never; `null` or absent leaves it unchanged). See [Plans and quotas](#flow-quota).
+- **What counts as a visit:** human traffic only. Bots, crawlers and uptime monitors do not count. The idle clock restarts on the last human visit, the last successful deploy, or the last wake.
+- **While asleep:** the environment's containers are stopped, and visitors get a `503` "This app is sleeping" page. Visitors cannot wake it.
+- **Waking:** a deploy or restart to a dormant environment wakes it, or call a wake endpoint below.
+
+Every environment object (in `GET .../apps/{app}` and `GET .../apps/{app}/envs/{env}`) carries:
+
+| Field | Meaning |
+|---|---|
+| `state` | `"running"`, `"dormant"` or `"waking"` |
+| `dormant_at` | When it went to sleep, or `null` |
+| `last_request_at` | The last human visit, or `null` |
+| `dormant_after_days` | The effective idle limit for the org (`null` = never sleeps) |
+
+### POST /openapi/v1/integration/orgs/{org}/apps/{app}/envs/{env}/wake
+
+Wakes one environment in the background. Needs the same write access as restart. `202` while it wakes (poll `GET .../envs/{env}` until `state` is `"running"`); `200` if it was already running.
+
+```json
+// response 202
+{ "data": { "app": "todo", "env": "production", "state": "waking" } }
+// response 200 (already awake)
+{ "data": { "app": "todo", "env": "production", "state": "running" } }
+```
+
+### POST /openapi/v1/integration/orgs/{org}/apps/{app}/wake
+
+Applies the same wake to every environment of the app. `202` if any environment is waking, `200` if all were already running; the body lists each environment's resulting state.
+
+```json
+// response 202
+{ "data": { "app": "todo", "environments": [
+  { "env": "production", "state": "running" },
+  { "env": "staging", "state": "waking" }
+] } }
+```
+
+Webhooks: `app.dormant` (`org`, `app`, `env`, `dormant_at`, `idle_days`) when an environment goes to sleep, and `app.woken` (`org`, `app`, `env`, `woken_at`) when it is woken.
+
+```json
+{ "type": "app.dormant", "data": { "org": "org_2Nf8sK", "app": "todo", "env": "staging",
+  "dormant_at": "2026-12-01T03:00:00Z", "idle_days": 3 } }
+{ "type": "app.woken", "data": { "org": "org_2Nf8sK", "app": "todo", "env": "staging",
+  "woken_at": "2026-12-01T09:30:00Z" } }
+```
 
 ## Logs, deployments, usage and metrics {#observability}
 

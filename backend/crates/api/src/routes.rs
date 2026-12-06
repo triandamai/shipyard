@@ -68,6 +68,8 @@ pub fn api_router() -> Router<AppState> {
         .merge(containers::routes())
         // Deployments — /projects/:project_id/services/:service_id/deploy, /deployments, etc.
         .merge(deployments::routes())
+        // Dormancy — POST /projects/:project_id/wake
+        .merge(crate::dormancy::routes::routes())
         // Topology — /projects/:project_id/topology
         .nest("/projects/:project_id", topology::routes())
         // Logs & Replicas — /services/:service_id/logs, /replicas, /logs/stream

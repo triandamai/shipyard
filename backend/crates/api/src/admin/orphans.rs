@@ -68,6 +68,7 @@ async fn get_orphans(
             &state.db,
             &state.config.data_dir,
             Some((&*state.docker, &state.config.docker.label_prefix)),
+            state.config.traefik.dynamic_config_dir.as_deref(),
         )
         .await
         {
@@ -96,6 +97,7 @@ async fn trigger_scan(
         &state.db,
         &state.config.data_dir,
         Some((&*state.docker, &state.config.docker.label_prefix)),
+            state.config.traefik.dynamic_config_dir.as_deref(),
     )
     .await
     .map_err(ApiAppError)?;

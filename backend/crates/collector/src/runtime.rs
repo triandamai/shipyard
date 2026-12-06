@@ -19,12 +19,14 @@ use shipyard_observability::{LogSource, LogStore, PgLogStore, RetentionPolicy, S
 
 use crate::buffer::{LogBuffer, DEFAULT_BATCH_SIZE, DEFAULT_CHANNEL_CAPACITY, DEFAULT_FLUSH_INTERVAL};
 use crate::docker_follower::{extract_metadata, ContainerMetadata, LogIngestEngine};
+use crate::visits::VisitBuffer;
 
 /// How far back to read a container's logs the first time we see it.
 const INITIAL_BACKFILL: chrono::Duration = chrono::Duration::minutes(15);
 /// Partitions created ahead of today.
 const PARTITION_ADVANCE_DAYS: u32 = 3;
 const CURSOR_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
+const VISIT_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Start every collector task. Returns immediately; tasks run until the process exits.
@@ -66,9 +68,23 @@ pub async fn spawn(docker: Docker, pool: PgPool, label_prefix: String) {
         });
     }
 
+    let visits = Arc::new(VisitBuffer::new());
+    {
+        let visits = visits.clone();
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(VISIT_FLUSH_INTERVAL);
+            loop {
+                tick.tick().await;
+                visits.flush(&pool).await;
+            }
+        });
+    }
+
     let follower = Follower {
         docker,
         pool,
+        visits,
         label_prefix,
         engine,
         active: Arc::new(Mutex::new(HashSet::new())),
@@ -128,6 +144,7 @@ struct Follower {
     pool: PgPool,
     label_prefix: String,
     engine: Arc<LogIngestEngine>,
+    visits: Arc<VisitBuffer>,
     /// Container ids with a live follow task.
     active: Arc<Mutex<HashSet<String>>>,
 }
@@ -230,8 +247,13 @@ impl Follower {
                 if cursor.is_some_and(|c| ts <= c) {
                     continue;
                 }
-                if meta.context.source() == LogSource::Traefik && is_quiet_access_line(msg) {
-                    continue;
+                if meta.context.source() == LogSource::Traefik {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(msg) {
+                        self.visits.record(&v);
+                    }
+                    if is_quiet_access_line(msg) {
+                        continue;
+                    }
                 }
                 self.engine.handle_line(meta, stream_kind, ts, msg).await;
             }

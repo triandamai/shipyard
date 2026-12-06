@@ -640,8 +640,10 @@ accessLog:
   fields:
     defaultMode: keep
     headers:
-      defaultMode: keep
+      # Never log Authorization/Cookie: keep only what the collector needs.
+      defaultMode: drop
       names:
+        User-Agent: keep
         traceparent: keep
         X-Request-Id: keep
 TRAEFIK

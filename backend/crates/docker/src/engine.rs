@@ -208,9 +208,14 @@ pub trait DockerEngine: Send + Sync {
     /// Remove dangling images; returns count of images deleted.
     async fn prune_images(&self) -> AppResult<u64>;
 
-    /// Remove all unused images (dangling=false, removing unreferenced tagged and untagged images).
+    /// Remove a single image by id (no force). Conflicts (image still in use) are
+    /// an error for the caller to decide on.
+    async fn remove_image(&self, id: &str) -> AppResult<()>;
+
+    /// Remove every image not used by any container (any state) and not matching
+    /// `keep_refs` (image refs still referenced by services, e.g. dormant apps).
     /// Returns count of images deleted.
-    async fn prune_unused_images(&self) -> AppResult<u64>;
+    async fn prune_unused_images_except(&self, keep_refs: &std::collections::HashSet<String>) -> AppResult<u64>;
 
     /// Remove unused volumes; returns count of volumes removed.
     async fn prune_volumes(&self) -> AppResult<u64>;
@@ -2135,19 +2140,29 @@ impl DockerEngine for BollardDockerEngine {
         Ok(result.images_deleted.map(|v| v.len() as u64).unwrap_or(0))
     }
 
-    async fn prune_unused_images(&self) -> AppResult<u64> {
-        use bollard::image::PruneImagesOptions;
-        let mut filters = HashMap::new();
-        filters.insert("dangling".to_string(), vec!["false".to_string()]);
-        let options = PruneImagesOptions { filters };
-        let result = self.client
-            .prune_images(Some(options))
+    async fn remove_image(&self, id: &str) -> AppResult<()> {
+        use bollard::image::RemoveImageOptions;
+        self.client
+            .remove_image(id, Some(RemoveImageOptions { force: false, noprune: false }), None)
             .await
-            .map_err(|e| AppError::Docker(format!("prune_unused_images failed: {e}")))?;
-        let count = result.images_deleted.as_ref().map(|v| v.len() as u64).unwrap_or(0);
-        let space = result.space_reclaimed.unwrap_or(0);
-        tracing::info!(count, space_reclaimed_bytes = space, "prune_unused_images finished");
-        Ok(count)
+            .map_err(|e| AppError::Docker(format!("remove_image failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn prune_unused_images_except(&self, keep_refs: &std::collections::HashSet<String>) -> AppResult<u64> {
+        let images = self.list_all_images().await?;
+        let containers = self.list_all_containers().await?;
+        let in_use: std::collections::HashSet<String> =
+            containers.into_iter().map(|c| c.image).filter(|i| !i.is_empty()).collect();
+        let mut removed = 0u64;
+        for id in crate::prune::images_to_remove(&images, &in_use, keep_refs) {
+            match self.remove_image(&id).await {
+                Ok(()) => removed += 1,
+                Err(e) => tracing::warn!(image = %id, "skipping image removal: {e}"),
+            }
+        }
+        tracing::info!(removed, "prune_unused_images_except finished");
+        Ok(removed)
     }
 
     async fn prune_volumes(&self) -> AppResult<u64> {

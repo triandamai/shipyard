@@ -7,6 +7,7 @@ edition.workspace = true
 shipyard-common = { path = "../common" }
 shipyard-db = { path = "../db" }
 shipyard-docker = { path = "../docker" }
+shipyard-engine = { path = "../engine" }
 shipyard-mqtt = { path = "../mqtt_broker" }
 bollard = { workspace = true }
 sqlx = { workspace = true }

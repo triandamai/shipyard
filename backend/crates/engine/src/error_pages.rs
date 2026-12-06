@@ -40,6 +40,26 @@ pub fn render(status: u16) -> String {
     } else {
         ""
     };
+    let actions = format!(
+        "<div class=\"actions\">{retry}<a class=\"btn secondary\" href=\"/\">Go to home page</a></div>"
+    );
+    page(status, c.title, c.body, &actions)
+}
+
+/// The page served in front of a dormant (sleeping) environment, as a 503.
+/// No retry button and no home link: neither would wake the app, and the
+/// home page of a sleeping app is this same page.
+pub fn render_dormant() -> String {
+    page(
+        503,
+        "This app is sleeping",
+        "It hasn't had visitors for a while, so it was paused. Ask the app's owner to wake it up.",
+        "",
+    )
+}
+
+/// The shared template. `actions` is trusted HTML placed under the body copy.
+fn page(status: u16, title: &str, body: &str, actions: &str) -> String {
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -100,7 +120,7 @@ footer {{
     <hr class="rule">
     <h1>{title}</h1>
     <p>{body}</p>
-    <div class="actions">{retry}<a class="btn secondary" href="/">Go to home page</a></div>
+    {actions}
   </div>
 </main>
 <footer>Served by Shipyard</footer>
@@ -108,9 +128,9 @@ footer {{
 </html>
 "#,
         status = status,
-        title = c.title,
-        body = c.body,
-        retry = retry,
+        title = title,
+        body = body,
+        actions = actions,
     )
 }
 
@@ -152,6 +172,15 @@ mod tests {
         for s in [500, 502, 503, 504] {
             assert!(render(s).contains("Try again"), "{s}");
         }
+    }
+
+    #[test]
+    fn render_dormant_contains_copy() {
+        let html = render_dormant();
+        assert!(html.contains("This app is sleeping"));
+        assert!(html.contains("Ask the app's owner to wake it up."));
+        assert!(!html.contains("location.reload"));
+        assert!(!html.contains("<script"));
     }
 
     #[test]

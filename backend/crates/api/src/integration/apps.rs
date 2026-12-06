@@ -51,6 +51,8 @@ pub fn routes() -> Router<AppState> {
             post(rollback_service),
         )
         .route("/orgs/:org/apps/:app/envs/:env/restart", post(restart_env))
+        .route("/orgs/:org/apps/:app/envs/:env/wake", post(wake_env_route))
+        .route("/orgs/:org/apps/:app/wake", post(wake_app))
         .route(
             "/orgs/:org/apps/:app/envs/:env/services/:service/env",
             get(list_service_env),
@@ -155,7 +157,7 @@ async fn get_app(
     .map_err(db_err)?;
     let mut out = vec![];
     for (env, project_id) in envs {
-        out.push(env_summary(&state, &env, project_id).await?);
+        out.push(env_summary(&state, app.org_id, &env, project_id).await?);
     }
     let has_dev_db: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM dev_databases WHERE app_id = $1)")
@@ -172,6 +174,7 @@ async fn get_app(
 /// URLs, and the latest publish.
 async fn env_summary(
     state: &AppState,
+    org_id: Uuid,
     environment: &str,
     project_id: Uuid,
 ) -> Result<serde_json::Value, ApiAppError> {
@@ -237,9 +240,22 @@ async fn env_summary(
             .fetch_one(&state.db)
             .await
             .map_err(db_err)?;
+    let (dormant_at, last_request_at): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) =
+        sqlx::query_as("SELECT dormant_at, last_request_at FROM projects WHERE id = $1")
+            .bind(project_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(db_err)?;
+    let dormant_after_days = crate::dormancy::settings::effective_dormant_after_days(&state.db, org_id)
+        .await
+        .map_err(ApiAppError)?;
     Ok(serde_json::json!({
         "environment": environment,
         "project_id": project_id,
+        "state": crate::dormancy::lifecycle::env_state(dormant_at, project_id),
+        "dormant_at": dormant_at,
+        "last_request_at": last_request_at,
+        "dormant_after_days": dormant_after_days,
         "labels": project_labels.0,
         "services": items,
         "last_publish": publish.map(|(id, status, urls, error, at)| serde_json::json!({
@@ -265,7 +281,7 @@ async fn get_env(
     let app = app_ref(&state.db, &caller, &org, &app_key).await?;
     let project_id = env_project(&state.db, &app, &env).await?;
     Ok(Json(ApiResponse::ok(
-        env_summary(&state, &env, project_id).await?,
+        env_summary(&state, app.org_id, &env, project_id).await?,
     )))
 }
 
@@ -859,6 +875,17 @@ async fn restart_env(
     let project_id = env_project(&state.db, &app, &env).await?;
     crate::deployments::check_billing_for_org(&state.db, app.org_id).await?;
 
+    // A dormant environment wakes with its last-known env vars and secrets, so
+    // waking is the restart.
+    if let Some(outcome) = crate::dormancy::lifecycle::wake_if_dormant(&state, project_id).await.map_err(ApiAppError)? {
+        return Ok(Json(ApiResponse::ok(serde_json::json!({
+            "restarted": [],
+            "skipped": [],
+            "woken": outcome == crate::dormancy::lifecycle::WakeOutcome::Woken,
+            "wake_in_progress": outcome == crate::dormancy::lifecycle::WakeOutcome::InProgress,
+        }))));
+    }
+
     let services: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id, slug, type::text FROM services
          WHERE project_id = $1 AND service_parent_id IS NULL AND ($2::text IS NULL OR slug = $2)
@@ -900,6 +927,95 @@ async fn restart_env(
     Ok(Json(ApiResponse::ok(
         serde_json::json!({ "restarted": restarted, "skipped": skipped }),
     )))
+}
+
+/// Starts waking one environment if it is asleep. Returns the state to report
+/// and whether a wake is (now) under way.
+async fn wake_one(state: &AppState, org_id: Uuid, project_id: Uuid) -> Result<&'static str, ApiAppError> {
+    let dormant_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT dormant_at FROM projects WHERE id = $1")
+            .bind(project_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(db_err)?;
+    if dormant_at.is_none() && crate::dormancy::lifecycle::env_state(None, project_id) != "waking" {
+        return Ok("running");
+    }
+    // Waking starts containers: same billing gate as restart_env/rollback.
+    crate::deployments::check_billing_for_org(&state.db, org_id).await?;
+    // Woken (started) or InProgress: either way the env is waking.
+    let _ = crate::dormancy::lifecycle::spawn_wake(state.clone(), project_id);
+    Ok("waking")
+}
+
+/// POST .../envs/:env/wake: wake a dormant environment in the background.
+/// 202 while waking, 200 when it was already running.
+async fn wake_env_route(
+    caller: IntegrationCaller,
+    Path((org, app_key, env)): Path<(String, String, String)>,
+    State(state): State<AppState>,
+) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiAppError> {
+    caller.require(SCOPE_MANAGE)?;
+    let app = app_ref(&state.db, &caller, &org, &app_key).await?;
+    let project_id = env_project(&state.db, &app, &env).await?;
+    let st = wake_one(&state, app.org_id, project_id).await?;
+    if st == "waking" {
+        caller
+            .audit(
+                &state.db,
+                "wake_environment",
+                "project",
+                Some(project_id),
+                serde_json::json!({ "app": app.app_key, "environment": env }),
+            )
+            .await;
+    }
+    let code = if st == "waking" { StatusCode::ACCEPTED } else { StatusCode::OK };
+    Ok((
+        code,
+        Json(ApiResponse::ok(serde_json::json!({ "app": app.app_key, "env": env, "state": st }))),
+    ))
+}
+
+/// POST .../apps/:app/wake: wake every dormant environment of an app.
+/// 202 when any is waking, 200 when all were already running.
+async fn wake_app(
+    caller: IntegrationCaller,
+    Path((org, app_key)): Path<(String, String)>,
+    State(state): State<AppState>,
+) -> Result<(StatusCode, Json<ApiResponse<serde_json::Value>>), ApiAppError> {
+    caller.require(SCOPE_MANAGE)?;
+    let app = app_ref(&state.db, &caller, &org, &app_key).await?;
+    let envs: Vec<(String, Uuid)> = sqlx::query_as(
+        "SELECT environment, id FROM projects WHERE app_id = $1 ORDER BY created_at",
+    )
+    .bind(app.app_id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err)?;
+    let mut out = vec![];
+    let mut any_waking = false;
+    for (env, project_id) in envs {
+        let st = wake_one(&state, app.org_id, project_id).await?;
+        if st == "waking" {
+            any_waking = true;
+            caller
+                .audit(
+                    &state.db,
+                    "wake_environment",
+                    "project",
+                    Some(project_id),
+                    serde_json::json!({ "app": app.app_key, "environment": env }),
+                )
+                .await;
+        }
+        out.push(serde_json::json!({ "env": env, "state": st }));
+    }
+    let code = if any_waking { StatusCode::ACCEPTED } else { StatusCode::OK };
+    Ok((
+        code,
+        Json(ApiResponse::ok(serde_json::json!({ "app": app.app_key, "environments": out }))),
+    ))
 }
 
 /// GET .../services/:service/env: which variables a service has and where

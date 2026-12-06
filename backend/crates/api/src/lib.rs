@@ -48,6 +48,7 @@ pub mod edge_functions;
 pub mod artifactory;
 pub mod artifact_source;
 pub mod sandbox_runtime;
+pub mod dormancy;
 pub mod integration;
 pub mod static_deployments;
 pub mod transfers;
