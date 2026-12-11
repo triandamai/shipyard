@@ -1097,3 +1097,55 @@ export interface OrgTransfersResponse {
 	outgoing_service_transfers: ServiceTransferItem[];
 	project_transfers: ProjectTransferItem[];
 }
+
+export type InstallEventType = 'fresh_install' | 'reinstall' | 'worker_install';
+export type InstallEventStatus = 'started' | 'succeeded' | 'failed';
+
+export interface InstallBreakdownBucket {
+	label: string;
+	count: number;
+}
+
+export interface DailyInstallBucket {
+	date: string;
+	fresh_installs: number;
+	reinstalls: number;
+	worker_installs: number;
+	failed_installs: number;
+}
+
+export interface InstallAnalyticsSummary {
+	fresh_installs: number;
+	reinstalls: number;
+	worker_installs: number;
+	failed_installs: number;
+	failed_shipyard_installs: number;
+	failed_worker_installs: number;
+	total_events: number;
+	by_os: InstallBreakdownBucket[];
+	by_version: InstallBreakdownBucket[];
+	by_failed_step: InstallBreakdownBucket[];
+	daily: DailyInstallBucket[];
+}
+
+export interface InstallEventRow {
+	id: string;
+	install_id: string;
+	install_type: InstallEventType;
+	status: InstallEventStatus;
+	version: string | null;
+	os_id: string | null;
+	os_version: string | null;
+	arch: string | null;
+	step: string | null;
+	exit_code: number | null;
+	error_message: string | null;
+	created_at: string;
+}
+
+export interface ListInstallEventsResponse {
+	items: InstallEventRow[];
+	total: number;
+	page: number;
+	limit: number;
+}
