@@ -124,6 +124,9 @@ impl super::StorageBackend for S3Storage {
             .delete_object(key.to_string())
             .await
             .map_err(|e| StorageError::Backend(e.to_string()))?;
+        if resp.status_code() == 404 {
+            return Ok(());
+        }
         if resp.status_code() >= 400 {
             return Err(StorageError::Backend(format!(
                 "S3 DELETE {} returned HTTP {}",

@@ -105,6 +105,7 @@ pub fn admin_routes() -> Router<AppState> {
         .route("/namespaces/:ns_id",                        delete(admin_delete_namespace))
         .route("/namespaces/:ns_id/repos/:repo",            delete(admin_delete_repo))
         .route("/namespaces/:ns_id/repos/:repo/tags/:tag",  delete(admin_delete_tag))
+        .route("/gc",                                       axum::routing::post(admin_gc))
 }
 
 // ── Org-scoped handlers ───────────────────────────────────────────────────────
@@ -473,18 +474,30 @@ async fn delete_repo(
         return Err(ApiAppError(AppError::NotFound("Namespace not found".into())));
     }
 
-    let result = sqlx::query(
-        "DELETE FROM artifacts WHERE namespace_id = $1 AND repo = $2",
+    let deleted_digests: Vec<(String,)> = sqlx::query_as(
+        "DELETE FROM artifacts WHERE namespace_id = $1 AND repo = $2 RETURNING manifest_digest",
     )
     .bind(ns_id)
     .bind(&repo)
-    .execute(&state.db)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    let rows = deleted_digests.len() as u64;
+    let digests: Vec<String> = deleted_digests.into_iter().map(|(d,)| d).collect();
+    let gc = shipyard_registry::gc::gc_manifests_and_blobs(
+        &state.db,
+        state.registry_storage.as_ref(),
+        &digests,
+    )
     .await
     .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
 
     Ok(Json(ApiResponse::ok(serde_json::json!({
         "deleted": true,
-        "rows": result.rows_affected(),
+        "rows": rows,
+        "blobs_deleted": gc.blobs_deleted,
+        "bytes_reclaimed": gc.bytes_reclaimed,
     }))))
 }
 
@@ -497,14 +510,14 @@ pub struct DeleteTagQuery {
 
 /// Delete a single tag. Refuses with 409 while a service's artifact source is
 /// bound to the tag, since its next deploy would fail to resolve the artifact.
-/// Manifests and blobs stay; GC handles them.
+/// Immediately sweeps unreferenced manifests and backing blobs from storage (S3/local).
 async fn delete_artifact_tag(
     state: &AppState,
     ns_id: Uuid,
     repo: &str,
     tag: &str,
     kind: Option<&str>,
-) -> Result<u64, ApiAppError> {
+) -> Result<(u64, shipyard_registry::gc::GcReport), ApiAppError> {
     let bound: Vec<(String,)> = sqlx::query_as(
         "SELECT s.name FROM service_artifact_sources sas
          JOIN services s ON s.id = sas.service_id
@@ -525,23 +538,35 @@ async fn delete_artifact_tag(
         ))));
     }
 
-    let result = sqlx::query(
+    let deleted_digests: Vec<(String,)> = sqlx::query_as(
         "DELETE FROM artifacts
          WHERE namespace_id = $1 AND repo = $2 AND tag = $3
-           AND ($4::text IS NULL OR kind = $4)",
+           AND ($4::text IS NULL OR kind = $4)
+         RETURNING manifest_digest",
     )
     .bind(ns_id)
     .bind(repo)
     .bind(tag)
     .bind(kind)
-    .execute(&state.db)
+    .fetch_all(&state.db)
     .await
     .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
 
-    if result.rows_affected() == 0 {
+    if deleted_digests.is_empty() {
         return Err(ApiAppError(AppError::NotFound(format!("Tag {repo}:{tag} not found"))));
     }
-    Ok(result.rows_affected())
+
+    let rows = deleted_digests.len() as u64;
+    let digests: Vec<String> = deleted_digests.into_iter().map(|(d,)| d).collect();
+    let gc = shipyard_registry::gc::gc_manifests_and_blobs(
+        &state.db,
+        state.registry_storage.as_ref(),
+        &digests,
+    )
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    Ok((rows, gc))
 }
 
 async fn delete_tag(
@@ -565,11 +590,13 @@ async fn delete_tag(
         return Err(ApiAppError(AppError::NotFound("Namespace not found".into())));
     }
 
-    let rows = delete_artifact_tag(&state, ns_id, &repo, &tag, params.kind.as_deref()).await?;
+    let (rows, gc) = delete_artifact_tag(&state, ns_id, &repo, &tag, params.kind.as_deref()).await?;
 
     Ok(Json(ApiResponse::ok(serde_json::json!({
         "deleted": true,
         "rows": rows,
+        "blobs_deleted": gc.blobs_deleted,
+        "bytes_reclaimed": gc.bytes_reclaimed,
     }))))
 }
 
@@ -716,12 +743,16 @@ async fn admin_delete_namespace(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     crate::admin::require_admin_access(&state.db, auth.user_id, "shipyard:admin:registry:manage").await?;
 
-    // Delete all artifacts first (manifests/blobs stay; GC handles them).
-    let artifacts = sqlx::query("DELETE FROM artifacts WHERE namespace_id = $1")
-        .bind(ns_id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+    // Delete all artifacts first and sweep any unreferenced manifests/blobs from storage.
+    let deleted_digests: Vec<(String,)> =
+        sqlx::query_as("DELETE FROM artifacts WHERE namespace_id = $1 RETURNING manifest_digest")
+            .bind(ns_id)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    let artifacts_removed = deleted_digests.len() as u64;
+    let digests: Vec<String> = deleted_digests.into_iter().map(|(d,)| d).collect();
 
     sqlx::query("DELETE FROM registry_namespaces WHERE id = $1")
         .bind(ns_id)
@@ -729,9 +760,19 @@ async fn admin_delete_namespace(
         .await
         .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
 
+    let gc = shipyard_registry::gc::gc_manifests_and_blobs(
+        &state.db,
+        state.registry_storage.as_ref(),
+        &digests,
+    )
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
     Ok(Json(ApiResponse::ok(serde_json::json!({
         "deleted": true,
-        "artifacts_removed": artifacts.rows_affected(),
+        "artifacts_removed": artifacts_removed,
+        "blobs_deleted": gc.blobs_deleted,
+        "bytes_reclaimed": gc.bytes_reclaimed,
     }))))
 }
 
@@ -742,16 +783,30 @@ async fn admin_delete_repo(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     crate::admin::require_admin_access(&state.db, auth.user_id, "shipyard:admin:registry:manage").await?;
 
-    let result = sqlx::query("DELETE FROM artifacts WHERE namespace_id = $1 AND repo = $2")
-        .bind(ns_id)
-        .bind(&repo)
-        .execute(&state.db)
-        .await
-        .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+    let deleted_digests: Vec<(String,)> = sqlx::query_as(
+        "DELETE FROM artifacts WHERE namespace_id = $1 AND repo = $2 RETURNING manifest_digest",
+    )
+    .bind(ns_id)
+    .bind(&repo)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    let rows = deleted_digests.len() as u64;
+    let digests: Vec<String> = deleted_digests.into_iter().map(|(d,)| d).collect();
+    let gc = shipyard_registry::gc::gc_manifests_and_blobs(
+        &state.db,
+        state.registry_storage.as_ref(),
+        &digests,
+    )
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
 
     Ok(Json(ApiResponse::ok(serde_json::json!({
         "deleted": true,
-        "rows": result.rows_affected(),
+        "rows": rows,
+        "blobs_deleted": gc.blobs_deleted,
+        "bytes_reclaimed": gc.bytes_reclaimed,
     }))))
 }
 
@@ -763,12 +818,32 @@ async fn admin_delete_tag(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     crate::admin::require_admin_access(&state.db, auth.user_id, "shipyard:admin:registry:manage").await?;
 
-    let rows = delete_artifact_tag(&state, ns_id, &repo, &tag, params.kind.as_deref()).await?;
+    let (rows, gc) = delete_artifact_tag(&state, ns_id, &repo, &tag, params.kind.as_deref()).await?;
 
     Ok(Json(ApiResponse::ok(serde_json::json!({
         "deleted": true,
         "rows": rows,
+        "blobs_deleted": gc.blobs_deleted,
+        "bytes_reclaimed": gc.bytes_reclaimed,
     }))))
+}
+
+/// POST /admin/registry/gc — sweep all unreferenced manifests and backing storage blobs.
+async fn admin_gc(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> Result<Json<ApiResponse<shipyard_registry::gc::GcReport>>, ApiAppError> {
+    crate::admin::require_admin_access(&state.db, auth.user_id, "shipyard:admin:registry:manage").await?;
+
+    let report = shipyard_registry::gc::gc_all_unreferenced(
+        &state.db,
+        state.registry_storage.as_ref(),
+        10,
+    )
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    Ok(Json(ApiResponse::ok(report)))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
