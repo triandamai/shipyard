@@ -61,6 +61,8 @@ pub struct IntegrationPlanOut {
     pub max_orgs: i32,
     pub max_parallel_deployments: i32,
     pub max_git_providers: i32,
+    /// Days idle before apps sleep; NULL = never.
+    pub dormant_after_days: Option<i32>,
     pub price_monthly: f64,
 }
 
@@ -75,6 +77,9 @@ pub struct QuotaLimits {
     pub node_count: i32,
     pub cpu_cores: i32,
     pub memory_mb: i32,
+    /// Per-org idle override: None = inherit plan, -1 = never, else days.
+    #[serde(default)]
+    pub dormant_after_days: Option<i32>,
 }
 
 impl Default for QuotaLimits {
@@ -89,6 +94,7 @@ impl Default for QuotaLimits {
             node_count: 1,
             cpu_cores: 1,
             memory_mb: 2048,
+            dormant_after_days: None,
         }
     }
 }
@@ -113,6 +119,10 @@ pub struct QuotaPatch {
     pub cpu_cores: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mb: Option<i32>,
+    /// Absent/null = unchanged (an existing override is kept; a new org inherits
+    /// the plan); -1 = never sleep; else >= 1 days.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dormant_after_days: Option<i32>,
 }
 
 impl QuotaPatch {
@@ -126,6 +136,7 @@ impl QuotaPatch {
             && self.node_count.is_none()
             && self.cpu_cores.is_none()
             && self.memory_mb.is_none()
+            && self.dormant_after_days.is_none()
     }
 
     pub fn merged_with(&self, nested: Option<&QuotaPatch>) -> Self {
@@ -142,6 +153,7 @@ impl QuotaPatch {
             node_count: n.node_count.or(self.node_count),
             cpu_cores: n.cpu_cores.or(self.cpu_cores),
             memory_mb: n.memory_mb.or(self.memory_mb),
+            dormant_after_days: n.dormant_after_days.or(self.dormant_after_days),
         }
     }
 
@@ -156,6 +168,7 @@ impl QuotaPatch {
             ("node_count", self.node_count),
             ("cpu_cores", self.cpu_cores),
             ("memory_mb", self.memory_mb),
+            ("dormant_after_days", self.dormant_after_days),
         ];
         for (name, val) in fields {
             if let Some(v) = val {
@@ -227,6 +240,7 @@ pub struct OrgQuotaOut {
     pub node_count: i32,
     pub cpu_cores: i32,
     pub memory_mb: i32,
+    pub dormant_after_days: Option<i32>,
     pub projects_used: i64,
     pub apps_used: i64,
     pub services_used: i64,
@@ -302,9 +316,10 @@ async fn plan_by_name(db: &sqlx::PgPool, identifier: &str) -> Result<(Uuid, Stri
 }
 
 async fn load_quota_limits(db: &sqlx::PgPool, org_id: Uuid) -> Result<QuotaLimits, ApiAppError> {
-    let row: Option<(i32, i32, i32, i32, i32, i32, i32, i32, i32)> = sqlx::query_as(
+    let row: Option<(i32, i32, i32, i32, i32, i32, i32, i32, i32, Option<i32>)> = sqlx::query_as(
         "SELECT max_projects, max_members, max_replicas, max_parallel_deployments,
-                max_git_providers, max_orgs, node_count, cpu_cores, memory_mb
+                max_git_providers, max_orgs, node_count, cpu_cores, memory_mb,
+                dormant_after_days
          FROM org_quota WHERE org_id = $1",
     )
     .bind(org_id)
@@ -323,6 +338,7 @@ async fn load_quota_limits(db: &sqlx::PgPool, org_id: Uuid) -> Result<QuotaLimit
             node_count,
             cpu_cores,
             memory_mb,
+            dormant_after_days,
         )) => QuotaLimits {
             max_projects,
             max_members,
@@ -333,6 +349,7 @@ async fn load_quota_limits(db: &sqlx::PgPool, org_id: Uuid) -> Result<QuotaLimit
             node_count,
             cpu_cores,
             memory_mb,
+            dormant_after_days,
         },
         None => QuotaLimits::default(),
     })
@@ -391,6 +408,7 @@ async fn load_quota_out(db: &sqlx::PgPool, org_id: Uuid) -> Result<OrgQuotaOut, 
         node_count: limits.node_count,
         cpu_cores: limits.cpu_cores,
         memory_mb: limits.memory_mb,
+        dormant_after_days: limits.dormant_after_days,
         projects_used,
         apps_used,
         services_used,
@@ -450,6 +468,7 @@ async fn apply_quota_patch_in_tx(
                org_id, plan_id,
                max_projects, max_members, max_replicas, max_parallel_deployments,
                max_git_providers, max_orgs, node_count, cpu_cores, memory_mb,
+               dormant_after_days,
                applied_at, updated_at
            )
            VALUES (
@@ -464,6 +483,7 @@ async fn apply_quota_patch_in_tx(
                COALESCE($8, $17),
                COALESCE($9, $18),
                COALESCE($10, $19),
+               $20,
                NOW(), NOW()
            )
            ON CONFLICT (org_id) DO UPDATE SET
@@ -476,6 +496,7 @@ async fn apply_quota_patch_in_tx(
                node_count               = COALESCE($8, org_quota.node_count),
                cpu_cores                = COALESCE($9, org_quota.cpu_cores),
                memory_mb                = COALESCE($10, org_quota.memory_mb),
+               dormant_after_days       = COALESCE($20, org_quota.dormant_after_days),
                updated_at               = NOW()"#,
     )
     .bind(org_id)
@@ -497,6 +518,7 @@ async fn apply_quota_patch_in_tx(
     .bind(defaults.node_count)
     .bind(defaults.cpu_cores)
     .bind(defaults.memory_mb)
+    .bind(patch.dormant_after_days)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -634,7 +656,7 @@ async fn list_plans(
     let plans: Vec<IntegrationPlanOut> = sqlx::query_as(
         "SELECT id, name, cpu_cores, memory_mb, max_replicas, node_count,
                 max_members, max_projects, max_orgs, max_parallel_deployments,
-                max_git_providers, price_monthly
+                max_git_providers, dormant_after_days, price_monthly
          FROM plans
          WHERE enabled = true
          ORDER BY price_monthly ASC",
@@ -1130,6 +1152,25 @@ mod tests {
         assert_eq!(merged.max_replicas, Some(-1));
         assert_eq!(merged.cpu_cores, Some(4));
         assert_eq!(merged.memory_mb, Some(8192));
+    }
+
+    #[test]
+    fn quota_patch_dormant_minus_one_means_never() {
+        let p: QuotaPatch =
+            serde_json::from_value(serde_json::json!({"dormant_after_days": -1})).unwrap();
+        assert!(!p.is_empty());
+        assert!(p.validate().is_ok());
+        assert_eq!(
+            crate::dormancy::settings::resolve_dormant(Some(3), p.dormant_after_days),
+            None
+        );
+    }
+
+    #[test]
+    fn quota_patch_dormant_zero_rejected() {
+        let p = QuotaPatch { dormant_after_days: Some(0), ..Default::default() };
+        let err = p.validate().unwrap_err();
+        assert!(format!("{:?}", err.0).contains("-1 (unlimited) or >= 1"));
     }
 
     #[test]

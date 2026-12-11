@@ -8,7 +8,7 @@
 		Home, Building2, Users, ShieldCheck, FolderKanban, Rocket, Server,
 		Cpu, Container, Waypoints, Package, HardDrive, Radio, Globe,
 		Mail, Database, ClipboardList, CreditCard, Wallet, RefreshCw, SlidersHorizontal,
-		Sun, Moon, LogOut, ScrollText, Blocks, Trash2
+		Sun, Moon, LogOut, ScrollText, Blocks, Trash2, BarChart3
 	} from '@lucide/svelte';
 	import { NavRail, NavDrawer, Button } from '$lib/components/ui';
 	import PanelContainer from '$lib/components/PanelContainer.svelte';
@@ -60,6 +60,7 @@
 				{ href: '/admin/deployments',  label: 'Deployments',   icon: Rocket },
 				{ href: '/admin/deployments/provisioning', label: 'Provisioning', icon: Waypoints },
 				{ href: '/admin/logs',         label: 'Logs',          icon: ScrollText },
+				{ href: '/admin/installs',     label: 'Installs',      icon: BarChart3 },
 				{ href: '/admin/nodes',        label: 'Compute',       icon: Server },
 			]
 		},

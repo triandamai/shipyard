@@ -1088,6 +1088,7 @@ mod tests {
             auth_limiter,
             swarm_sync_trigger,
             registry_storage,
+            node_metrics: crate::node_metrics::new_store(),
         };
 
         // Full application router configuration as in main.rs and routes.rs
@@ -1134,6 +1135,8 @@ mod tests {
             (Method::GET, "/orgs/my-org/apps/my-app/publishes"),
             (Method::POST, "/orgs/my-org/apps/my-app/envs/production/services/web/rollback"),
             (Method::POST, "/orgs/my-org/apps/my-app/envs/production/restart"),
+            (Method::POST, "/openapi/v1/integration/orgs/my-org/apps/my-app/envs/production/wake"),
+            (Method::POST, "/openapi/v1/integration/orgs/my-org/apps/my-app/wake"),
             (Method::GET, "/orgs/my-org/apps/my-app/envs/production/services/web/env"),
             (Method::POST, "/orgs/my-org/apps/my-app/envs/production/duplicate"),
             (Method::GET, "/orgs/my-org/domains/check?subdomain=shop"),

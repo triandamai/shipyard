@@ -11,6 +11,7 @@ import type {
 	ProjectAssignment,
 	MemberProjectAssignment,
 	Project,
+	ProjectState,
 	Service,
 	ServiceEnv,
 	ArtifactSource,
@@ -308,6 +309,11 @@ class ApiClient {
 
 	async getProject(orgId: string, projectId: string): Promise<ApiResponse<Project>> {
 		return this.get(`/orgs/${orgId}/projects/${projectId}`);
+	}
+
+	/** Wake a sleeping environment. 202 → waking, 200 → already running. */
+	async wakeProject(projectId: string): Promise<ApiResponse<{ state: ProjectState }>> {
+		return this.post(`/projects/${projectId}/wake`, {});
 	}
 
 	async deleteProject(orgId: string, projectId: string): Promise<ApiResponse<{ message: string }>> {
@@ -887,6 +893,25 @@ class ApiClient {
 		if (opts.org_id)  p.set('org_id', opts.org_id);
 		const qs = p.toString() ? `?${p}` : '';
 		return this.request('GET', `/admin/audit-logs${qs}`);
+	}
+
+	// ─── Install Analytics ────────────────────────────────────────────
+
+	getAdminInstallSummary(opts: { days?: number } = {}): Promise<ApiResponse<import('./types').InstallAnalyticsSummary>> {
+		const p = new URLSearchParams();
+		if (opts.days && opts.days > 0) p.set('days', String(opts.days));
+		const qs = p.toString() ? `?${p}` : '';
+		return this.request('GET', `/admin/telemetry/installs/summary${qs}`);
+	}
+
+	getAdminInstallEvents(opts: { page?: number; limit?: number; install_type?: string; status?: string } = {}): Promise<ApiResponse<import('./types').ListInstallEventsResponse>> {
+		const p = new URLSearchParams();
+		if (opts.page !== undefined) p.set('page', String(opts.page));
+		if (opts.limit !== undefined) p.set('limit', String(opts.limit));
+		if (opts.install_type) p.set('install_type', opts.install_type);
+		if (opts.status) p.set('status', opts.status);
+		const qs = p.toString() ? `?${p}` : '';
+		return this.request('GET', `/admin/telemetry/installs${qs}`);
 	}
 
 	// ─── Observability & Logs ─────────────────────────────────────────

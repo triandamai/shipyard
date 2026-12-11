@@ -36,6 +36,8 @@ pub struct DockerEventWorker {
     pub(crate) label_prefix: String,
     /// Host data directory (e.g. `/opt/shipyard/data`).
     pub(crate) data_dir: Option<String>,
+    /// Traefik file-provider dir, scanned for stale `dormant-*.yml` files.
+    pub(crate) dynamic_dir: Option<String>,
 }
 
 impl DockerEventWorker {
@@ -55,6 +57,7 @@ impl DockerEventWorker {
             mqtt,
             label_prefix: label_prefix.into(),
             data_dir: None,
+            dynamic_dir: None,
         })
     }
 
@@ -64,9 +67,15 @@ impl DockerEventWorker {
         self
     }
 
+    /// Set the Traefik dynamic config dir for the stale dormant-file scan.
+    pub fn with_dynamic_dir(mut self, dir: Option<String>) -> Self {
+        self.dynamic_dir = dir;
+        self
+    }
+
     /// Walk the unused / shipyard directories to check for orphans and synchronize the orphans table.
     pub async fn scan_orphans(&self, data_dir: &str) -> AppResult<Vec<crate::orphans::OrphanResource>> {
-        crate::orphans::scan_and_reconcile_orphans(&self.db, data_dir, Some((&*self.engine, &self.label_prefix))).await
+        crate::orphans::scan_and_reconcile_orphans(&self.db, data_dir, Some((&*self.engine, &self.label_prefix)), self.dynamic_dir.as_deref()).await
     }
 
     /// Check whether the scheduled unused Docker image prune is due and run it.

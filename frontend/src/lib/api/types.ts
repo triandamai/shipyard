@@ -182,6 +182,8 @@ export interface Plan {
 	max_orgs: number;
 	max_parallel_deployments: number;
 	max_git_providers: number;
+	/** Days idle before apps sleep; null = never. */
+	dormant_after_days: number | null;
 	price_monthly: number;
 }
 
@@ -210,6 +212,8 @@ export interface OrgQuota {
 	node_count: number;
 	cpu_cores: number;
 	memory_mb: number;
+	/** Per-org idle override: null = inherit plan, -1 = never. */
+	dormant_after_days?: number | null;
 	projects_used: number;
 	members_used: number;
 }
@@ -439,7 +443,14 @@ export interface Project {
 	created_at: string;
 	updated_at: string;
 	labels?: Labels;
+	/** Set when the environment is asleep (app dormancy). */
+	dormant_at?: string | null;
+	state?: ProjectState;
+	/** The org's idle threshold, for the "no visitors for N days" copy. */
+	dormant_after_days?: number | null;
 }
+
+export type ProjectState = 'running' | 'dormant' | 'waking';
 
 /** Key/value labels. Keys under `shipyard.io/` are set by Shipyard. */
 export type Labels = Record<string, string>;
@@ -1085,4 +1096,56 @@ export interface OrgTransfersResponse {
 	incoming_service_transfers: ServiceTransferItem[];
 	outgoing_service_transfers: ServiceTransferItem[];
 	project_transfers: ProjectTransferItem[];
+}
+
+export type InstallEventType = 'fresh_install' | 'reinstall' | 'worker_install';
+export type InstallEventStatus = 'started' | 'succeeded' | 'failed';
+
+export interface InstallBreakdownBucket {
+	label: string;
+	count: number;
+}
+
+export interface DailyInstallBucket {
+	date: string;
+	fresh_installs: number;
+	reinstalls: number;
+	worker_installs: number;
+	failed_installs: number;
+}
+
+export interface InstallAnalyticsSummary {
+	fresh_installs: number;
+	reinstalls: number;
+	worker_installs: number;
+	failed_installs: number;
+	failed_shipyard_installs: number;
+	failed_worker_installs: number;
+	total_events: number;
+	by_os: InstallBreakdownBucket[];
+	by_version: InstallBreakdownBucket[];
+	by_failed_step: InstallBreakdownBucket[];
+	daily: DailyInstallBucket[];
+}
+
+export interface InstallEventRow {
+	id: string;
+	install_id: string;
+	install_type: InstallEventType;
+	status: InstallEventStatus;
+	version: string | null;
+	os_id: string | null;
+	os_version: string | null;
+	arch: string | null;
+	step: string | null;
+	exit_code: number | null;
+	error_message: string | null;
+	created_at: string;
+}
+
+export interface ListInstallEventsResponse {
+	items: InstallEventRow[];
+	total: number;
+	page: number;
+	limit: number;
 }

@@ -112,7 +112,16 @@ certificatesResolvers:
 log:
   level: INFO
 
-accessLog: {}`);
+accessLog:
+  format: json
+  fields:
+    defaultMode: keep
+    headers:
+      defaultMode: drop
+      names:
+        User-Agent: keep
+        traceparent: keep
+        X-Request-Id: keep`);
 
 	let stackYaml = $derived(`# Docker Swarm Stack — deploy Traefik as a global manager service
 # Run: docker stack deploy -c docker-stack.yml traefik

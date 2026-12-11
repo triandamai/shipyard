@@ -208,9 +208,14 @@ pub trait DockerEngine: Send + Sync {
     /// Remove dangling images; returns count of images deleted.
     async fn prune_images(&self) -> AppResult<u64>;
 
-    /// Remove all unused images (dangling=false, removing unreferenced tagged and untagged images).
+    /// Remove a single image by id (no force). Conflicts (image still in use) are
+    /// an error for the caller to decide on.
+    async fn remove_image(&self, id: &str) -> AppResult<()>;
+
+    /// Remove every image not used by any container (any state) and not matching
+    /// `keep_refs` (image refs still referenced by services, e.g. dormant apps).
     /// Returns count of images deleted.
-    async fn prune_unused_images(&self) -> AppResult<u64>;
+    async fn prune_unused_images_except(&self, keep_refs: &std::collections::HashSet<String>) -> AppResult<u64>;
 
     /// Remove unused volumes; returns count of volumes removed.
     async fn prune_volumes(&self) -> AppResult<u64>;
@@ -221,6 +226,20 @@ pub trait DockerEngine: Send + Sync {
 
     /// List all nodes in the swarm.
     async fn list_nodes(&self) -> AppResult<Vec<NodeInfo>>;
+
+    /// Inspect a container by name or ID and return its configured image reference, if found.
+    async fn inspect_container_image(&self, container_name: &str) -> AppResult<Option<String>>;
+
+    /// Ensure a global-mode Swarm service exists (creating or updating it as needed)
+    /// to run the Shipyard node metrics agent on every Swarm node.
+    /// Returns `Ok(true)` if the service was created or updated, `Ok(false)` if already up to date.
+    async fn ensure_global_metrics_service(
+        &self,
+        service_name: &str,
+        image: &str,
+        network: &str,
+        env: Vec<String>,
+    ) -> AppResult<bool>;
 
     /// Return the swarm join tokens (worker + manager) and the advertise address.
     /// Returns an error if this node is not a swarm manager.
@@ -1450,28 +1469,51 @@ impl DockerEngine for BollardDockerEngine {
     ) -> AppResult<DockerBuildOutput> {
         // Shell out to `docker build` so .dockerignore and all BuildKit
         // features are handled by the Docker CLI transparently.
+        // Retry bounded times on transient registry/network transport errors
+        // (e.g. Docker Hub TLS handshake timeouts); cached layers make retries cheap.
+        const MAX_ATTEMPTS: usize = 3;
+        const RETRY_BACKOFF_SECS: [u64; 2] = [2, 5];
+
         let dockerfile_abs = format!("{context_path}/{dockerfile}");
-        let output = tokio::process::Command::new("docker")
-            .args([
-                "build",
-                "-t", tag,
-                "-f", &dockerfile_abs,
-                context_path,
-            ])
-            .output()
-            .await
-            .map_err(|e| AppError::Docker(format!("Failed to spawn docker build: {e}")))?;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let output = tokio::process::Command::new("docker")
+                .args([
+                    "build",
+                    "-t", tag,
+                    "-f", &dockerfile_abs,
+                    context_path,
+                ])
+                .output()
+                .await
+                .map_err(|e| AppError::Docker(format!("Failed to spawn docker build: {e}")))?;
 
-        // docker build writes progress to stderr; stdout gets the image digest.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let lines: Vec<String> = stderr
-            .lines()
-            .chain(stdout.lines())
-            .map(strip_ansi_escapes)
-            .collect();
+            // docker build writes progress to stderr; stdout gets the image digest.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let lines: Vec<String> = stderr
+                .lines()
+                .chain(stdout.lines())
+                .map(strip_ansi_escapes)
+                .collect();
 
-        if !output.status.success() {
+            if output.status.success() {
+                tracing::info!(%tag, attempt, "docker build completed ({} output lines)", lines.len());
+                return Ok(DockerBuildOutput { lines, error: None });
+            }
+
+            if attempt < MAX_ATTEMPTS && is_transient_build_failure(&lines) {
+                let delay_secs = RETRY_BACKOFF_SECS[attempt - 1];
+                tracing::warn!(
+                    %tag,
+                    attempt,
+                    max_attempts = MAX_ATTEMPTS,
+                    delay_secs,
+                    "docker build failed with transient registry/network error; retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                continue;
+            }
+
             let stderr_str = stderr.trim();
             let stdout_str = stdout.trim();
             tracing::error!("docker build failed. Stderr: {}\nStdout: {}", stderr_str, stdout_str);
@@ -1483,8 +1525,7 @@ impl DockerEngine for BollardDockerEngine {
             });
         }
 
-        tracing::info!(%tag, "docker build completed ({} output lines)", lines.len());
-        Ok(DockerBuildOutput { lines, error: None })
+        unreachable!("MAX_ATTEMPTS >= 1 always returns inside the loop")
     }
 
     async fn tag_image(
@@ -1892,8 +1933,133 @@ impl DockerEngine for BollardDockerEngine {
             let engine_version = n["Description"]["Engine"]["EngineVersion"]
                 .as_str().map(String::from);
             let addr = n["Status"]["Addr"].as_str().map(String::from);
-            NodeInfo { id, hostname, role, status, availability: avail, engine_version, addr }
+            let cpu_cores = n["Description"]["Resources"]["NanoCPUs"]
+                .as_u64()
+                .filter(|&v| v > 0)
+                .map(|nano| (nano / 1_000_000_000).max(1));
+            let memory_total_mb = n["Description"]["Resources"]["MemoryBytes"]
+                .as_u64()
+                .filter(|&v| v > 0)
+                .map(|bytes| bytes / 1_048_576);
+            NodeInfo {
+                id,
+                hostname,
+                role,
+                status,
+                availability: avail,
+                engine_version,
+                addr,
+                cpu_cores,
+                memory_total_mb,
+            }
         }).collect())
+    }
+
+    async fn inspect_container_image(&self, container_name: &str) -> AppResult<Option<String>> {
+        let path = format!("/v1.45/containers/{container_name}/json");
+        match BollardDockerEngine::raw_unix_request("GET", &path, None).await {
+            Ok(body) => {
+                let v: serde_json::Value = serde_json::from_str(&body)
+                    .map_err(|e| AppError::Docker(format!("Failed to parse container inspect: {e}")))?;
+                Ok(v["Config"]["Image"].as_str().map(String::from))
+            }
+            Err(AppError::Docker(msg)) if msg.contains("404") || msg.to_lowercase().contains("no such container") => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn ensure_global_metrics_service(
+        &self,
+        service_name: &str,
+        image: &str,
+        network: &str,
+        env: Vec<String>,
+    ) -> AppResult<bool> {
+        let desired_spec = serde_json::json!({
+            "Name": service_name,
+            "Labels": {
+                "shipyard.managed": "true",
+                "shipyard.component": "node-metrics"
+            },
+            "TaskTemplate": {
+                "ContainerSpec": {
+                    "Image": image,
+                    "Command": ["/usr/local/bin/shipyard", "metrics-agent"],
+                    "Env": env,
+                    "Labels": {
+                        "shipyard.managed": "true",
+                        "shipyard.component": "node-metrics"
+                    }
+                },
+                "Resources": {
+                    "Limits": {
+                        "NanoCPUs": 250_000_000_u64,
+                        "MemoryBytes": 134_217_728_u64
+                    },
+                    "Reservations": {
+                        "NanoCPUs": 25_000_000_u64,
+                        "MemoryBytes": 33_554_432_u64
+                    }
+                },
+                "RestartPolicy": {
+                    "Condition": "any",
+                    "Delay": 5_000_000_000_u64
+                },
+                "Networks": [
+                    { "Target": network }
+                ]
+            },
+            "Mode": {
+                "Global": {}
+            },
+            "UpdateConfig": {
+                "Parallelism": 2,
+                "FailureAction": "continue",
+                "Order": "start-first"
+            }
+        });
+
+        let inspect_path = format!("/v1.45/services/{service_name}");
+        match BollardDockerEngine::raw_unix_request("GET", &inspect_path, None).await {
+            Ok(body) => {
+                let existing: serde_json::Value = serde_json::from_str(&body)
+                    .map_err(|e| AppError::Docker(format!("Failed to parse service inspect: {e}")))?;
+
+                let existing_id = existing["ID"].as_str().unwrap_or(service_name);
+                let version = existing["Version"]["Index"].as_u64().unwrap_or(0);
+                let existing_image = existing["Spec"]["TaskTemplate"]["ContainerSpec"]["Image"]
+                    .as_str()
+                    .unwrap_or("");
+                let existing_env: Vec<String> = existing["Spec"]["TaskTemplate"]["ContainerSpec"]["Env"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let is_global = existing["Spec"]["Mode"].get("Global").is_some();
+
+                // Strip digest suffix if Docker appended @sha256:... when comparing image tag
+                let existing_image_base = existing_image.split('@').next().unwrap_or(existing_image);
+                let desired_image_base = image.split('@').next().unwrap_or(image);
+
+                if is_global && existing_image_base == desired_image_base && existing_env == env {
+                    return Ok(false);
+                }
+
+                let update_path = format!("/v1.45/services/{existing_id}/update?version={version}");
+                let payload = serde_json::to_string(&desired_spec)
+                    .map_err(|e| AppError::Docker(format!("Failed to serialize metrics service spec: {e}")))?;
+                BollardDockerEngine::raw_unix_request("POST", &update_path, Some(&payload)).await?;
+                Ok(true)
+            }
+            Err(AppError::Docker(msg)) if msg.contains("404") || msg.to_lowercase().contains("not found") => {
+                let payload = serde_json::to_string(&desired_spec)
+                    .map_err(|e| AppError::Docker(format!("Failed to serialize metrics service spec: {e}")))?;
+                BollardDockerEngine::raw_unix_request("POST", "/v1.45/services/create", Some(&payload)).await?;
+                Ok(true)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn get_join_tokens(&self) -> AppResult<SwarmJoinTokens> {
@@ -1996,19 +2162,29 @@ impl DockerEngine for BollardDockerEngine {
         Ok(result.images_deleted.map(|v| v.len() as u64).unwrap_or(0))
     }
 
-    async fn prune_unused_images(&self) -> AppResult<u64> {
-        use bollard::image::PruneImagesOptions;
-        let mut filters = HashMap::new();
-        filters.insert("dangling".to_string(), vec!["false".to_string()]);
-        let options = PruneImagesOptions { filters };
-        let result = self.client
-            .prune_images(Some(options))
+    async fn remove_image(&self, id: &str) -> AppResult<()> {
+        use bollard::image::RemoveImageOptions;
+        self.client
+            .remove_image(id, Some(RemoveImageOptions { force: false, noprune: false }), None)
             .await
-            .map_err(|e| AppError::Docker(format!("prune_unused_images failed: {e}")))?;
-        let count = result.images_deleted.as_ref().map(|v| v.len() as u64).unwrap_or(0);
-        let space = result.space_reclaimed.unwrap_or(0);
-        tracing::info!(count, space_reclaimed_bytes = space, "prune_unused_images finished");
-        Ok(count)
+            .map_err(|e| AppError::Docker(format!("remove_image failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn prune_unused_images_except(&self, keep_refs: &std::collections::HashSet<String>) -> AppResult<u64> {
+        let images = self.list_all_images().await?;
+        let containers = self.list_all_containers().await?;
+        let in_use: std::collections::HashSet<String> =
+            containers.into_iter().map(|c| c.image).filter(|i| !i.is_empty()).collect();
+        let mut removed = 0u64;
+        for id in crate::prune::images_to_remove(&images, &in_use, keep_refs) {
+            match self.remove_image(&id).await {
+                Ok(()) => removed += 1,
+                Err(e) => tracing::warn!(image = %id, "skipping image removal: {e}"),
+            }
+        }
+        tracing::info!(removed, "prune_unused_images_except finished");
+        Ok(removed)
     }
 
     async fn prune_volumes(&self) -> AppResult<u64> {
@@ -2447,12 +2623,36 @@ pub fn strip_ansi_escapes(s: &str) -> String {
     out
 }
 
+/// Returns `true` when `docker build` failed due to a transient registry or
+/// network transport error (such as a TLS handshake timeout pulling a base
+/// image from Docker Hub) that is safe to retry.
+pub fn is_transient_build_failure(lines: &[String]) -> bool {
+    const TRANSIENT_PATTERNS: &[&str] = &[
+        "tls handshake timeout",
+        "httpreadseeker: failed open",
+        "net/http: request canceled",
+        "client.timeout exceeded",
+        "i/o timeout",
+        "connection reset by peer",
+        "temporary failure in name resolution",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+    ];
+
+    lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        TRANSIENT_PATTERNS.iter().any(|pat| lower.contains(pat))
+    })
+}
+
 /// Build a concise, actionable failure summary from `docker build` output lines.
 ///
 /// Filters out ANSI codes, npm update-notifier banners (`npm notice`), npm
-/// debug log path trailers, and divider lines so the actual error (such as
-/// `npm error code EBADPLATFORM` + package name + wanted/actual platform) is
-/// preserved rather than pushed out of the tail window.
+/// debug log path trailers, legacy builder deprecation boilerplate, and divider
+/// lines so the actual error (such as `npm error code EBADPLATFORM` + package
+/// name + wanted/actual platform) is preserved rather than pushed out of the
+/// tail window.
 pub fn summarize_build_failure(lines: &[String]) -> String {
     let is_noise = |t: &str| -> bool {
         if t.is_empty() || t.contains("See 'docker") {
@@ -2462,7 +2662,7 @@ pub fn summarize_build_failure(lines: &[String]) -> String {
         if t.chars().all(|c| c == '-' || c == '=') {
             return true;
         }
-        // Strip optional BuildKit step prefix like "#8 1.234 " before checking npm boilerplate
+        // Strip optional BuildKit step prefix like "#8 1.234 " before checking boilerplate
         let body = if t.starts_with('#') {
             let mut parts = t.splitn(3, ' ');
             let _step = parts.next();
@@ -2475,6 +2675,9 @@ pub fn summarize_build_failure(lines: &[String]) -> String {
             || body.starts_with("npm notice ")
             || body.starts_with("npm error A complete log of this run can be found in:")
             || body.starts_with("npm ERR! A complete log of this run can be found in:")
+            || body.starts_with("DEPRECATED: The legacy builder is deprecated")
+            || body.starts_with("Install the buildx component to build images with BuildKit:")
+            || body == "https://docs.docker.com/go/buildx/"
     };
 
     let filtered: Vec<String> = lines
@@ -2567,6 +2770,39 @@ mod exec_oneshot_tests {
         assert!(!summary.contains("npm notice"), "summary={summary}");
         assert!(!summary.contains("A complete log of this run"), "summary={summary}");
         assert!(!summary.contains("\x1b["), "summary={summary}");
+    }
+
+    #[test]
+    fn summarize_build_failure_drops_legacy_builder_deprecation_banner() {
+        let lines: Vec<String> = vec![
+            "DEPRECATED: The legacy builder is deprecated and will be removed in a future release.",
+            "            Install the buildx component to build images with BuildKit:",
+            "            https://docs.docker.com/go/buildx/",
+            "failed to copy: httpReadSeeker: failed open: failed to do request: Get \"https://registry-1.docker.io/v2/library/node/manifests/sha256:abc\": net/http: TLS handshake timeout",
+            "Step 1/14 : FROM node:22-alpine AS build",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let summary = summarize_build_failure(&lines);
+        assert!(!summary.contains("DEPRECATED: The legacy builder"), "summary={summary}");
+        assert!(!summary.contains("docs.docker.com/go/buildx"), "summary={summary}");
+        assert!(summary.contains("TLS handshake timeout"), "summary={summary}");
+    }
+
+    #[test]
+    fn is_transient_build_failure_matches_registry_network_errors_only() {
+        let tls_timeout = vec![
+            "failed to copy: httpReadSeeker: failed open: failed to do request: Get \"https://registry-1.docker.io/v2/library/node/manifests/sha256:abc\": net/http: TLS handshake timeout".to_string(),
+        ];
+        assert!(is_transient_build_failure(&tls_timeout));
+
+        let syntax_error = vec![
+            "error TS2322: Type 'string' is not assignable to type 'number'.".to_string(),
+            "The command '/bin/sh -c npm run build' returned a non-zero code: 2".to_string(),
+        ];
+        assert!(!is_transient_build_failure(&syntax_error));
     }
 }
 

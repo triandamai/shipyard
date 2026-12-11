@@ -151,6 +151,8 @@ pub const EVENT_TYPES: &[&str] = &[
     "org.quota_updated",
     "app.created",
     "app.terminated",
+    "app.dormant",
+    "app.woken",
     "project.created",
     "project.duplicated",
     "project.deleted",
@@ -204,5 +206,6 @@ mod tests {
         assert!(!pattern_matches("domain.attached", "domain.removed"));
         assert!(pattern_is_known("volume.*"));
         assert!(!pattern_is_known("nope.*"));
+        assert!(pattern_is_known("app.dormant") && pattern_is_known("app.woken"));
     }
 }

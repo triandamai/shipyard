@@ -2564,6 +2564,7 @@ mod multi_env_tests {
             registry_storage: Arc::new(shipyard_registry::storage::local::LocalStorage::new(
                 data_dir.join("registry").to_str().unwrap(),
             )),
+            node_metrics: crate::node_metrics::new_store(),
         }
     }
 

@@ -38,11 +38,32 @@ use shipyard_api::{
     admin, alerts, auth, cache, compose, email, error, routes, setup, orgs, projects, services,
     resources, containers, deployments, topology, logs, middleware, templates, webhooks, settings,
     shorthand, dbclient, static_site, git_providers, billing, nodes, plans, provisioning, compute,
-    edge_functions, artifactory, artifact_source, sandbox_runtime, integration, static_deployments,
-    AppState, OAuthStates,
+    edge_functions, artifactory, artifact_source, sandbox_runtime, dormancy, integration, static_deployments,
+    node_metrics, AppState, OAuthStates
 };
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("metrics-agent") {
+        tracing_subscriber::registry()
+            .with(tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "shipyard=info".into()))
+            .with(tracing_subscriber::fmt::layer())
+            .init();
+
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .expect("failed to install rustls crypto provider");
+
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(512 * 1024)
+            .enable_all()
+            .build()
+            .expect("tokio runtime")
+            .block_on(node_metrics::run_metrics_agent());
+        return;
+    }
+
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_stack_size(512 * 1024) // 512 KB — async tasks don't deep-recurse
@@ -77,6 +98,9 @@ async fn async_main() {
     });
     config.apply_docker_secrets();
     shipyard_docker::isolation::init(shipyard_docker::isolation::IsolationSettings::from_config(&config));
+
+    // Before anything can deploy: the engine clears dormancy through this.
+    shipyard_engine::dormancy::set_dynamic_config_dir(config.traefik.dynamic_config_dir.clone());
 
     // ── Security sanity checks ────────────────────────────────────────────────
     // Refuse to boot with default secrets so a misconfigured prod deploy is
@@ -240,7 +264,9 @@ async fn async_main() {
         Arc::clone(&mqtt_publisher),
         config.docker.label_prefix.clone(),
     ) {
-        Ok(w) => w.with_data_dir(config.data_dir.clone()),
+        Ok(w) => w
+            .with_data_dir(config.data_dir.clone())
+            .with_dynamic_dir(config.traefik.dynamic_config_dir.clone()),
         Err(e) => {
             tracing::error!("Failed to create Docker event worker: {e}");
             std::process::exit(1);
@@ -437,7 +463,29 @@ async fn async_main() {
         auth_limiter,
         swarm_sync_trigger: Arc::clone(&swarm_sync_trigger),
         registry_storage,
+        node_metrics: node_metrics::new_store(),
     };
+
+    // ── Swarm node metrics agent reconciliation ───────────────────────────────
+    // Automatically ensures the global `shipyard-node-metrics` Swarm service is
+    // running on every Swarm node (manager + workers) so live host metrics are
+    // collected cluster-wide without manual worker setup.
+    {
+        let nm_docker = Arc::clone(&state.docker);
+        let nm_config = Arc::clone(&state.config);
+        tokio::spawn(async move {
+            // Brief delay so the HTTP listener is ready before agents post their first snapshot.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            loop {
+                match node_metrics::reconcile_global_metrics_service(&nm_docker, &nm_config).await {
+                    Ok(true) => tracing::info!("Reconciled global Swarm service '{}'", node_metrics::METRICS_AGENT_SERVICE_NAME),
+                    Ok(false) => {}
+                    Err(e) => tracing::debug!(error = %e, "Node metrics global service reconciliation skipped/failed"),
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        });
+    }
 
     // ── Deployment scheduler ──────────────────────────────────────────────────
     // Polls every 5 s for queued deployments when running count is below the
@@ -640,6 +688,14 @@ async fn async_main() {
         });
     }
 
+    // App dormancy sweeper: selects free-tier environments idle past their limit.
+    {
+        let dormancy_state = Arc::new(state.clone());
+        tokio::spawn(async move {
+            dormancy::sweeper::run(dormancy_state).await;
+        });
+    }
+
     // Outbound webhooks for platform events.
     {
         let webhook_state = Arc::new(state.clone());
@@ -734,10 +790,15 @@ async fn async_main() {
         .route("/health", get(health_check))
         // Branded error pages for Traefik's errors middleware; independent of nginx-static.
         .route("/_errors/:file", get(error_page))
+        // The page Traefik shows in front of a dormant environment (any method:
+        // the dormant route rewrites every request's path to /_dormant).
+        .route("/_dormant", axum::routing::any(dormant_page))
         .route("/metrics", get(metrics))
         // Internal MQTT auth callback — called by rmqtt-auth-http, not by clients.
         // Lives outside /api so it bypasses the init gate and rate limiter.
         .route("/internal/mqtt/auth", post(mqtt_auth))
+        // Internal Swarm node metrics ingestion — called by `shipyard metrics-agent` global tasks.
+        .route("/internal/node-metrics", post(node_metrics::ingest_node_metrics))
         .nest("/api", api)
         // Edge function invocations — public, no auth, routed to per-org runtime.
         // Must be outside /api so it's not behind the init gate.
@@ -1097,6 +1158,19 @@ async fn write_shipyard_traefik_config(
         Ok(_) => tracing::info!("Traefik dynamic config written (bootstrap): {dest}"),
         Err(e) => tracing::warn!("Could not write traefik config '{dest}': {e}"),
     }
+}
+
+/// GET /_dormant: the "This app is sleeping" page, as a 503 so crawlers don't
+/// index it. No Retry-After: the app only wakes when its owner wakes it.
+async fn dormant_page() -> axum::response::Response {
+    use axum::http::{header, StatusCode};
+    use axum::response::IntoResponse;
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")],
+        shipyard_engine::error_pages::render_dormant(),
+    )
+        .into_response()
 }
 
 /// GET /_errors/<status>.html: the branded error page for `status`. Traefik's

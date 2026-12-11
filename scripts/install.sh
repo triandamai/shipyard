@@ -5,11 +5,92 @@ set -euo pipefail
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BLUE='\033[0;34m'; BOLD='\033[1m'; RESET='\033[0m'
 
+# ── Anonymous Install Telemetry ───────────────────────────────────────────────
+# Sends anonymous install outcome (fresh_install / reinstall, succeeded / failed,
+# OS, arch, version, failing step) to Shipyard for install analytics.
+# Opt out by setting SHIPYARD_NO_TELEMETRY=1.
+SHIPYARD_TELEMETRY_URL="${SHIPYARD_TELEMETRY_URL:-https://shipyard.trian.space/api/telemetry/install}"
+SHIPYARD_NO_TELEMETRY="${SHIPYARD_NO_TELEMETRY:-}"
+TELEMETRY_INSTALL_TYPE="fresh_install"
+TELEMETRY_STEP="init"
+TELEMETRY_LAST_ERROR=""
+TELEMETRY_SENT=0
+TELEMETRY_SKIP=0
+TELEMETRY_ARCH="$(uname -m 2>/dev/null || echo 'unknown')"
+
+_gen_install_id() {
+    if [[ -r /proc/sys/kernel/random/uuid ]]; then
+        cat /proc/sys/kernel/random/uuid 2>/dev/null
+    elif command -v uuidgen &>/dev/null; then
+        uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]'
+    elif command -v openssl &>/dev/null; then
+        openssl rand -hex 16 2>/dev/null
+    else
+        echo "inst-$(date +%s 2>/dev/null || echo 0)-$$-${RANDOM:-0}"
+    fi
+}
+TELEMETRY_INSTALL_ID="$(_gen_install_id)"
+
+_json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/ }"
+    s="${s//$'\r'/ }"
+    s="${s//$'\t'/ }"
+    printf '%s' "$s"
+}
+
+send_telemetry() {
+    local status="$1"
+    local exit_code="${2:-0}"
+    local err_msg="${3:-}"
+
+    [[ "${TELEMETRY_SENT}" -eq 1 ]] && return 0
+    TELEMETRY_SENT=1
+
+    case "${SHIPYARD_NO_TELEMETRY}" in
+        1|true|TRUE|yes|YES) return 0 ;;
+    esac
+    [[ -z "${SHIPYARD_TELEMETRY_URL}" ]] && return 0
+    command -v curl &>/dev/null || return 0
+
+    local payload
+    payload=$(printf '{"install_id":"%s","install_type":"%s","status":"%s","version":"%s","os_id":"%s","os_version":"%s","arch":"%s","step":"%s","exit_code":%d,"error_message":"%s"}' \
+        "$(_json_escape "${TELEMETRY_INSTALL_ID}")" \
+        "$(_json_escape "${TELEMETRY_INSTALL_TYPE}")" \
+        "$(_json_escape "${status}")" \
+        "$(_json_escape "${TAG:-}")" \
+        "$(_json_escape "${OS_ID:-}")" \
+        "$(_json_escape "${OS_VERSION_ID:-}")" \
+        "$(_json_escape "${TELEMETRY_ARCH}")" \
+        "$(_json_escape "${TELEMETRY_STEP}")" \
+        "${exit_code}" \
+        "$(_json_escape "${err_msg}")")
+
+    curl -fsS --connect-timeout 3 --max-time 5 \
+        -X POST \
+        -H "Content-Type: application/json" \
+        -d "${payload}" \
+        "${SHIPYARD_TELEMETRY_URL}" >/dev/null 2>&1 || true
+}
+
+_telemetry_on_exit() {
+    local code=$?
+    if [[ "${TELEMETRY_SKIP}" -eq 1 || "${TELEMETRY_SENT}" -eq 1 ]]; then
+        return 0
+    fi
+    if [[ "${code}" -ne 0 ]]; then
+        send_telemetry "failed" "${code}" "${TELEMETRY_LAST_ERROR}"
+    fi
+}
+trap '_telemetry_on_exit' EXIT
+
 info()    { echo -e "${BLUE}[INFO]${RESET}  $*"; }
 success() { echo -e "${GREEN}[OK]${RESET}    $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${RESET}  $*"; }
-error()   { echo -e "${RED}[ERROR]${RESET} $*" >&2; exit 1; }
-step()    { echo -e "\n${BOLD}── $* ──${RESET}"; }
+error()   { TELEMETRY_LAST_ERROR="$*"; echo -e "${RED}[ERROR]${RESET} $*" >&2; exit 1; }
+step()    { TELEMETRY_STEP="$*"; echo -e "\n${BOLD}── $* ──${RESET}"; }
 
 read_input() {
     local prompt="$1"
@@ -260,6 +341,7 @@ if [[ -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
     REINSTALL=""
     read_input "Re-install / overwrite? (Warning: This will delete all persistent data/volumes) [y/N] " REINSTALL "n"
     if [[ "${REINSTALL}" == "y" || "${REINSTALL}" == "Y" ]]; then
+        TELEMETRY_INSTALL_TYPE="reinstall"
         info "Stopping running services..."
         cd "${INSTALL_DIR}" && docker compose down || true
         cd - >/dev/null
@@ -272,6 +354,7 @@ if [[ -f "${INSTALL_DIR}/docker-compose.yml" ]]; then
         done
     else
         info "Aborted."
+        TELEMETRY_SKIP=1
         exit 0
     fi
 fi
@@ -329,6 +412,7 @@ if [[ "$TAG" == "latest" || "$TAG" == "newest" ]]; then
         | grep -oE '"name": ?"[0-9]+\.[0-9]+\.[0-9]+"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' \
         | sort -t. -k1,1n -k2,2n -k3,3n | tail -1 || true)
     if [[ -z "$TAG" ]]; then
+        TELEMETRY_LAST_ERROR="Could not find a published release tag"
         echo "Could not find a published release. Re-run and enter a version (e.g. 1.0.0) or 'edge'." >&2
         exit 1
     fi
@@ -640,8 +724,10 @@ accessLog:
   fields:
     defaultMode: keep
     headers:
-      defaultMode: keep
+      # Never log Authorization/Cookie: keep only what the collector needs.
+      defaultMode: drop
       names:
+        User-Agent: keep
         traceparent: keep
         X-Request-Id: keep
 TRAEFIK
@@ -1001,6 +1087,9 @@ docker compose pull
 step "Starting Shipyard"
 docker compose up -d
 success "All services started"
+
+TELEMETRY_STEP="completed"
+send_telemetry "succeeded" 0 ""
 
 # ── Done ──────────────────────────────────────────────────────────────────────
 echo ""

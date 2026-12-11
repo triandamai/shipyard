@@ -95,6 +95,14 @@
 	// the user edits that field, not just a numeric string. -1 is a valid
 	// sentinel ("unlimited"); blank or non-numeric input falls back to 0
 	// rather than being sent to the backend as a string.
+	// Blank = never sleeps (null); otherwise whole days >= 1.
+	function dormantDays(raw: string | number | null): number | null {
+		const trimmed = String(raw ?? '').trim();
+		if (trimmed === '') return null;
+		const n = Number(trimmed);
+		return Number.isFinite(n) && n >= 1 ? Math.floor(n) : null;
+	}
+
 	function planNumber(raw: string | number): number {
 		const trimmed = String(raw).trim();
 		if (trimmed === '') return 0;
@@ -131,10 +139,15 @@
 	let creating = $state(false);
 	let createError = $state<string | null>(null);
 
-	type CreateForm = QuotaFormFields & { name: string; enabled: boolean; price_monthly: string };
+	type CreateForm = QuotaFormFields & {
+		name: string;
+		enabled: boolean;
+		price_monthly: string;
+		dormant_after_days: string;
+	};
 
 	function defaultCreateForm(): CreateForm {
-		return { ...emptyQuotaForm(), name: '', enabled: true, price_monthly: '0' };
+		return { ...emptyQuotaForm(), name: '', enabled: true, price_monthly: '0', dormant_after_days: '' };
 	}
 
 	let createForm = $state<CreateForm>(defaultCreateForm());
@@ -166,7 +179,8 @@
 				max_projects: planNumber(createForm.max_projects),
 				max_orgs: planNumber(createForm.max_orgs),
 				max_parallel_deployments: planNumber(createForm.max_parallel_deployments),
-				max_git_providers: planNumber(createForm.max_git_providers)
+				max_git_providers: planNumber(createForm.max_git_providers),
+				dormant_after_days: dormantDays(createForm.dormant_after_days)
 			};
 			const res = await api.post('/admin/plans', payload);
 			if (res.error) {
@@ -198,9 +212,20 @@
 	let editSaving = $state(false);
 	let editError = $state<string | null>(null);
 
-	type EditForm = QuotaFormFields & { name: string; enabled: boolean; price_monthly: string };
+	type EditForm = QuotaFormFields & {
+		name: string;
+		enabled: boolean;
+		price_monthly: string;
+		dormant_after_days: string;
+	};
 
-	let editForm = $state<EditForm>({ ...emptyQuotaForm(), name: '', enabled: true, price_monthly: '0' });
+	let editForm = $state<EditForm>({
+		...emptyQuotaForm(),
+		name: '',
+		enabled: true,
+		price_monthly: '0',
+		dormant_after_days: ''
+	});
 
 	function openEdit(plan: Plan) {
 		editPlan = plan;
@@ -208,6 +233,7 @@
 			name: plan.name,
 			enabled: plan.enabled,
 			price_monthly: String(plan.price_monthly),
+			dormant_after_days: plan.dormant_after_days == null ? '' : String(plan.dormant_after_days),
 			cpu_cores: String(plan.cpu_cores),
 			memory_mb: String(plan.memory_mb),
 			max_replicas: String(plan.max_replicas),
@@ -254,7 +280,8 @@
 				max_projects: planNumber(editForm.max_projects),
 				max_orgs: planNumber(editForm.max_orgs),
 				max_parallel_deployments: planNumber(editForm.max_parallel_deployments),
-				max_git_providers: planNumber(editForm.max_git_providers)
+				max_git_providers: planNumber(editForm.max_git_providers),
+				dormant_after_days: dormantDays(editForm.dormant_after_days)
 			};
 			const res = await api.patch<unknown>(`/admin/plans/${editPlan.id}`, payload);
 			if (res.error) {
@@ -360,6 +387,9 @@
 					<TextField id="cf-{field.key}" type="number" bind:value={createForm[field.key]} />
 				</FormField>
 			{/each}
+			<FormField label="Sleep after idle (days)" hint="Empty = never" for="cf-dormant">
+				<TextField id="cf-dormant" type="number" placeholder="Never" bind:value={createForm.dormant_after_days} />
+			</FormField>
 			<div class="pl-toggle-field">
 				<Toggle bind:checked={createForm.enabled} label="Enabled" />
 				<span class="pl-toggle-field-lbl">Enabled</span>
@@ -394,6 +424,9 @@
 					<TextField id="ef-{field.key}" type="number" bind:value={editForm[field.key]} />
 				</FormField>
 			{/each}
+			<FormField label="Sleep after idle (days)" hint="Empty = never" for="ef-dormant">
+				<TextField id="ef-dormant" type="number" placeholder="Never" bind:value={editForm.dormant_after_days} />
+			</FormField>
 			<div class="pl-toggle-field">
 				<Toggle bind:checked={editForm.enabled} label="Enabled" />
 				<span class="pl-toggle-field-lbl">Enabled</span>

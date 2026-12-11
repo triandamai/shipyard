@@ -20,6 +20,7 @@ pub struct PlanResponse {
     pub max_orgs: i32,
     pub max_parallel_deployments: i32,
     pub max_git_providers: i32,
+    pub dormant_after_days: Option<i32>,
     pub price_monthly: f64,
 }
 
@@ -35,7 +36,7 @@ async fn list_plans(
     let plans: Vec<PlanResponse> = sqlx::query_as::<_, PlanResponse>(
         r#"SELECT id, name, enabled, cpu_cores, memory_mb, max_replicas, node_count,
                   max_members, max_projects, max_orgs, max_parallel_deployments,
-                  max_git_providers, price_monthly
+                  max_git_providers, dormant_after_days, price_monthly
            FROM plans
            WHERE enabled = true
            ORDER BY price_monthly ASC"#,

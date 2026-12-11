@@ -18,16 +18,24 @@ RUN echo "migrations_hash=${MIGRATIONS_HASH}" && \
     cargo build --release --bin shipyard
 
 # Download the static Docker CLI binary (just the `docker` command — no daemon,
-# no containerd, no runc) and the Compose plugin.  Doing this in the builder
-# means the runtime image needs no curl/wget at all.
+# no containerd, no runc) along with the Compose and Buildx CLI plugins. Doing
+# this in the builder means the runtime image needs no curl/wget at all.
 ARG DOCKER_CLI_VERSION=27.5.0
 ARG COMPOSE_VERSION=v2.27.1
+ARG BUILDX_VERSION=v0.20.1
 RUN set -eux; \
     ARCH=$(uname -m); \
+    case "${ARCH}" in \
+        x86_64)  BUILDX_ARCH="amd64" ;; \
+        aarch64) BUILDX_ARCH="arm64" ;; \
+        *) echo "Unsupported architecture: ${ARCH}" >&2; exit 1 ;; \
+    esac; \
     curl -fsSL "https://download.docker.com/linux/static/stable/${ARCH}/docker-${DOCKER_CLI_VERSION}.tgz" \
         | tar -xz --strip-components=1 -C /usr/local/bin docker/docker; \
     curl -fsSL "https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-${ARCH}" \
-        -o /docker-compose && chmod +x /docker-compose
+        -o /docker-compose && chmod +x /docker-compose; \
+    curl -fsSL "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/buildx-${BUILDX_VERSION}.linux-${BUILDX_ARCH}" \
+        -o /docker-buildx && chmod +x /docker-buildx
 
 # ─── Runtime ─────────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim AS runtime
@@ -45,8 +53,9 @@ RUN mkdir -p /usr/local/lib/docker/cli-plugins
 
 # Static Docker CLI (musl-compiled upstream binary, no glibc dep, ~60 MB).
 COPY --from=builder /usr/local/bin/docker                  /usr/local/bin/docker
-# Docker Compose v2 plugin.
+# Docker Compose v2 and Buildx CLI plugins.
 COPY --from=builder /docker-compose                        /usr/local/lib/docker/cli-plugins/docker-compose
+COPY --from=builder /docker-buildx                         /usr/local/lib/docker/cli-plugins/docker-buildx
 # Shipyard binary (debug symbols stripped by [profile.release] strip = true).
 COPY --from=builder /app/target/release/shipyard           /usr/local/bin/shipyard
 
