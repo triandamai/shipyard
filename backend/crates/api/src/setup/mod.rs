@@ -137,6 +137,7 @@ pub async fn require_initialized_middleware(
     // the "/api" prefix — paths here are "/setup/init", "/status", etc.
     let is_exempt = path.starts_with("/setup/")
         || path == "/status"
+        || path == "/telemetry/install"
         || path.starts_with("/auth/oauth/");
 
     if is_exempt {

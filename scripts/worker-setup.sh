@@ -21,11 +21,90 @@ set -euo pipefail
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BLUE='\033[0;34m'; CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
 
+# ── Anonymous Install Telemetry ───────────────────────────────────────────────
+# Sends anonymous worker install outcome (succeeded / failed, OS, arch, step)
+# to Shipyard for install analytics. Opt out by setting SHIPYARD_NO_TELEMETRY=1.
+SHIPYARD_TELEMETRY_URL="${SHIPYARD_TELEMETRY_URL:-https://shipyard.trian.space/api/telemetry/install}"
+SHIPYARD_NO_TELEMETRY="${SHIPYARD_NO_TELEMETRY:-}"
+TELEMETRY_INSTALL_TYPE="worker_install"
+TELEMETRY_STEP="init"
+TELEMETRY_LAST_ERROR=""
+TELEMETRY_SENT=0
+TELEMETRY_SKIP=0
+TELEMETRY_ARCH="$(uname -m 2>/dev/null || echo 'unknown')"
+
+_gen_install_id() {
+    if [[ -r /proc/sys/kernel/random/uuid ]]; then
+        cat /proc/sys/kernel/random/uuid 2>/dev/null
+    elif command -v uuidgen &>/dev/null; then
+        uuidgen 2>/dev/null | tr '[:upper:]' '[:lower:]'
+    elif command -v openssl &>/dev/null; then
+        openssl rand -hex 16 2>/dev/null
+    else
+        echo "wrk-$(date +%s 2>/dev/null || echo 0)-$$-${RANDOM:-0}"
+    fi
+}
+TELEMETRY_INSTALL_ID="$(_gen_install_id)"
+
+_json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/ }"
+    s="${s//$'\r'/ }"
+    s="${s//$'\t'/ }"
+    printf '%s' "$s"
+}
+
+send_telemetry() {
+    local status="$1"
+    local exit_code="${2:-0}"
+    local err_msg="${3:-}"
+
+    [[ "${TELEMETRY_SENT}" -eq 1 ]] && return 0
+    TELEMETRY_SENT=1
+
+    case "${SHIPYARD_NO_TELEMETRY}" in
+        1|true|TRUE|yes|YES) return 0 ;;
+    esac
+    [[ -z "${SHIPYARD_TELEMETRY_URL}" ]] && return 0
+    command -v curl &>/dev/null || return 0
+
+    local payload
+    payload=$(printf '{"install_id":"%s","install_type":"%s","status":"%s","version":"","os_id":"%s","os_version":"%s","arch":"%s","step":"%s","exit_code":%d,"error_message":"%s"}' \
+        "$(_json_escape "${TELEMETRY_INSTALL_ID}")" \
+        "$(_json_escape "${TELEMETRY_INSTALL_TYPE}")" \
+        "$(_json_escape "${status}")" \
+        "$(_json_escape "${OS_ID:-}")" \
+        "$(_json_escape "${OS_VERSION_ID:-}")" \
+        "$(_json_escape "${TELEMETRY_ARCH}")" \
+        "$(_json_escape "${TELEMETRY_STEP}")" \
+        "${exit_code}" \
+        "$(_json_escape "${err_msg}")")
+
+    curl -fsS --connect-timeout 3 --max-time 5 \
+        -X POST \
+        -H "Content-Type: application/json" \
+        -d "${payload}" \
+        "${SHIPYARD_TELEMETRY_URL}" >/dev/null 2>&1 || true
+}
+
+_telemetry_on_exit() {
+    local code=$?
+    if [[ "${TELEMETRY_SKIP}" -eq 1 || "${TELEMETRY_SENT}" -eq 1 ]]; then
+        return 0
+    fi
+    if [[ "${code}" -ne 0 ]]; then
+        send_telemetry "failed" "${code}" "${TELEMETRY_LAST_ERROR}"
+    fi
+}
+trap '_telemetry_on_exit' EXIT
+
 ok()   { echo -e "  ${GREEN}✔${RESET}  $*"; }
 warn() { echo -e "  ${YELLOW}!${RESET}  $*"; }
-err()  { echo -e "  ${RED}✖${RESET}  $*" >&2; exit 1; }
+err()  { TELEMETRY_LAST_ERROR="$*"; echo -e "  ${RED}✖${RESET}  $*" >&2; exit 1; }
 info() { echo -e "  ${CYAN}›${RESET}  $*"; }
-step() { echo -e "\n${BOLD}${BLUE}── $* ──${RESET}\n"; }
+step() { TELEMETRY_STEP="$*"; echo -e "\n${BOLD}${BLUE}── $* ──${RESET}\n"; }
 dim()  { echo -e "  ${DIM}$*${RESET}"; }
 
 # ── Read from /dev/tty so it works when piped via curl | bash ────────────────
@@ -72,6 +151,7 @@ while [[ $# -gt 0 ]]; do
         --manager) MANAGER_ADDR="$2"; shift 2 ;;
         --help|-h)
             echo "Usage: $0 [--token SWMTKN-...] [--manager HOST:2377]"
+            TELEMETRY_SKIP=1
             exit 0 ;;
         *) err "Unknown argument: $1" ;;
     esac
@@ -94,10 +174,12 @@ fi
 
 # ── Detect OS ─────────────────────────────────────────────────────────────────
 OS_ID=""
+OS_VERSION_ID=""
 if [[ -f /etc/os-release ]]; then
     # shellcheck source=/dev/null
     source /etc/os-release
     OS_ID="${ID:-}"
+    OS_VERSION_ID="${VERSION_ID:-}"
 fi
 
 install_pkg() {
@@ -230,6 +312,9 @@ if [[ -n "$NODE_ID" ]]; then
 else
     warn "Could not read node info — run 'docker info' to verify"
 fi
+
+TELEMETRY_STEP="completed"
+send_telemetry "succeeded" 0 ""
 
 # ─────────────────────────────────────────────────────────────────────────────
 echo ""

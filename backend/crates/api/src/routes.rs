@@ -35,6 +35,7 @@ use crate::artifact_source;
 use crate::sandbox_runtime;
 use crate::static_deployments;
 use crate::transfers;
+use crate::telemetry;
 use shipyard_common::types::ApiResponse;
 
 /// Build the main API router with all route groups.
@@ -127,6 +128,10 @@ pub fn api_router() -> Router<AppState> {
         .nest("/integration", crate::integration::routes())
         .nest("/integrations", crate::integration::routes())
         .nest("/openapi/v1/integration", crate::integration::routes())
+        // Public anonymous install telemetry — POST /telemetry/install
+        .nest("/telemetry", telemetry::public_routes())
+        // Admin install analytics — /admin/telemetry/...
+        .nest("/admin/telemetry", telemetry::admin_routes())
         // Admin — /admin/...
         .nest("/admin", admin::routes())
 }
