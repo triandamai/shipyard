@@ -36,21 +36,23 @@
 	.sandbox-app-node {
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		padding: 10px 14px;
-		min-width: 190px;
-		max-width: 250px;
+		border-radius: var(--radius-lg);
+		padding: 13px 16px;
+		min-width: 206px;
+		max-width: 266px;
 		box-shadow: var(--shadow-sm);
 		cursor: pointer;
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		justify-content: space-between;
+		gap: 10px;
 		font-family: var(--font-sans);
-		transition: all var(--transition-fast);
+		transition: all var(--spring-fast);
 	}
 	.sandbox-app-node:hover {
-		border-color: var(--border-hover);
+		border-color: var(--accent);
 		box-shadow: var(--shadow-md);
+		transform: translateY(-2px);
 	}
 	.sandbox-app-node.selected {
 		border-color: var(--accent);
@@ -58,16 +60,16 @@
 	}
 	.node-header {
 		display: flex;
-		align-items: flex-start;
-		gap: 8px;
-		margin-bottom: 8px;
+		align-items: center;
+		gap: 10px;
+		min-width: 0;
 	}
 	.node-icon {
-		width: 24px;
-		height: 24px;
-		border-radius: var(--radius-sm);
-		background: var(--accent-muted);
-		color: var(--accent);
+		width: 32px;
+		height: 32px;
+		border-radius: 34%;
+		background: var(--accent-purple-muted);
+		color: var(--accent-purple);
 		display: flex;
 		align-items: center;
 		justify-content: center;

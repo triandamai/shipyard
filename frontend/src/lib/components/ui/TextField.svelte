@@ -24,31 +24,35 @@
 	.ui-textfield {
 		width: 100%;
 		box-sizing: border-box;
-		height: 36px;
-		padding: 0 11px;
-		background: var(--bg-elevated);
-		border: 1px solid var(--border-control);
-		border-radius: var(--radius-md);
+		height: 40px;
+		padding: 0 14px;
+		background: var(--bg-surface);
+		border: 1.5px solid var(--border);
+		border-radius: var(--radius-sm);
 		color: var(--text-primary);
-		font-size: 13px;
+		font-size: 13.5px;
 		font-family: var(--font-sans);
 		outline: none;
-		transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+		transition: border-color var(--transition-fast), box-shadow var(--transition-fast), background var(--transition-fast);
 	}
 	.ui-textfield::placeholder { color: var(--text-dim); }
-	.ui-textfield:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-muted); }
-	.ui-textfield:disabled { opacity: 0.5; cursor: not-allowed; }
-	.ui-textfield:read-only { color: var(--text-muted); }
+	.ui-textfield:hover:not(:disabled):not(:focus) { border-color: var(--border-control); }
+	.ui-textfield:focus {
+		border-color: var(--accent);
+		box-shadow: 0 0 0 3px var(--accent-muted);
+	}
+	.ui-textfield:disabled { opacity: 0.5; cursor: not-allowed; background: var(--md-sys-color-surface-container-low); }
+	.ui-textfield:read-only { color: var(--text-muted); background: var(--md-sys-color-surface-container-low); }
 
 	.ui-textfield-icon-wrap { position: relative; display: flex; align-items: center; }
 	.ui-textfield-icon {
 		position: absolute;
-		left: 11px;
+		left: 13px;
 		display: flex;
 		color: var(--text-dim);
 		pointer-events: none;
 	}
-	.ui-textfield--with-icon { padding-left: 32px; }
+	.ui-textfield--with-icon { padding-left: 38px; }
 	@media (max-width: 639px), (hover: none) and (pointer: coarse) {
 		.ui-textfield { font-size: 16px; }
 	}

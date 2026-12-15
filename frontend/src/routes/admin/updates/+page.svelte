@@ -2,7 +2,7 @@
 	import { renderReleaseNotes } from '$lib/utils/releaseNotes';
 	import { onMount } from 'svelte';
 	import { api } from '$lib/api/client';
-	import { Card, InlineAlert, Button, Badge } from '$lib/components/ui';
+	import { Card, InlineAlert, Button, Badge, PageHeader, Skeleton } from '$lib/components/ui';
 	import { RefreshCw, ScrollText } from '@lucide/svelte';
 
 	interface VersionInfo {
@@ -101,12 +101,10 @@
 </script>
 
 <div class="p">
-	<header class="hdr">
-		<div>
-			<h1 class="ttl">Platform Updates</h1>
-			<p class="sub">Check for newer images and apply a rolling update to all Shipyard services.</p>
-		</div>
-	</header>
+	<PageHeader
+		title="Platform Updates"
+		subtitle="Check for newer images and apply a rolling update to all Shipyard services."
+	/>
 
 	<!-- Version card -->
 	<Card padding="0">
@@ -124,8 +122,8 @@
 
 		{#if loadingVersion}
 			<div class="version-loading">
-				<div class="sk" style="width:120px;height:13px"></div>
-				<div class="sk" style="width:200px;height:11px;margin-top:6px"></div>
+				<Skeleton variant="text" width="140px" height="14px" />
+				<Skeleton variant="text" width="220px" height="12px" />
 			</div>
 		{:else if versionError}
 			<div class="version-error"><InlineAlert tone="error">{versionError}</InlineAlert></div>
@@ -240,10 +238,7 @@
 </div>
 
 <style>
-	.p { max-width: 680px; margin: 0 auto; padding: 40px 36px; display: flex; flex-direction: column; gap: 16px; }
-	.hdr { margin-bottom: 4px; }
-	.ttl { font-size: 20px; font-weight: 700; color: var(--text-primary); margin: 0 0 4px; letter-spacing: -0.02em; }
-	.sub { font-size: 12.5px; color: var(--text-muted); margin: 0; }
+	.p { max-width: 720px; margin: 0 auto; padding: 12px 8px 36px; display: flex; flex-direction: column; gap: 16px; }
 
 	.card-hdr {
 		display: flex;
@@ -267,8 +262,8 @@
 		font-size: 12px;
 		background: var(--bg-elevated);
 		border: 1px solid var(--border);
-		padding: 2px 8px;
-		border-radius: 5px;
+		padding: 3px 10px;
+		border-radius: var(--radius-sm);
 		color: var(--text-primary);
 	}
 	.v-date { font-size: 11px; color: var(--text-muted); }
@@ -280,7 +275,7 @@
 
 	.changelog { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 	.cl-title { font-size: 12px; font-weight: 600; color: var(--text-muted, inherit); text-transform: uppercase; letter-spacing: .04em; }
-	.cl-item { border: 1px solid var(--border, rgba(128,128,128,.25)); border-radius: 8px; padding: 8px 12px; }
+	.cl-item { border: 1px solid var(--border); border-radius: var(--radius-md); padding: 10px 14px; }
 	.cl-item summary { cursor: pointer; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 	.cl-name { font-weight: 500; }
 	.cl-body { margin-top: 8px; font-size: 13px; line-height: 1.5; }
@@ -340,8 +335,4 @@
 
 	.reconnect-wrap { margin: 0 18px 18px; }
 	.reconnect-content { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-
-	/* ── Skeletons ── */
-	.sk { background: var(--border); border-radius: 4px; animation: sk 1.3s ease-in-out infinite; }
-	@keyframes sk { 0%,100%{opacity:.5} 50%{opacity:1} }
 </style>

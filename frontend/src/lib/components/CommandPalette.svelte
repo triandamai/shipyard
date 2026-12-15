@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { X, Search, LayoutDashboard, Settings, Users, LogOut, Moon, Sun, GitBranch, Box } from '@lucide/svelte';
+	import { Search, LayoutDashboard, Settings, Users, LogOut, Moon, Sun, GitBranch, Box, Home, ScrollText, Package, ArrowLeftRight, ShieldAlert } from '@lucide/svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { authStore } from '$lib/stores/auth.store';
@@ -29,6 +29,7 @@
 
 	const orgSlug = $derived($page.params.orgSlug ?? '');
 	const projectSlug = $derived($page.params.projectSlug ?? '');
+	const isSuperadmin = $derived($authStore.user?.is_superadmin === true);
 
 	const isDark = $derived(
 		typeof document !== 'undefined'
@@ -37,18 +38,25 @@
 	);
 
 	const allCommands = $derived<Command[]>([
-		// Navigation — always available
 		{
 			id: 'nav-orgs',
 			label: 'Go to Organizations',
-			description: 'View all your organizations',
+			description: 'Switch or create an organization',
 			shortcut: ['G', 'O'],
 			icon: LayoutDashboard,
 			action: () => { goto('/orgs'); onClose(); },
 			category: 'Navigation'
 		},
-		// Org-scoped navigation
 		...(orgSlug ? [
+			{
+				id: 'nav-org-home',
+				label: 'Organization Overview',
+				description: `Dashboard for ${orgSlug}`,
+				shortcut: ['G', 'H'],
+				icon: Home,
+				action: () => { goto(`/orgs/${orgSlug}`); onClose(); },
+				category: 'Navigation'
+			},
 			{
 				id: 'nav-projects',
 				label: 'Go to Projects',
@@ -59,9 +67,35 @@
 				category: 'Navigation'
 			},
 			{
+				id: 'nav-logs',
+				label: 'Organization Logs',
+				description: 'Live & historical runtime output',
+				shortcut: ['G', 'L'],
+				icon: ScrollText,
+				action: () => { goto(`/orgs/${orgSlug}/logs`); onClose(); },
+				category: 'Navigation'
+			},
+			{
+				id: 'nav-registry',
+				label: 'Artifact Registry',
+				description: 'Browse container images & bundles',
+				shortcut: ['G', 'R'],
+				icon: Package,
+				action: () => { goto(`/orgs/${orgSlug}/registry`); onClose(); },
+				category: 'Navigation'
+			},
+			{
+				id: 'nav-transfers',
+				label: 'Resource Transfers',
+				description: 'Incoming and outgoing project/service transfers',
+				icon: ArrowLeftRight,
+				action: () => { goto(`/orgs/${orgSlug}/transfers`); onClose(); },
+				category: 'Navigation'
+			},
+			{
 				id: 'nav-settings',
 				label: 'Organization Settings',
-				description: 'General & infrastructure settings',
+				description: 'General & integration settings',
 				shortcut: ['G', 'S'],
 				icon: Settings,
 				action: () => { goto(`/orgs/${orgSlug}/settings/general`); onClose(); },
@@ -77,11 +111,10 @@
 				category: 'Navigation'
 			},
 		] : []),
-		// Project-scoped navigation
 		...(orgSlug && projectSlug ? [
 			{
 				id: 'nav-canvas',
-				label: 'Go to Canvas',
+				label: 'Go to Project Canvas',
 				description: 'Project topology & service graph',
 				shortcut: ['G', 'C'],
 				icon: GitBranch,
@@ -89,7 +122,17 @@
 				category: 'Navigation'
 			},
 		] : []),
-		// Appearance
+		...(isSuperadmin ? [
+			{
+				id: 'nav-admin',
+				label: 'Platform Admin Panel',
+				description: 'System-wide infrastructure, orgs, and configuration',
+				shortcut: ['G', 'A'],
+				icon: ShieldAlert,
+				action: () => { goto('/admin'); onClose(); },
+				category: 'Administration'
+			},
+		] : []),
 		{
 			id: 'theme-toggle',
 			label: isDark ? 'Switch to Light Mode' : 'Switch to Dark Mode',
@@ -109,7 +152,6 @@
 			},
 			category: 'Appearance'
 		},
-		// Account
 		{
 			id: 'logout',
 			label: 'Sign Out',
@@ -151,7 +193,6 @@
 		)
 	);
 
-	// Focus input when opened
 	$effect(() => {
 		if (open) {
 			searchQuery = '';
@@ -160,7 +201,6 @@
 		}
 	});
 
-	// Clamp selectedIndex when filter changes
 	$effect(() => {
 		if (selectedIndex >= filteredCommands.length) {
 			selectedIndex = Math.max(0, filteredCommands.length - 1);
@@ -192,14 +232,13 @@
 {#if open}
 	<div class="palette-backdrop" onclick={handleBackdrop} role="presentation">
 		<div class="palette-dialog" role="dialog" aria-label="Command palette" aria-modal="true">
-			<!-- Search bar -->
 			<div class="palette-search">
-				<Search size={15} class="search-icon" />
+				<Search size={17} class="search-icon" />
 				<input
 					bind:this={searchInput}
 					bind:value={searchQuery}
 					type="text"
-					placeholder="Search commands…"
+					placeholder="Type a command or jump to…"
 					class="search-input"
 					autocomplete="off"
 					spellcheck="false"
@@ -207,7 +246,6 @@
 				<button class="esc-hint" onclick={onClose} aria-label="Close">esc</button>
 			</div>
 
-			<!-- Command list -->
 			<div class="palette-list" role="listbox">
 				{#each Object.entries(grouped) as [category, commands]}
 					<div class="palette-group">
@@ -224,7 +262,7 @@
 							>
 								{#if cmd.icon}
 									<span class="item-icon">
-										<cmd.icon size={15} />
+										<cmd.icon size={16} />
 									</span>
 								{/if}
 								<div class="item-body">
@@ -252,11 +290,10 @@
 				{/if}
 			</div>
 
-			<!-- Footer hints -->
 			<div class="palette-footer">
 				<span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
 				<span><kbd>↵</kbd> select</span>
-				<span>right-click or <kbd>⌘K</kbd> to open</span>
+				<span>right-click or <kbd>⌘K</kbd></span>
 			</div>
 		</div>
 	</div>
@@ -266,40 +303,44 @@
 	.palette-backdrop {
 		position: fixed;
 		inset: 0;
-		background: rgba(0, 0, 0, 0.55);
-		backdrop-filter: blur(3px);
-		-webkit-backdrop-filter: blur(3px);
+		background: rgba(13, 17, 24, 0.52);
+		backdrop-filter: blur(4px);
+		-webkit-backdrop-filter: blur(4px);
 		display: flex;
 		align-items: flex-start;
 		justify-content: center;
-		padding-top: 15vh;
+		padding-top: 14vh;
 		z-index: 9999;
 	}
 
 	.palette-dialog {
-		width: min(560px, calc(100vw - 32px));
+		width: min(580px, calc(100vw - 32px));
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-lg);
+		border-radius: var(--radius-xl);
 		box-shadow: var(--shadow-lg);
 		overflow: hidden;
 		display: flex;
 		flex-direction: column;
-		max-height: 60vh;
+		max-height: 64vh;
+		animation: palette-in var(--spring-spatial);
+	}
+	@keyframes palette-in {
+		from { opacity: 0; transform: scale(0.95) translateY(-8px); }
+		to   { opacity: 1; transform: scale(1) translateY(0); }
 	}
 
-	/* ── Search bar ── */
 	.palette-search {
 		display: flex;
 		align-items: center;
-		gap: 10px;
-		padding: 14px 16px;
+		gap: 12px;
+		padding: 16px 20px;
 		border-bottom: 1px solid var(--border);
 		flex-shrink: 0;
 	}
 
 	.palette-search :global(.search-icon) {
-		color: var(--text-muted);
+		color: var(--accent);
 		flex-shrink: 0;
 	}
 
@@ -308,82 +349,84 @@
 		border: none;
 		outline: none;
 		background: transparent;
-		font-size: 14px;
+		font-size: 15px;
 		font-family: var(--font-sans);
 		color: var(--text-primary);
 		caret-color: var(--accent);
 	}
 
-	.search-input::placeholder {
-		color: var(--text-dim);
-	}
+	.search-input::placeholder { color: var(--text-dim); }
 
 	.esc-hint {
 		font-size: 11px;
 		font-family: var(--font-mono);
-		color: var(--text-dim);
-		background: var(--bg-hover);
+		font-weight: 600;
+		color: var(--text-muted);
+		background: var(--md-sys-color-surface-container);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-sm);
-		padding: 2px 6px;
+		border-radius: var(--radius-full);
+		padding: 3px 10px;
 		cursor: pointer;
 		flex-shrink: 0;
-		transition: color var(--transition-fast);
+		transition: background var(--transition-fast);
 	}
+	.esc-hint:hover { background: var(--md-sys-color-surface-container-high); }
 
-	.esc-hint:hover {
-		color: var(--text-muted);
-	}
-
-	/* ── Command list ── */
 	.palette-list {
 		flex: 1;
 		overflow-y: auto;
-		padding: 6px 0;
+		padding: 8px 10px;
 	}
 
-	.palette-group {
-		padding-bottom: 4px;
-	}
+	.palette-group { padding-bottom: 6px; }
 
 	.group-label {
-		font-size: 10px;
-		font-weight: 600;
+		font-size: 11px;
+		font-weight: 700;
+		letter-spacing: 0.03em;
+		text-transform: uppercase;
 		color: var(--text-dim);
-		padding: 8px 16px 4px;
+		padding: 8px 12px 4px;
 	}
 
 	.palette-item {
 		display: flex;
 		align-items: center;
-		gap: 10px;
+		gap: 12px;
 		width: 100%;
-		padding: 8px 16px;
+		padding: 10px 12px;
 		background: transparent;
 		border: none;
 		cursor: pointer;
 		text-align: left;
-		border-radius: 0;
+		border-radius: var(--radius-md);
 		transition: background var(--transition-fast);
 	}
 
 	.palette-item.selected,
 	.palette-item:hover {
-		background: var(--accent-muted);
+		background: var(--md-sys-color-secondary-container);
 	}
 
 	.palette-item.selected .item-label {
-		color: var(--accent);
+		color: var(--md-sys-color-on-secondary-container);
+		font-weight: 600;
 	}
 
 	.item-icon {
+		width: 32px;
+		height: 32px;
+		border-radius: 34%;
+		background: var(--md-sys-color-surface-container);
 		display: flex;
 		align-items: center;
+		justify-content: center;
 		color: var(--text-muted);
 		flex-shrink: 0;
 	}
 
 	.palette-item.selected .item-icon {
+		background: var(--bg-surface);
 		color: var(--accent);
 	}
 
@@ -391,12 +434,12 @@
 		flex: 1;
 		display: flex;
 		flex-direction: column;
-		gap: 1px;
+		gap: 2px;
 		min-width: 0;
 	}
 
 	.item-label {
-		font-size: 13px;
+		font-size: 13.5px;
 		font-weight: 500;
 		color: var(--text-primary);
 		white-space: nowrap;
@@ -405,7 +448,7 @@
 	}
 
 	.item-desc {
-		font-size: 11px;
+		font-size: 11.5px;
 		color: var(--text-muted);
 		white-space: nowrap;
 		overflow: hidden;
@@ -414,51 +457,41 @@
 
 	.item-shortcut {
 		display: flex;
-		gap: 3px;
+		gap: 4px;
 		flex-shrink: 0;
 	}
 
-	/* ── Footer ── */
 	.palette-footer {
 		display: flex;
 		align-items: center;
 		gap: 16px;
-		padding: 8px 16px;
+		padding: 10px 20px;
 		border-top: 1px solid var(--border);
-		font-size: 11px;
+		font-size: 11.5px;
 		color: var(--text-dim);
 		flex-shrink: 0;
-		background: var(--bg-elevated);
+		background: var(--md-sys-color-surface-container-low);
 	}
 
-	/* ── kbd tags ── */
 	kbd {
 		display: inline-block;
-		font-size: 10px;
+		font-size: 10.5px;
 		font-family: var(--font-mono);
-		background: var(--bg-elevated);
+		font-weight: 600;
+		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-bottom-width: 2px;
-		border-radius: var(--radius-sm);
-		padding: 1px 5px;
+		border-radius: var(--radius-xs);
+		padding: 1px 6px;
 		color: var(--text-secondary);
 		line-height: 1.5;
 	}
 
-	.palette-item.selected kbd,
-	.palette-footer kbd {
-		background: var(--bg-hover);
-	}
-
-	/* ── Empty state ── */
 	.palette-empty {
-		padding: 24px 16px;
+		padding: 28px 16px;
 		text-align: center;
-		font-size: 13px;
+		font-size: 13.5px;
 		color: var(--text-muted);
 	}
 
-	.palette-empty strong {
-		color: var(--text-secondary);
-	}
+	.palette-empty strong { color: var(--text-primary); }
 </style>

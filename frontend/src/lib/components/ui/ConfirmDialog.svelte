@@ -35,13 +35,10 @@
 	let typedConfirm = $state('');
 	let confirming = $state(false);
 
-	// confirmText === undefined is the only "no typing" mode; a defined but empty
-	// value (e.g. a slug still loading) must never be confirmable.
 	let canConfirm = $derived(
 		confirmText === undefined || (confirmText !== '' && typedConfirm === confirmText)
 	);
 
-	// A reopened dialog must never start armed from text typed before an Escape/scrim close.
 	$effect(() => {
 		if (open) typedConfirm = '';
 	});
@@ -51,7 +48,6 @@
 		confirming = true;
 		try {
 			const result = await onConfirm();
-			// Returning false means the action failed: stay open, keep the typed text.
 			if (result === false) return;
 			typedConfirm = '';
 			open = false;
@@ -89,19 +85,21 @@
 
 <style>
 	.ui-confirm-message {
-		font-size: 12.5px;
-		color: var(--text-primary);
-		line-height: 1.5;
+		font-size: 13.5px;
+		color: var(--text-secondary);
+		line-height: 1.55;
 		margin: 0;
 	}
-	.ui-confirm-type-field { display: flex; flex-direction: column; gap: 6px; }
-	.ui-confirm-type-label { font-size: 11px; color: var(--text-muted); }
+	.ui-confirm-type-field { display: flex; flex-direction: column; gap: 8px; }
+	.ui-confirm-type-label { font-size: 12.5px; color: var(--text-muted); }
 	.ui-confirm-code {
 		font-family: var(--font-mono);
-		font-size: 11px;
-		background: var(--bg-elevated);
-		padding: 1px 5px;
-		border-radius: 3px;
+		font-size: 12px;
+		font-weight: 600;
+		color: var(--text-primary);
+		background: var(--md-sys-color-surface-container);
+		padding: 2px 7px;
+		border-radius: var(--radius-xs);
 		border: 1px solid var(--border);
 	}
 </style>

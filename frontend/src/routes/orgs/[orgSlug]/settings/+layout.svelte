@@ -104,7 +104,8 @@
 		flex-direction: column;
 		gap: 16px;
 		width: 100%;
-		max-width: 100%;
+		max-width: 1160px;
+		margin: 0 auto;
 		min-width: 0;
 	}
 
@@ -114,9 +115,10 @@
 		flex: 1;
 		overflow-y: auto;
 		overflow-x: hidden;
-		padding: 24px 32px 32px;
+		padding: 24px 32px 48px;
 		width: 100%;
-		max-width: 100%;
+		max-width: 1160px;
+		margin: 0 auto;
 		min-width: 0;
 	}
 

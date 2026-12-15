@@ -166,22 +166,22 @@
 	.project-link-node {
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		padding: 10px 12px;
-		min-width: 220px;
-		max-width: 280px;
+		border-radius: var(--radius-lg);
+		padding: 13px 15px;
+		min-width: 232px;
+		max-width: 292px;
 		box-shadow: var(--shadow-sm);
 		cursor: pointer;
-		transition: all var(--transition-fast);
+		transition: all var(--spring-fast);
 		font-family: var(--font-sans);
 		user-select: none;
 	}
 
 	.project-link-node:hover {
-		border-color: var(--border-hover);
-		background: var(--bg-elevated);
+		border-color: var(--accent);
+		background: var(--bg-surface);
 		box-shadow: var(--shadow-md);
-		transform: translateY(-1px);
+		transform: translateY(-2px);
 	}
 
 	.project-link-node.selected {
@@ -199,12 +199,11 @@
 	}
 
 	.node-icon-box {
-		width: 30px;
-		height: 30px;
-		border-radius: var(--radius-sm);
-		background: var(--bg-elevated);
-		border: 1px solid var(--border);
-		color: var(--text-secondary);
+		width: 34px;
+		height: 34px;
+		border-radius: 34%;
+		background: var(--md-sys-color-primary-container);
+		color: var(--md-sys-color-on-primary-container);
 		display: flex;
 		align-items: center;
 		justify-content: center;
@@ -239,16 +238,6 @@
 		line-height: 1.25;
 	}
 
-	.open-arrow {
-		color: var(--text-dim);
-		flex-shrink: 0;
-		transition: color var(--transition-fast);
-	}
-
-	.project-link-node:hover .open-arrow {
-		color: var(--text-primary);
-	}
-
 	.node-slug {
 		font-size: 10px;
 		font-family: var(--font-mono);
@@ -261,13 +250,12 @@
 	}
 
 	.badge {
-		font-size: 9.5px;
-		font-weight: 500;
-		color: var(--text-muted);
-		background: var(--bg-elevated);
-		border: 1px solid var(--border);
-		padding: 2px 6px;
-		border-radius: var(--radius-sm);
+		font-size: 10px;
+		font-weight: 600;
+		color: var(--md-sys-color-on-secondary-container);
+		background: var(--md-sys-color-secondary-container);
+		padding: 2px 8px;
+		border-radius: var(--radius-full);
 		white-space: nowrap;
 		flex-shrink: 0;
 	}

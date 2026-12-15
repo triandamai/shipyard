@@ -78,19 +78,20 @@
 	.efn-node {
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		padding: 10px 14px;
-		min-width: 190px;
-		max-width: 250px;
+		border-radius: var(--radius-lg);
+		padding: 13px 16px;
+		min-width: 206px;
+		max-width: 266px;
 		box-shadow: var(--shadow-sm);
 		cursor: pointer;
-		transition: all var(--transition-fast);
+		transition: all var(--spring-fast);
 		font-family: var(--font-sans);
 	}
 
 	.efn-node:hover {
-		border-color: var(--border-hover);
+		border-color: var(--accent);
 		box-shadow: var(--shadow-md);
+		transform: translateY(-2px);
 	}
 
 	.efn-node.selected {
@@ -123,9 +124,9 @@
 	}
 
 	.node-icon {
-		width: 24px;
-		height: 24px;
-		border-radius: var(--radius-sm);
+		width: 30px;
+		height: 30px;
+		border-radius: 34%;
 		background: color-mix(in srgb, var(--accent) 12%, transparent);
 		color: var(--accent);
 		display: flex;

@@ -52,7 +52,7 @@
 	.label-chips {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 4px;
+		gap: 5px;
 		min-width: 0;
 	}
 	.chip {
@@ -60,12 +60,12 @@
 		align-items: center;
 		gap: 4px;
 		max-width: 220px;
-		padding: 1px 6px;
-		border-radius: var(--radius-sm);
-		background: var(--bg-hover);
+		padding: 2px 9px;
+		border-radius: var(--radius-full);
+		background: var(--md-sys-color-surface-container-high);
 		color: var(--text-secondary);
 		font-size: 11px;
-		font-weight: 500;
+		font-weight: 600;
 		line-height: 18px;
 		white-space: nowrap;
 		overflow: hidden;

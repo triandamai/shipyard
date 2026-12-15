@@ -106,20 +106,21 @@
 	.volume-node {
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		padding: 10px 13px;
-		min-width: 190px;
-		max-width: 260px;
+		border-radius: var(--radius-lg);
+		padding: 13px 15px;
+		min-width: 206px;
+		max-width: 274px;
 		box-shadow: var(--shadow-sm);
 		cursor: pointer;
-		transition: all var(--transition-fast);
+		transition: all var(--spring-fast);
 		font-family: var(--font-sans);
 		user-select: none;
 	}
 
 	.volume-node:hover {
-		border-color: var(--border-hover);
+		border-color: var(--accent-yellow);
 		box-shadow: var(--shadow-md);
+		transform: translateY(-2px);
 	}
 
 	.volume-node.selected {
@@ -136,9 +137,9 @@
 	}
 
 	.node-icon {
-		width: 28px;
-		height: 28px;
-		border-radius: var(--radius-sm);
+		width: 32px;
+		height: 32px;
+		border-radius: 34%;
 		background: var(--accent-yellow-muted);
 		color: var(--accent-yellow);
 		display: flex;
@@ -172,11 +173,11 @@
 	}
 
 	.size-pill {
-		font-size: 9.5px;
+		font-size: 10px;
 		font-family: var(--font-mono);
 		font-weight: 600;
-		padding: 2px 5px;
-		border-radius: var(--radius-sm);
+		padding: 2px 7px;
+		border-radius: var(--radius-full);
 		background: var(--accent-yellow-muted);
 		color: var(--accent-yellow-text);
 		border: 1px solid color-mix(in srgb, var(--accent-yellow) 25%, transparent);

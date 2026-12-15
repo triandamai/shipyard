@@ -1,4 +1,7 @@
 export { default as Button } from './Button.svelte';
+export { default as SegmentedButtons } from './SegmentedButtons.svelte';
+export type { SegmentedOption } from './SegmentedButtons.svelte';
+export { default as FloatingToolbar } from './FloatingToolbar.svelte';
 export { default as Badge } from './Badge.svelte';
 export { default as LabelChips } from './LabelChips.svelte';
 export { default as StatusDot } from './StatusDot.svelte';

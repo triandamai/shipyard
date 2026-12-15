@@ -1,5 +1,6 @@
 import type { Handle } from '@sveltejs/kit';
 import { env } from '$env/dynamic/private';
+import { handlePreviewRequest } from '$lib/server/previewFixtures';
 
 const BACKEND_URL = env.PRIVATE_API_URL ?? 'http://localhost:3001';
 
@@ -75,6 +76,12 @@ async function serverRefresh(refreshToken: string): Promise<string | null> {
 // ── Handle ────────────────────────────────────────────────────────────────────
 
 export const handle: Handle = async ({ event, resolve }) => {
+    if (env.SHIPYARD_UI_PREVIEW === '1') {
+        const previewRes = handlePreviewRequest(event);
+        if (previewRes) return previewRes;
+        return resolve(event);
+    }
+
     const pathname = event.url.pathname;
     const isFnInvoke = pathname.startsWith('/fn/');
     const isOpenApi = pathname.startsWith('/openapi');

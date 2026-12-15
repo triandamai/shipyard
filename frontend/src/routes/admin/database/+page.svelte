@@ -16,7 +16,9 @@
 		Select,
 		InlineAlert,
 		EmptyState,
-		Skeleton
+		Skeleton,
+		PageHeader,
+		Tabs
 	} from '$lib/components/ui';
 
 	interface ColMeta {
@@ -196,6 +198,9 @@
 				  }))
 				: [];
 			tables = tableItems.map((t) => t.name);
+			if (!selected && visibleTables.length > 0) {
+				void selectTable(visibleTables[0].name);
+			}
 		} else {
 			tablesError = r.error?.message ?? 'Failed to load tables';
 		}
@@ -409,18 +414,22 @@
 </Modal>
 
 <div class="db-page">
-	<header class="db-hdr">
-		<h1 class="db-ttl">Database</h1>
-		<p class="db-sub">Inspect and manage system database tables and Redis.</p>
-	</header>
+	<PageHeader
+		title="Database"
+		subtitle="Inspect and manage system database tables and Redis."
+	/>
 
-	<div class="tabs">
-		<button class="tab" class:active={dbType === 'postgres'} onclick={() => (dbType = 'postgres')}>
-			PostgreSQL
-		</button>
-		<button class="tab" class:active={dbType === 'redis'} onclick={() => (dbType = 'redis')}>
-			Redis
-		</button>
+	<div class="db-main-tabs">
+		<Tabs
+			variant="pill"
+			tabs={[
+				{ id: 'postgres', label: 'PostgreSQL' },
+				{ id: 'redis', label: 'Redis' }
+			]}
+			value={dbType}
+			onChange={(id) => (dbType = id as DbType)}
+			ariaLabel="Database engine"
+		/>
 	</div>
 
 	{#if dbType === 'redis'}
@@ -549,13 +558,16 @@
 						</div>
 					</div>
 
-					<div class="tabs db-subtabs">
-						<button class="tab" class:active={activeTab === 'columns'} onclick={() => (activeTab = 'columns')}>
-							Columns
-						</button>
-						<button class="tab" class:active={activeTab === 'rows'} onclick={() => (activeTab = 'rows')}>
-							Rows
-						</button>
+					<div class="db-subtabs">
+						<Tabs
+							variant="pill"
+							tabs={[
+								{ id: 'columns', label: 'Columns' },
+								{ id: 'rows', label: 'Rows' }
+							]}
+							bind:value={activeTab}
+							ariaLabel="Table detail view"
+						/>
 					</div>
 
 					{#if activeTab === 'columns'}
@@ -629,25 +641,14 @@
 </div>
 
 <style>
-	.db-page { max-width: 1100px; margin: 0 auto; padding: 40px 36px; width: 100%; min-width: 0; }
-	.db-hdr { margin-bottom: 16px; }
-	.db-ttl { font-size: 20px; font-weight: 700; color: var(--text-primary); margin: 0 0 4px; letter-spacing: -0.02em; }
-	.db-sub { font-size: 12.5px; color: var(--text-muted); margin: 0; }
-
-	/* Tab-bar pattern — copied verbatim from the design-system memory's
-	   "Detail Panel Anatomy" section, reused for both the Postgres/Redis
-	   switcher and the Columns/Rows sub-tabs. */
-	.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); margin-bottom: 16px; overflow-x: auto; scrollbar-width: none; }
-	.tab { padding: 7px 12px; font-size: 12px; font-weight: 500; color: var(--text-muted); background: none; border: none; border-bottom: 2px solid transparent; cursor: pointer; margin-bottom: -1px; white-space: nowrap; font-family: var(--font-sans); }
-	.tab:hover { color: var(--text-primary); }
-	.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
-
+	.db-page { max-width: 1100px; margin: 0 auto; padding: 12px 8px 36px; width: 100%; min-width: 0; }
+	.db-main-tabs { margin-bottom: 16px; }
 	.db-subtabs { margin: 14px 0 12px; }
 
 	.db-redis-toolbar { display: flex; justify-content: flex-end; margin-bottom: 10px; }
 	.db-redis-skeleton { display: flex; flex-direction: column; gap: 8px; }
 
-	.db-shell { display: grid; grid-template-columns: 240px 1fr; gap: 16px; align-items: start; }
+	.db-shell { display: grid; grid-template-columns: 268px 1fr; gap: 16px; align-items: start; }
 
 	.clear-logs-body { display: flex; flex-direction: column; gap: 14px; }
 	.clear-logs-desc { font-size: 13px; color: var(--text-muted); margin: 0; line-height: 1.5; }
@@ -655,7 +656,7 @@
 
 	/* Table list */
 	.db-tlist { background: var(--bg-surface); border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; display: flex; flex-direction: column; max-height: 640px; }
-	.db-tlist-hdr { display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--bg-elevated); gap: 6px; }
+	.db-tlist-hdr { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 10px 14px; border-bottom: 1px solid var(--border); background: var(--bg-elevated); gap: 6px; }
 	.db-tlist-hdr-left { display: flex; align-items: center; gap: 6px; }
 	.db-tlist-title { font-size: 10.5px; font-weight: 700; color: var(--text-dim); }
 	.db-part-btn {
@@ -703,6 +704,5 @@
 		.db-shell { grid-template-columns: 1fr; }
 		.db-tlist { max-height: 260px; }
 		.clear-logs-custom-range { grid-template-columns: 1fr; }
-		.tabs { width: 100%; max-width: 100%; -webkit-overflow-scrolling: touch; }
 	}
 </style>

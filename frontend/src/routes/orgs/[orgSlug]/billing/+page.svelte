@@ -165,7 +165,7 @@
 	let prevNodeStatuses = $state(new Map<string, string>());
 
 	$effect(() => {
-		const current = billingStore.nodes;
+		const current = $billingStore.nodes;
 		const transitionalStates = ['provisioning', 'cloud_init_running', 'wireguard_joined'];
 
 		for (const node of current) {
@@ -516,8 +516,11 @@
 	.billing-page {
 		display: flex;
 		flex-direction: column;
-		gap: 20px;
-		padding: 28px 32px 40px;
+		gap: 22px;
+		padding: 28px 32px 48px;
+		max-width: 1120px;
+		margin: 0 auto;
+		width: 100%;
 		height: 100%;
 		overflow-y: auto;
 		box-sizing: border-box;
@@ -544,7 +547,8 @@
 	}
 	.plan-current :global(.ui-card) {
 		border-color: var(--accent);
-		box-shadow: 0 0 0 1px var(--accent) inset;
+		background: color-mix(in srgb, var(--md-sys-color-primary-container) 28%, var(--bg-surface));
+		box-shadow: 0 0 0 1px var(--accent) inset, var(--shadow-md);
 	}
 	.plan-body { display: flex; flex-direction: column; gap: 14px; height: 100%; }
 	.plan { display: flex; flex-direction: column; }

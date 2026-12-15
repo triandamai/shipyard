@@ -76,7 +76,7 @@
 
 <style>
 	.brand-logo-container {
-		border-radius: var(--radius-sm);
+		border-radius: 34%;
 		display: flex;
 		align-items: center;
 		justify-content: center;

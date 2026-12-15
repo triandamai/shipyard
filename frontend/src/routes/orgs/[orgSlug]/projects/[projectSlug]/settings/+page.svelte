@@ -379,7 +379,7 @@
 	}
 
 	.settings-page {
-		max-width: 720px;
+		max-width: 840px;
 		margin: 0 auto;
 		padding: 32px;
 		display: flex;

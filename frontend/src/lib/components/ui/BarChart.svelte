@@ -27,7 +27,7 @@
 	.ui-bar-chart {
 		display: flex;
 		align-items: flex-end;
-		gap: 3px;
+		gap: 4px;
 	}
 	.ui-bar-col {
 		flex: 1;
@@ -38,8 +38,8 @@
 	}
 	.ui-bar {
 		width: 100%;
-		border-radius: 2px 2px 0 0;
-		min-height: 2px;
-		transition: height var(--transition-normal);
+		border-radius: 6px 6px 2px 2px;
+		min-height: 3px;
+		transition: height var(--spring-spatial);
 	}
 </style>

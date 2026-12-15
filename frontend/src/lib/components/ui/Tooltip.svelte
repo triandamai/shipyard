@@ -21,16 +21,15 @@
 	}
 	.ui-tooltip {
 		position: absolute;
-		bottom: calc(100% + 6px);
+		bottom: calc(100% + 8px);
 		left: 50%;
 		transform: translateX(-50%);
-		background: var(--bg-elevated);
-		border: 1px solid var(--border);
-		color: var(--text-primary);
-		font-size: 11px;
+		background: var(--text-primary);
+		color: var(--bg-surface);
+		font-size: 11.5px;
 		font-weight: 500;
-		padding: 4px 9px;
-		border-radius: var(--radius-sm);
+		padding: 5px 11px;
+		border-radius: var(--radius-full);
 		white-space: nowrap;
 		pointer-events: none;
 		opacity: 0;

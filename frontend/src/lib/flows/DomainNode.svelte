@@ -151,15 +151,15 @@
 	.stack-layer {
 		position: absolute;
 		inset: 0;
-		border-radius: var(--radius-md);
-		background: color-mix(in srgb, var(--accent-green-muted) 35%, var(--bg-surface));
+		border-radius: var(--radius-lg);
+		background: color-mix(in srgb, var(--accent-green-muted) 45%, var(--bg-surface));
 		border: 1px solid var(--border);
 		box-shadow: var(--shadow-sm);
 		transition: border-color var(--transition-fast);
 		display: flex;
 		align-items: flex-end;
 		justify-content: center;
-		padding: 0 10px 4px;
+		padding: 0 10px 5px;
 	}
 
 	.domain-stack-peek {
@@ -200,20 +200,21 @@
 		z-index: 1;
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		padding: 10px 13px;
-		min-width: 190px;
-		max-width: 260px;
+		border-radius: var(--radius-lg);
+		padding: 13px 15px;
+		min-width: 206px;
+		max-width: 274px;
 		box-shadow: var(--shadow-sm);
 		cursor: pointer;
-		transition: all var(--transition-fast);
+		transition: all var(--spring-fast);
 		font-family: var(--font-sans);
 		user-select: none;
 	}
 
 	.domain-node:hover {
-		border-color: var(--border-hover);
+		border-color: var(--accent-green);
 		box-shadow: var(--shadow-md);
+		transform: translateY(-2px);
 	}
 
 	.domain-node.selected {
@@ -230,9 +231,9 @@
 	}
 
 	.node-icon {
-		width: 28px;
-		height: 28px;
-		border-radius: var(--radius-sm);
+		width: 32px;
+		height: 32px;
+		border-radius: 34%;
 		background: var(--accent-green-muted);
 		color: var(--accent-green);
 		display: flex;
@@ -269,10 +270,10 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 3px;
-		font-size: 9.5px;
+		font-size: 10px;
 		font-weight: 700;
-		padding: 2px 5px;
-		border-radius: var(--radius-sm);
+		padding: 2px 7px;
+		border-radius: var(--radius-full);
 		background: var(--accent-green-muted);
 		color: var(--accent-green-text);
 		border: 1px solid color-mix(in srgb, var(--accent-green) 25%, transparent);

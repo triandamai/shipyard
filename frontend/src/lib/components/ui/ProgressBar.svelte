@@ -16,15 +16,15 @@
 <style>
 	.ui-progress {
 		width: 100%;
-		height: 6px;
-		border-radius: 2px;
-		background: var(--border);
+		height: 8px;
+		border-radius: var(--radius-full);
+		background: var(--md-sys-color-surface-container-highest);
 		overflow: hidden;
 	}
 	.ui-progress-fill {
 		height: 100%;
-		border-radius: 2px;
-		transition: width var(--transition-normal);
+		border-radius: var(--radius-full);
+		transition: width var(--spring-spatial);
 	}
 	.ui-progress-fill--blue   { background: var(--accent); }
 	.ui-progress-fill--green  { background: var(--accent-green); }

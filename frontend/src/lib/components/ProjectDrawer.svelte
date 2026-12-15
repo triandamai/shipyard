@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { Plus, ChevronsUpDown, ArrowLeftRight, Package, Command, ShieldAlert } from '@lucide/svelte';
 	import { page } from '$app/state';
-	import { NavDrawer, Button } from '$lib/components/ui';
+	import { NavDrawer, Button, Avatar } from '$lib/components/ui';
 	import { projectStore } from '$lib/stores/project.store';
 	import { orgStore } from '$lib/stores/org.store';
 	import { uiStore } from '$lib/stores/ui.store';
@@ -48,12 +48,12 @@
 >
 	{#snippet header()}
 		<a href="/orgs" class="pd-org" title="Switch organization" onclick={closeOnMobile}>
-			<span class="pd-org-icon">{org ? org.name.charAt(0).toUpperCase() : 'O'}</span>
+			<Avatar initials={org ? org.name.charAt(0) : 'O'} size={34} />
 			<span class="pd-org-info">
 				<span class="pd-org-name" title={org?.name ?? 'Organization'}>{org?.name ?? 'Organization'}</span>
 				<span class="pd-org-slug">{org?.slug ?? ''}</span>
 			</span>
-			<ChevronsUpDown size={14} class="pd-org-chevron" />
+			<ChevronsUpDown size={15} class="pd-org-chevron" />
 		</a>
 	{/snippet}
 	{#snippet extra()}
@@ -104,8 +104,8 @@
 		</nav>
 	{/snippet}
 	{#snippet footer()}
-		<Button variant="secondary" size="sm" href="/orgs/{orgSlug}/projects" onclick={closeOnMobile}>
-			<Plus size={14} /> New Project
+		<Button variant="tonal" size="sm" href="/orgs/{orgSlug}/projects?new=1" onclick={closeOnMobile}>
+			<Plus size={15} /> New Project
 		</Button>
 	{/snippet}
 </NavDrawer>
@@ -117,30 +117,21 @@
 		gap: 10px;
 		min-width: 0;
 		max-width: 100%;
-		padding: 4px;
-		margin: -4px;
+		padding: 8px 10px;
 		border-radius: var(--radius-md);
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
 		text-decoration: none;
 		color: inherit;
-		transition: background var(--transition-fast);
+		transition: background var(--transition-fast), border-color var(--transition-fast);
 	}
-	.pd-org:hover { background: var(--bg-hover); }
+	.pd-org:hover {
+		background: var(--md-sys-color-surface-container);
+		border-color: var(--border-hover);
+	}
 	.pd-org:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-	.pd-org-icon {
-		width: 30px;
-		height: 30px;
-		border-radius: var(--radius-md);
-		background: var(--accent-muted);
-		color: var(--accent);
-		font-size: 13px;
-		font-weight: 700;
-		display: flex;
-		align-items: center;
-		justify-content: center;
-		flex-shrink: 0;
-	}
 	.pd-org-info { display: flex; flex-direction: column; min-width: 0; flex: 1; max-width: 100%; }
-	.pd-org-name { font-size: 13px; font-weight: 700; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.pd-org-name { font-size: 13.5px; font-weight: 700; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.pd-org-slug { font-size: 11px; color: var(--text-dim); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.pd-org :global(.pd-org-chevron) { color: var(--text-dim); flex-shrink: 0; }
 
@@ -150,17 +141,17 @@
 		.pd-mobile-nav {
 			display: flex;
 			flex-direction: column;
-			gap: 2px;
+			gap: 3px;
 		}
 		.pd-mobile-item {
 			display: flex;
 			align-items: center;
-			gap: 10px;
+			gap: 12px;
 			width: 100%;
-			min-height: 40px;
-			padding: 9px 10px;
+			min-height: 42px;
+			padding: 0 14px;
 			border: none;
-			border-radius: var(--radius-md);
+			border-radius: var(--radius-full);
 			background: transparent;
 			font-family: var(--font-sans);
 			font-size: 13.5px;
@@ -173,12 +164,15 @@
 		}
 		.pd-mobile-item:hover { background: var(--bg-hover); color: var(--text-primary); }
 		.pd-mobile-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-		.pd-mobile-item--active { background: var(--accent-muted); color: var(--accent); font-weight: 600; }
+		.pd-mobile-item--active {
+			background: var(--md-sys-color-secondary-container);
+			color: var(--md-sys-color-on-secondary-container);
+			font-weight: 700;
+		}
 		.pd-mobile-icon {
-			width: 16px;
+			width: 18px;
 			display: flex;
 			justify-content: center;
-			opacity: 0.85;
 			flex-shrink: 0;
 		}
 		.pd-mobile-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

@@ -507,35 +507,39 @@
 	}
 	.obs-search { flex: 1 1 240px; min-width: 200px; max-width: 420px; }
 	.obs-select { flex: 0 1 180px; min-width: 140px; }
-	.obs-select :global(.ui-select) { height: 34px; font-size: 12.5px; }
-	.obs-toolbar-end { display: flex; align-items: center; gap: 8px; margin-left: auto; }
+	.obs-select :global(.ui-select) { height: 38px; font-size: 13px; border-radius: var(--radius-full); }
+	.obs-toolbar-end { display: flex; align-items: center; gap: 10px; margin-left: auto; }
 
-	/* Segmented control: one surface, signal colour marks the selection. */
+	/* Segmented control: M3 Expressive pill container */
 	.obs-seg {
 		display: inline-flex;
-		background: var(--bg-surface);
-		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		padding: 2px;
+		background: var(--md-sys-color-surface-container);
+		border-radius: var(--radius-full);
+		padding: 3px;
 		gap: 2px;
 	}
 	.obs-seg-btn {
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		height: 28px;
-		padding: 0 10px;
+		height: 30px;
+		padding: 0 12px;
 		border: none;
-		border-radius: var(--radius-sm);
+		border-radius: var(--radius-full);
 		background: transparent;
-		color: var(--text-muted);
-		font: 500 12px var(--font-sans);
+		color: var(--text-secondary);
+		font: 500 12.5px var(--font-sans);
 		cursor: pointer;
-		transition: background var(--transition-fast), color var(--transition-fast);
+		transition: background var(--transition-fast), color var(--transition-fast), transform var(--spring-fast);
 	}
-	.obs-seg-btn:hover { color: var(--text-primary); background: var(--bg-hover); }
+	.obs-seg-btn:hover { color: var(--text-primary); background: var(--md-sys-color-surface-container-high); }
 	.obs-seg-btn--on,
-	.obs-seg-btn--on:hover { background: var(--accent-muted); color: var(--accent); font-weight: 600; }
+	.obs-seg-btn--on:hover {
+		background: var(--md-sys-color-secondary-container);
+		color: var(--md-sys-color-on-secondary-container);
+		font-weight: 700;
+		box-shadow: var(--shadow-sm);
+	}
 
 	/* Level glyphs: shape + label, never colour alone. */
 	.obs-glyph { width: 7px; height: 7px; flex-shrink: 0; }
@@ -554,13 +558,14 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
-		height: 30px;
-		padding: 0 6px 0 10px;
-		border: 1px solid var(--accent);
-		background: var(--accent-muted);
-		color: var(--accent);
-		border-radius: var(--radius-md);
+		height: 32px;
+		padding: 0 8px 0 12px;
+		border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+		background: var(--md-sys-color-primary-container);
+		color: var(--md-sys-color-on-primary-container);
+		border-radius: var(--radius-full);
 		font-size: 12px;
+		font-weight: 600;
 	}
 	.obs-trace-id { font-family: var(--font-mono); }
 	.obs-trace-chip button {
@@ -582,6 +587,7 @@
 		border: 1px solid var(--border);
 		border-radius: var(--radius-lg);
 		overflow: hidden;
+		box-shadow: var(--shadow-sm);
 	}
 	.obs-metrics { display: flex; border-right: 1px solid var(--border); }
 	.obs-metric {

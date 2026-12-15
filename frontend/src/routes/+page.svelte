@@ -4,6 +4,8 @@
 	import { api } from '$lib/api/client';
 	import { authStore } from '$lib/stores/auth.store';
 	import { get } from 'svelte/store';
+	import { Spinner } from '$lib/components/ui';
+	import { Anchor } from '@lucide/svelte';
 
 	onMount(async () => {
 		const res = await api.getSetupStatus();
@@ -28,34 +30,42 @@
 	});
 </script>
 
-<div
-	style="
+<div class="boot-wrap">
+	<div class="boot-card">
+		<div class="boot-logo"><Anchor size={24} strokeWidth={2.4} /></div>
+		<Spinner size={24} />
+		<span class="boot-label">Loading Shipyard…</span>
+	</div>
+</div>
+
+<style>
+	.boot-wrap {
 		display: flex;
 		align-items: center;
 		justify-content: center;
 		height: 100vh;
 		background: var(--bg-base);
-	"
->
-	<div style="display: flex; flex-direction: column; align-items: center; gap: 12px;">
-		<div
-			style="
-				width: 32px;
-				height: 32px;
-				border: 2px solid var(--border);
-				border-top-color: var(--accent);
-				border-radius: 50%;
-				animation: spin 0.7s linear infinite;
-			"
-		></div>
-		<span style="color: var(--text-muted); font-size: 13px;">Loading…</span>
-	</div>
-</div>
-
-<style>
-	@keyframes spin {
-		to {
-			transform: rotate(360deg);
-		}
+	}
+	.boot-card {
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 14px;
+	}
+	.boot-logo {
+		width: 52px;
+		height: 52px;
+		border-radius: var(--radius-lg);
+		background: var(--accent);
+		color: var(--accent-fg);
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		box-shadow: var(--shadow-md);
+	}
+	.boot-label {
+		color: var(--text-muted);
+		font-size: 13.5px;
+		font-weight: 500;
 	}
 </style>

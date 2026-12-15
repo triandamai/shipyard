@@ -1,9 +1,9 @@
 <script lang="ts">
 	import { SvelteFlow, Controls, Background, MiniMap, Panel, SelectionMode, type NodeTypes, type Node } from '@xyflow/svelte';
 	import '@xyflow/svelte/dist/style.css';
-	import { Plus, ChevronDown, RefreshCw, Settings2, ShieldOff, MousePointerSquareDashed, Hand, Workflow } from '@lucide/svelte';
+	import { Plus, ChevronDown, RefreshCw, Settings2, ShieldOff, MousePointerSquareDashed, Hand, Workflow, Sparkles, Moon } from '@lucide/svelte';
 	import { goto } from '$app/navigation';
-	import { Button, Badge, Spinner, EmptyState, Dropdown, InlineAlert } from '$lib/components/ui';
+	import { Button, Badge, Spinner, EmptyState, Dropdown, InlineAlert, SegmentedButtons } from '$lib/components/ui';
 
 	import { page } from '$app/state';
 	import { api } from '$lib/api/client';
@@ -589,9 +589,9 @@
 	<div class="canvas-appbar">
 		<nav class="appbar-breadcrumb" aria-label="Breadcrumb">
 			<a
-				href="/orgs"
+				href="/orgs/{orgSlug}"
 				class="breadcrumb-org-link"
-				title="View all organizations"
+				title="Back to {activeOrgName} overview"
 			>
 				{activeOrgName}
 			</a>
@@ -632,7 +632,7 @@
 			title="Reload topology"
 			aria-label="Reload topology"
 		>
-			<RefreshCw size={14} />
+			<RefreshCw size={15} />
 		</Button>
 
 		{#if canEditProject}
@@ -643,40 +643,35 @@
 				title="Auto-align canvas nodes neatly"
 				aria-label="Auto-align canvas nodes"
 			>
-				<Workflow size={14} />
+				<Workflow size={15} />
 			</Button>
 
-			<div class="appbar-divider"></div>
-
-			<Button
-				variant={interactionMode === 'select' ? 'secondary' : 'ghost'}
-				size="icon"
-				onclick={() => interactionMode = (interactionMode === 'pan' ? 'select' : 'pan')}
-				title={interactionMode === 'select' ? 'Switch to Pan mode' : 'Switch to Select mode (draw marquee box to move multiple nodes)'}
-				aria-label="Toggle selection mode"
-			>
-				{#if interactionMode === 'select'}
-					<MousePointerSquareDashed size={14} />
-				{:else}
-					<Hand size={14} />
-				{/if}
-			</Button>
-
-			<div class="appbar-divider"></div>
+			<div class="appbar-mode-wrap">
+				<SegmentedButtons
+					size="sm"
+					ariaLabel="Canvas interaction mode"
+					value={interactionMode}
+					onChange={(id) => (interactionMode = id as 'pan' | 'select')}
+					options={[
+						{ id: 'pan', label: 'Pan', icon: Hand },
+						{ id: 'select', label: 'Select', icon: MousePointerSquareDashed }
+					]}
+				/>
+			</div>
 
 			<Button size="sm" onclick={openAddResource}>
-				<Plus size={13} />
+				<Plus size={14} />
 				Add Resource
 			</Button>
 
 			<Button
-				variant="ghost"
+				variant="tonal"
 				size="icon"
 				onclick={() => goto(`/orgs/${orgSlug}/projects/${projectSlug}/settings`)}
 				title="Project settings"
 				aria-label="Project settings"
 			>
-				<Settings2 size={14} />
+				<Settings2 size={15} />
 			</Button>
 		{/if}
 	</div>
@@ -685,11 +680,11 @@
 		<div class="dormant-banner" role="status">
 			<InlineAlert tone="info">
 				<div class="dormant-row">
-					<span>
+					<span class="dormant-msg">
 						{#if wakeInFlight}
-							◔ Waking…
+							<Sparkles size={14} /> Waking environment…
 						{:else}
-							☾ This environment is sleeping.{#if projectInfo?.dormant_after_days} It had no visitors for {projectInfo.dormant_after_days} days.{/if}
+							<Moon size={14} /> This environment is sleeping.{#if projectInfo?.dormant_after_days} It had no visitors for {projectInfo.dormant_after_days} days.{/if}
 						{/if}
 					</span>
 					{#if !wakeInFlight}
@@ -764,8 +759,9 @@
 </div>
 
 <style>
-	.dormant-banner { padding: 8px 12px; }
+	.dormant-banner { padding: 10px 16px; }
 	.dormant-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+	.dormant-msg { display: inline-flex; align-items: center; gap: 8px; }
 	.canvas-container {
 		width: 100%;
 		height: 100vh;
@@ -852,19 +848,23 @@
 	}
 
 	.canvas-wrapper :global(.svelte-flow__minimap) {
-		border-radius: var(--radius-md);
+		border-radius: var(--radius-lg);
+		box-shadow: var(--shadow-md);
+		overflow: hidden;
 	}
 
 	@media (max-width: 640px) {
 		.canvas-wrapper :global(.svelte-flow__minimap) {
 			display: none;
 		}
+		.appbar-mode-wrap { display: none; }
 	}
 
 	.canvas-wrapper :global(.svelte-flow__controls) {
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
+		border-radius: var(--radius-lg);
+		box-shadow: var(--shadow-md);
 		overflow: hidden;
 	}
 
@@ -883,13 +883,6 @@
 		border-bottom: none;
 	}
 
-	.appbar-divider {
-		width: 1px;
-		height: 18px;
-		background: var(--border);
-		flex-shrink: 0;
-	}
-
 	.canvas-loading,
 	.canvas-error {
 		display: flex;
@@ -904,14 +897,14 @@
 
 	/* ── Canvas app bar ── */
 	.canvas-appbar {
-		height: 50px;
+		height: 58px;
 		flex-shrink: 0;
 		display: flex;
 		align-items: center;
-		gap: 6px;
+		gap: 8px;
 		background: var(--bg-surface);
 		border-bottom: 1px solid var(--border);
-		padding: 0 16px;
+		padding: 0 18px;
 		box-shadow: var(--shadow-sm);
 	}
 
@@ -925,14 +918,14 @@
 		display: inline-flex;
 		align-items: center;
 		font-family: var(--font-sans);
-		font-size: 13px;
+		font-size: 13.5px;
 		font-weight: 600;
 		color: var(--text-secondary);
-		padding: 5px 8px;
-		border-radius: var(--radius-md);
+		padding: 6px 12px;
+		border-radius: var(--radius-full);
 		text-decoration: none;
 		transition: color var(--transition-fast), background var(--transition-fast);
-		max-width: 140px;
+		max-width: 160px;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
@@ -940,7 +933,7 @@
 
 	.breadcrumb-org-link:hover {
 		color: var(--text-primary);
-		background: var(--bg-hover);
+		background: var(--md-sys-color-surface-container);
 	}
 
 	.breadcrumb-separator {
@@ -954,21 +947,22 @@
 	.project-btn {
 		display: flex;
 		align-items: center;
-		gap: 6px;
-		padding: 5px 10px;
-		background: var(--bg-elevated);
-		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		font-size: 13px;
-		font-weight: 600;
-		color: var(--text-primary);
-		transition: background var(--transition-fast), border-color var(--transition-fast);
+		gap: 7px;
+		padding: 6px 14px;
+		background: var(--md-sys-color-secondary-container);
+		border: 1px solid transparent;
+		border-radius: var(--radius-full);
+		font-size: 13.5px;
+		font-weight: 700;
+		color: var(--md-sys-color-on-secondary-container);
+		transition: background var(--transition-fast), transform var(--spring-fast);
 	}
 
 	.project-btn:hover {
-		background: var(--bg-hover);
-		border-color: var(--border-hover);
+		background: color-mix(in srgb, var(--md-sys-color-secondary-container) 82%, var(--accent) 18%);
 	}
+
+	.appbar-mode-wrap { display: inline-flex; align-items: center; margin: 0 4px; }
 
 	.project-name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

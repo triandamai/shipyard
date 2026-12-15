@@ -18,19 +18,19 @@
 
 <style>
 	.add-resource-node {
-		background: transparent;
-		border: 2px dashed var(--border);
-		border-radius: var(--radius-lg);
-		padding: 16px 20px;
+		background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
+		border: 2px dashed var(--border-control);
+		border-radius: var(--radius-xl);
+		padding: 20px 26px;
 		display: flex;
 		flex-direction: column;
 		align-items: center;
 		justify-content: center;
-		gap: 8px;
-		min-width: 140px;
-		min-height: 80px;
+		gap: 10px;
+		min-width: 170px;
+		min-height: 96px;
 		cursor: pointer;
-		transition: all var(--transition-fast);
+		transition: all var(--spring-fast);
 		font-family: var(--font-sans);
 		color: var(--text-secondary);
 	}
@@ -38,7 +38,8 @@
 	.add-resource-node:hover {
 		border-color: var(--accent);
 		color: var(--accent);
-		background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
+		transform: translateY(-2px);
+		background: color-mix(in srgb, var(--md-sys-color-primary-container) 35%, var(--bg-surface));
 	}
 
 	.add-resource-node.selected {
@@ -47,16 +48,16 @@
 	}
 
 	.node-icon {
-		width: 32px;
-		height: 32px;
-		border-radius: 50%;
-		background: color-mix(in srgb, var(--accent) 10%, var(--bg-elevated));
-		color: var(--accent);
+		width: 40px;
+		height: 40px;
+		border-radius: 34%;
+		background: var(--md-sys-color-primary-container);
+		color: var(--md-sys-color-on-primary-container);
 		display: flex;
 		align-items: center;
 		justify-content: center;
 		flex-shrink: 0;
-		transition: all var(--transition-fast);
+		transition: all var(--spring-fast);
 	}
 	
 	.add-resource-node:hover .node-icon {

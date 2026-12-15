@@ -47,16 +47,16 @@
 	<span class="ui-pagination-range">{rangeStart}–{rangeEnd} of {total}</span>
 	<div class="ui-pagination-nav">
 		<Button variant="ghost" size="icon" disabled={page === 0} onclick={() => onPageChange(0)} aria-label="First page">
-			<ChevronsLeft size={15} />
+			<ChevronsLeft size={16} />
 		</Button>
 		<Button variant="ghost" size="icon" disabled={page === 0} onclick={() => onPageChange(page - 1)} aria-label="Previous page">
-			<ChevronLeft size={15} />
+			<ChevronLeft size={16} />
 		</Button>
 		<Button variant="ghost" size="icon" disabled={page >= lastPage} onclick={() => onPageChange(page + 1)} aria-label="Next page">
-			<ChevronRight size={15} />
+			<ChevronRight size={16} />
 		</Button>
 		<Button variant="ghost" size="icon" disabled={page >= lastPage} onclick={() => onPageChange(lastPage)} aria-label="Last page">
-			<ChevronsRight size={15} />
+			<ChevronsRight size={16} />
 		</Button>
 	</div>
 </div>
@@ -68,14 +68,16 @@
 		flex-wrap: wrap;
 		gap: 8px 20px;
 		padding: 10px 4px;
-		font-size: 12px;
+		font-size: 12.5px;
 		color: var(--text-muted);
 	}
 	.ui-pagination-size { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 	.ui-pagination-size-label { white-space: nowrap; }
-	.ui-pagination-size :global(select) { width: 68px; height: 30px; }
-	.ui-pagination-range { font-variant-numeric: tabular-nums; white-space: nowrap; }
+	.ui-pagination-size :global(.ui-select-wrap) { width: 76px; }
+	.ui-pagination-size :global(select) { width: 76px; height: 32px; border-radius: var(--radius-full); padding: 0 28px 0 12px; font-size: 12.5px; }
+	.ui-pagination-range { font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 500; }
 	.ui-pagination-nav { display: flex; gap: 2px; flex-shrink: 0; }
+	.ui-pagination-nav :global(.ui-btn--icon) { width: 34px; height: 34px; }
 	@media (max-width: 639px) {
 		.ui-pagination-nav { margin-left: auto; }
 	}
