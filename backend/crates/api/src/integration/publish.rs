@@ -2565,6 +2565,7 @@ mod multi_env_tests {
                 data_dir.join("registry").to_str().unwrap(),
             )),
             node_metrics: crate::node_metrics::new_store(),
+            maintenance_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 

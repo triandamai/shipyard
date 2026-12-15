@@ -47,6 +47,9 @@ pub enum AppError {
 
     #[error("Rate limit exceeded: {0}")]
     RateLimit(String),
+
+    #[error("Maintenance mode active: {0}")]
+    Maintenance(String),
 }
 
 /// Convenience type alias.
@@ -68,7 +71,7 @@ impl AppError {
             AppError::Forbidden(_) => 403,
             AppError::BadRequest(_) | AppError::Validation(_) => 400,
             AppError::Conflict(_) => 409,
-            AppError::NotInitialized => 503,
+            AppError::NotInitialized | AppError::Maintenance(_) => 503,
             AppError::RateLimit(_) => 429,
             _ => 500,
         }
@@ -92,6 +95,7 @@ impl AppError {
             AppError::Validation(_) => "VALIDATION_ERROR",
             AppError::NotInitialized => "NOT_INITIALIZED",
             AppError::RateLimit(_) => "RATE_LIMITED",
+            AppError::Maintenance(_) => "MAINTENANCE_MODE",
         }
     }
 

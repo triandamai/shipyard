@@ -14,5 +14,7 @@ tracing = { workspace = true }
 config = { workspace = true }
 dotenvy = { workspace = true }
 aes-gcm = { workspace = true }
+argon2 = { workspace = true }
+sha2 = { workspace = true }
 hex = { workspace = true }
 base64 = "0.22"

@@ -1089,6 +1089,7 @@ mod tests {
             swarm_sync_trigger,
             registry_storage,
             node_metrics: crate::node_metrics::new_store(),
+            maintenance_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
 
         // Full application router configuration as in main.rs and routes.rs

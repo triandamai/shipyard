@@ -13,7 +13,13 @@
 #    Non-interactive (CI / automation):
 #      sudo bash worker-setup.sh \
 #        --token  SWMTKN-1-abc...xyz \
-#        --manager 192.168.1.10:2377
+#        --manager 192.168.1.10:2377 \
+#        [--advertise-addr 192.168.1.11]
+#
+#  Required firewall ports between manager & worker nodes:
+#    - 2377/tcp          Swarm cluster management
+#    - 7946/tcp & udp    Container network discovery (gossip)
+#    - 4789/udp          Overlay network traffic (VXLAN)
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
@@ -65,13 +71,18 @@ yn() {
 # ── Argument parsing ──────────────────────────────────────────────────────────
 SWARM_TOKEN=""
 MANAGER_ADDR=""
+ADVERTISE_ADDR=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --token)   SWARM_TOKEN="$2"; shift 2 ;;
-        --manager) MANAGER_ADDR="$2"; shift 2 ;;
+        --token)          SWARM_TOKEN="$2"; shift 2 ;;
+        --manager)        MANAGER_ADDR="$2"; shift 2 ;;
+        --advertise-addr) ADVERTISE_ADDR="$2"; shift 2 ;;
         --help|-h)
-            echo "Usage: $0 [--token SWMTKN-...] [--manager HOST:2377]"
+            echo "Usage: $0 [--token SWMTKN-...] [--manager HOST:2377] [--advertise-addr IP]"
+            echo ""
+            echo "Required firewall ports between Swarm nodes:"
+            echo "  2377/tcp (management), 7946/tcp+udp (gossip), 4789/udp (overlay VXLAN)"
             exit 0 ;;
         *) err "Unknown argument: $1" ;;
     esac
@@ -82,6 +93,7 @@ echo ""
 echo -e "${BOLD}  ┌──────────────────────────────────────────────────┐${RESET}"
 echo -e "${BOLD}  │  ⚓  Shipyard — Worker Node Setup                 │${RESET}"
 echo -e "${BOLD}  └──────────────────────────────────────────────────┘${RESET}"
+dim "Swarm ports required between nodes: 2377/tcp, 7946/tcp+udp, 4789/udp"
 echo ""
 dim "This script installs Docker, configures registry credentials,"
 dim "and joins this machine to your Shipyard swarm as a worker node."
@@ -207,13 +219,24 @@ if [[ "$SWARM_STATE" == "active" ]]; then
     ok "Left previous swarm"
 fi
 
+if [[ -z "$ADVERTISE_ADDR" && -t 0 ]]; then
+    ask "Advertise IP for this worker (optional; press Enter for auto-detect):" ADVERTISE_ADDR ""
+fi
+
+JOIN_ARGS=(--token "$SWARM_TOKEN")
+if [[ -n "$ADVERTISE_ADDR" ]]; then
+    JOIN_ARGS+=(--advertise-addr "$ADVERTISE_ADDR")
+    info "Using --advertise-addr ${ADVERTISE_ADDR}"
+fi
+
 info "Connecting to manager at ${MANAGER_ADDR}..."
-if docker swarm join --token "$SWARM_TOKEN" "$MANAGER_ADDR"; then
+if docker swarm join "${JOIN_ARGS[@]}" "$MANAGER_ADDR"; then
     ok "Joined swarm successfully"
 else
     err "Failed to join swarm. Check that:
       • The manager address is reachable from this node
-      • Port 2377 (TCP) is open on the manager
+      • Ports 2377/tcp (management), 7946/tcp+udp (gossip), 4789/udp (overlay VXLAN) are open between nodes
+      • Multi-homed or IPv6 VPS hosts specify --advertise-addr <public-or-private-IP>
       • The join token is correct and has not expired"
 fi
 
