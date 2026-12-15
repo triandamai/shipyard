@@ -7,6 +7,7 @@ pub mod auth;
 pub mod router;
 pub mod push;
 pub mod deploy_hook;
+pub mod gc;
 
 use std::sync::Arc;
 use storage::StorageBackend;

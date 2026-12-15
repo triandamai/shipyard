@@ -15,7 +15,6 @@ use shipyard_common::types::ApiResponse;
 use shipyard_docker_worker::orphans::{
     cleanup_unused_registry_artifacts, delete_orphan, get_cleanup_settings, list_orphans,
     save_cleanup_settings, scan_and_reconcile_orphans, CleanupSettings, OrphanResource,
-    RegistryCleanupReport,
 };
 
 pub fn routes() -> Router<AppState> {
@@ -137,13 +136,30 @@ async fn update_settings(
 async fn trigger_registry_cleanup(
     auth: AuthUser,
     State(state): State<AppState>,
-) -> Result<Json<ApiResponse<RegistryCleanupReport>>, ApiAppError> {
+) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     require_admin_access(&state.db, auth.user_id, "shipyard:admin:infra:manage").await?;
     let settings = get_cleanup_settings(&state.db).await;
     let report = cleanup_unused_registry_artifacts(&state.db, settings.registry_unused_retention_days)
         .await
         .map_err(ApiAppError)?;
-    Ok(Json(ApiResponse::ok(report)))
+
+    // Sweep all unreferenced manifests and backing storage blobs (S3/local),
+    // including blobs orphaned by earlier deletions.
+    let gc = shipyard_registry::gc::gc_all_unreferenced(
+        &state.db,
+        state.registry_storage.as_ref(),
+        10,
+    )
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    Ok(Json(ApiResponse::ok(serde_json::json!({
+        "unused_artifacts_deleted": report.deleted_artifacts,
+        "manifests_deleted": gc.manifests_deleted,
+        "blobs_deleted": gc.blobs_deleted,
+        "freed_blob_bytes": gc.bytes_reclaimed,
+        "storage_errors": gc.storage_errors,
+    }))))
 }
 
 /// DELETE /admin/orphans/:id

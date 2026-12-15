@@ -189,7 +189,7 @@
 				deleteError = res.error.message;
 			} else {
 				const d = res.data;
-				cleanupSuccessMsg = `Cleanup completed: ${d?.unused_artifacts_deleted ?? 0} unused artifacts deleted, ${fmtBytes(d?.freed_blob_bytes ?? 0)} storage reclaimed.`;
+				cleanupSuccessMsg = `Cleanup completed: ${d?.unused_artifacts_deleted ?? 0} unused artifacts deleted, ${d?.blobs_deleted ?? 0} blobs purged from storage (${fmtBytes(d?.freed_blob_bytes ?? 0)} reclaimed).`;
 				await load();
 			}
 		} catch (e: any) {

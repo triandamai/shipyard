@@ -387,6 +387,25 @@ pub fn is_safe_to_delete(path_str: &str, data_dir: &str) -> bool {
         return false;
     }
 
+    // Never allow deleting core Shipyard installation files/dirs directly under /opt/shipyard or /shipyard
+    // (or the parent of data_dir if distinct).
+    if let (Some(parent), Some(file_name)) = (candidate.parent(), candidate.file_name()) {
+        let parent_str = parent.to_string_lossy();
+        let parent_trimmed = parent_str.trim_end_matches('/');
+        let data_parent = Path::new(trimmed_data)
+            .parent()
+            .map(|p| p.to_string_lossy().trim_end_matches('/').to_string());
+        let is_install_root = parent_trimmed == "/opt/shipyard"
+            || parent_trimmed == "/shipyard"
+            || data_parent.as_deref() == Some(parent_trimmed);
+        if is_install_root {
+            let name = file_name.to_string_lossy();
+            if is_protected_root_file(&name) || PROTECTED_ROOT_DIRS.contains(&name.as_ref()) {
+                return false;
+            }
+        }
+    }
+
     // Must be a descendant of data_dir or /shipyard or /opt/shipyard
     let allowed_prefixes = [
         trimmed_data,
@@ -399,6 +418,34 @@ pub fn is_safe_to_delete(path_str: &str, data_dir: &str) -> bool {
             && (trimmed_candidate.starts_with(&format!("{prefix}/"))
                 || trimmed_candidate.starts_with(&format!("{prefix}\\")))
     })
+}
+
+const PROTECTED_ROOT_FILES: &[&str] = &[
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+    ".env",
+    ".env.bak",
+    "rmqtt.toml",
+    "rmqtt-auth-http.toml",
+    "update.sh",
+    "patch.sh",
+    "install.sh",
+    "backup.sh",
+    "worker-setup.sh",
+];
+
+const PROTECTED_ROOT_DIRS: &[&str] = &[
+    "data", "traefik", "backups", "ssl", "certs", "config", "logs",
+];
+
+fn is_protected_root_file(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    PROTECTED_ROOT_FILES.contains(&lower.as_str())
+        || (lower.starts_with("docker-compose")
+            && (lower.ends_with(".yml") || lower.ends_with(".yaml")))
+        || lower.ends_with(".env")
 }
 
 /// Scans the filesystem under `data_dir` (and base `/shipyard` if present)
@@ -1195,6 +1242,12 @@ async fn check_shipyard_root_directories(
                     details: Some("Directory directly under shipyard installation root".to_string()),
                 });
             } else {
+                // Never flag core Shipyard installation files (docker-compose.yml,
+                // rmqtt.toml, update.sh, .env, etc.) as loose orphans.
+                if is_protected_root_file(&name) {
+                    continue;
+                }
+
                 // Loose file under shipyard root
                 let path_str = entry_path.to_string_lossy().to_string();
                 if orphans.iter().any(|o| o.path == path_str) {
@@ -1744,6 +1797,13 @@ mod tests {
         assert!(!is_safe_to_delete("/opt/shipyard", data_dir));
         assert!(!is_safe_to_delete("/opt/shipyard/data", data_dir));
         assert!(!is_safe_to_delete("/opt/shipyard/data/", data_dir));
+        assert!(!is_safe_to_delete("/opt/shipyard/docker-compose.yml", data_dir));
+        assert!(!is_safe_to_delete("/opt/shipyard/.env", data_dir));
+        assert!(!is_safe_to_delete("/opt/shipyard/rmqtt.toml", data_dir));
+        assert!(!is_safe_to_delete("/opt/shipyard/rmqtt-auth-http.toml", data_dir));
+        assert!(!is_safe_to_delete("/opt/shipyard/update.sh", data_dir));
+        assert!(!is_safe_to_delete("/opt/shipyard/traefik", data_dir));
+        assert!(!is_safe_to_delete("/opt/shipyard/certs", data_dir));
         assert!(!is_safe_to_delete("/shipyard", data_dir));
 
         // Relative and traversal

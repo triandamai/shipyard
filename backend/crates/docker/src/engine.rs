@@ -1469,28 +1469,51 @@ impl DockerEngine for BollardDockerEngine {
     ) -> AppResult<DockerBuildOutput> {
         // Shell out to `docker build` so .dockerignore and all BuildKit
         // features are handled by the Docker CLI transparently.
+        // Retry bounded times on transient registry/network transport errors
+        // (e.g. Docker Hub TLS handshake timeouts); cached layers make retries cheap.
+        const MAX_ATTEMPTS: usize = 3;
+        const RETRY_BACKOFF_SECS: [u64; 2] = [2, 5];
+
         let dockerfile_abs = format!("{context_path}/{dockerfile}");
-        let output = tokio::process::Command::new("docker")
-            .args([
-                "build",
-                "-t", tag,
-                "-f", &dockerfile_abs,
-                context_path,
-            ])
-            .output()
-            .await
-            .map_err(|e| AppError::Docker(format!("Failed to spawn docker build: {e}")))?;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let output = tokio::process::Command::new("docker")
+                .args([
+                    "build",
+                    "-t", tag,
+                    "-f", &dockerfile_abs,
+                    context_path,
+                ])
+                .output()
+                .await
+                .map_err(|e| AppError::Docker(format!("Failed to spawn docker build: {e}")))?;
 
-        // docker build writes progress to stderr; stdout gets the image digest.
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let lines: Vec<String> = stderr
-            .lines()
-            .chain(stdout.lines())
-            .map(strip_ansi_escapes)
-            .collect();
+            // docker build writes progress to stderr; stdout gets the image digest.
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let lines: Vec<String> = stderr
+                .lines()
+                .chain(stdout.lines())
+                .map(strip_ansi_escapes)
+                .collect();
 
-        if !output.status.success() {
+            if output.status.success() {
+                tracing::info!(%tag, attempt, "docker build completed ({} output lines)", lines.len());
+                return Ok(DockerBuildOutput { lines, error: None });
+            }
+
+            if attempt < MAX_ATTEMPTS && is_transient_build_failure(&lines) {
+                let delay_secs = RETRY_BACKOFF_SECS[attempt - 1];
+                tracing::warn!(
+                    %tag,
+                    attempt,
+                    max_attempts = MAX_ATTEMPTS,
+                    delay_secs,
+                    "docker build failed with transient registry/network error; retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                continue;
+            }
+
             let stderr_str = stderr.trim();
             let stdout_str = stdout.trim();
             tracing::error!("docker build failed. Stderr: {}\nStdout: {}", stderr_str, stdout_str);
@@ -1502,8 +1525,7 @@ impl DockerEngine for BollardDockerEngine {
             });
         }
 
-        tracing::info!(%tag, "docker build completed ({} output lines)", lines.len());
-        Ok(DockerBuildOutput { lines, error: None })
+        unreachable!("MAX_ATTEMPTS >= 1 always returns inside the loop")
     }
 
     async fn tag_image(
@@ -2601,12 +2623,36 @@ pub fn strip_ansi_escapes(s: &str) -> String {
     out
 }
 
+/// Returns `true` when `docker build` failed due to a transient registry or
+/// network transport error (such as a TLS handshake timeout pulling a base
+/// image from Docker Hub) that is safe to retry.
+pub fn is_transient_build_failure(lines: &[String]) -> bool {
+    const TRANSIENT_PATTERNS: &[&str] = &[
+        "tls handshake timeout",
+        "httpreadseeker: failed open",
+        "net/http: request canceled",
+        "client.timeout exceeded",
+        "i/o timeout",
+        "connection reset by peer",
+        "temporary failure in name resolution",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+    ];
+
+    lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        TRANSIENT_PATTERNS.iter().any(|pat| lower.contains(pat))
+    })
+}
+
 /// Build a concise, actionable failure summary from `docker build` output lines.
 ///
 /// Filters out ANSI codes, npm update-notifier banners (`npm notice`), npm
-/// debug log path trailers, and divider lines so the actual error (such as
-/// `npm error code EBADPLATFORM` + package name + wanted/actual platform) is
-/// preserved rather than pushed out of the tail window.
+/// debug log path trailers, legacy builder deprecation boilerplate, and divider
+/// lines so the actual error (such as `npm error code EBADPLATFORM` + package
+/// name + wanted/actual platform) is preserved rather than pushed out of the
+/// tail window.
 pub fn summarize_build_failure(lines: &[String]) -> String {
     let is_noise = |t: &str| -> bool {
         if t.is_empty() || t.contains("See 'docker") {
@@ -2616,7 +2662,7 @@ pub fn summarize_build_failure(lines: &[String]) -> String {
         if t.chars().all(|c| c == '-' || c == '=') {
             return true;
         }
-        // Strip optional BuildKit step prefix like "#8 1.234 " before checking npm boilerplate
+        // Strip optional BuildKit step prefix like "#8 1.234 " before checking boilerplate
         let body = if t.starts_with('#') {
             let mut parts = t.splitn(3, ' ');
             let _step = parts.next();
@@ -2629,6 +2675,9 @@ pub fn summarize_build_failure(lines: &[String]) -> String {
             || body.starts_with("npm notice ")
             || body.starts_with("npm error A complete log of this run can be found in:")
             || body.starts_with("npm ERR! A complete log of this run can be found in:")
+            || body.starts_with("DEPRECATED: The legacy builder is deprecated")
+            || body.starts_with("Install the buildx component to build images with BuildKit:")
+            || body == "https://docs.docker.com/go/buildx/"
     };
 
     let filtered: Vec<String> = lines
@@ -2721,6 +2770,39 @@ mod exec_oneshot_tests {
         assert!(!summary.contains("npm notice"), "summary={summary}");
         assert!(!summary.contains("A complete log of this run"), "summary={summary}");
         assert!(!summary.contains("\x1b["), "summary={summary}");
+    }
+
+    #[test]
+    fn summarize_build_failure_drops_legacy_builder_deprecation_banner() {
+        let lines: Vec<String> = vec![
+            "DEPRECATED: The legacy builder is deprecated and will be removed in a future release.",
+            "            Install the buildx component to build images with BuildKit:",
+            "            https://docs.docker.com/go/buildx/",
+            "failed to copy: httpReadSeeker: failed open: failed to do request: Get \"https://registry-1.docker.io/v2/library/node/manifests/sha256:abc\": net/http: TLS handshake timeout",
+            "Step 1/14 : FROM node:22-alpine AS build",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let summary = summarize_build_failure(&lines);
+        assert!(!summary.contains("DEPRECATED: The legacy builder"), "summary={summary}");
+        assert!(!summary.contains("docs.docker.com/go/buildx"), "summary={summary}");
+        assert!(summary.contains("TLS handshake timeout"), "summary={summary}");
+    }
+
+    #[test]
+    fn is_transient_build_failure_matches_registry_network_errors_only() {
+        let tls_timeout = vec![
+            "failed to copy: httpReadSeeker: failed open: failed to do request: Get \"https://registry-1.docker.io/v2/library/node/manifests/sha256:abc\": net/http: TLS handshake timeout".to_string(),
+        ];
+        assert!(is_transient_build_failure(&tls_timeout));
+
+        let syntax_error = vec![
+            "error TS2322: Type 'string' is not assignable to type 'number'.".to_string(),
+            "The command '/bin/sh -c npm run build' returned a non-zero code: 2".to_string(),
+        ];
+        assert!(!is_transient_build_failure(&syntax_error));
     }
 }
 

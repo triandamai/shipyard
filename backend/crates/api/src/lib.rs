@@ -54,6 +54,7 @@ pub mod static_deployments;
 pub mod transfers;
 pub mod download;
 pub mod node_metrics;
+pub mod telemetry;
 
 /// Short-lived OAuth state entries keyed by state UUID → (provider, org_id, created_at).
 /// `org_id` is passed through the flow so the callback redirect lands on the right org settings page.
