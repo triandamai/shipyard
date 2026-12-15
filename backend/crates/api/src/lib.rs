@@ -78,6 +78,8 @@ pub struct AppState {
     pub registry_storage: Arc<dyn StorageBackend>,
     /// Live host metrics snapshots reported by `shipyard metrics-agent` across all Swarm nodes.
     pub node_metrics: node_metrics::NodeMetricsStore,
+    /// When true, Shipyard rejects mutating API & integration requests (503 MAINTENANCE_MODE) during migration.
+    pub maintenance_mode: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Allow registry route handlers typed `State<RegistryState>` to be used inside

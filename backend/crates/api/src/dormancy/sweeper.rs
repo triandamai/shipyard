@@ -101,6 +101,9 @@ pub async fn select_idle_envs(db: &PgPool, now: DateTime<Utc>) -> AppResult<Vec<
 /// One sweep: reconciles leftover dormancy state, then puts every environment idle past its limit to sleep, one at a
 /// time. A failure on one environment is logged and doesn't stop the others.
 pub async fn sweep_once(state: &AppState) -> AppResult<()> {
+    if state.maintenance_mode.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
     // Repairs don't depend on visit data, so they run even without a heartbeat.
     super::reconcile::reconcile_dormancy(state, false).await;
     let now = Utc::now();

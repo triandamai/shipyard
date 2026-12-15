@@ -196,7 +196,7 @@ pub async fn sync_traefik_dynamic_config(
 ///
 /// Called whenever domains are added or removed so nginx knows which hostnames to
 /// accept for this site without waiting for the next deployment.
-async fn sync_static_nginx_conf(db: &sqlx::PgPool, service_id: Uuid, data_dir: &str) {
+pub async fn sync_static_nginx_conf(db: &sqlx::PgPool, service_id: Uuid, data_dir: &str) {
     // Only applies to static services
     let svc_type: Option<String> = sqlx::query_scalar("SELECT type::text FROM services WHERE id = $1")
         .bind(service_id)

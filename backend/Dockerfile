@@ -40,13 +40,14 @@ RUN set -eux; \
 # ─── Runtime ─────────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim AS runtime
 
-# Only runtime library deps — no curl, no docker daemon, no containerd.
+# Only runtime library deps — postgresql-client enables UI-driven pg_dump/pg_restore migrations.
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     libpq5 \
     libssl3 \
     git \
     openssh-client \
+    postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /usr/local/lib/docker/cli-plugins

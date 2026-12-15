@@ -4859,6 +4859,439 @@ impl DeploymentEngine {
 
         Ok(())
     }
+
+    /// Reconcile a migrated/restored service against live Docker Swarm on this host.
+    ///
+    /// Preserves dormant and stopped state (never wakes dormant projects), skips compose
+    /// children, clears stale Swarm `node.id==` pins, ensures volumes/networks/domains,
+    /// and optionally rebuilds missing git images.
+    pub async fn reconcile_service(
+        &self,
+        service_id: Uuid,
+        dry_run: bool,
+        rebuild_missing_git_images: bool,
+    ) -> AppResult<ReconcileServiceReport> {
+        let row = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                i32,
+                Option<Uuid>,
+                Uuid,
+                Uuid,
+                Option<chrono::DateTime<chrono::Utc>>,
+                String,
+                String,
+                Option<String>,
+                String,
+            ),
+        >(
+            "SELECT s.name, s.type::text, s.status, s.replicas, s.service_parent_id,
+                    s.project_id, p.org_id, p.dormant_at, COALESCE(s.image, ''),
+                    s.directory_path, s.git_repo_url, COALESCE(s.git_branch, 'main')
+             FROM services s
+             JOIN projects p ON p.id = s.project_id
+             WHERE s.id = $1",
+        )
+        .bind(service_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?
+        .ok_or_else(|| AppError::NotFound(format!("Service '{service_id}' not found")))?;
+
+        let (
+            service_name,
+            service_type,
+            status,
+            replicas,
+            service_parent_id,
+            project_id,
+            org_id,
+            dormant_at,
+            image_col,
+            directory_path,
+            git_repo_url,
+            git_branch,
+        ) = row;
+
+        let make_report = |action: &str, image: Option<String>, message: Option<String>| {
+            ReconcileServiceReport {
+                service_id,
+                project_id,
+                service_name: service_name.clone(),
+                service_type: service_type.clone(),
+                action: action.to_string(),
+                image,
+                message,
+            }
+        };
+
+        if service_parent_id.is_some() {
+            return Ok(make_report(
+                "skipped_child",
+                None,
+                Some("Compose child service is reconciled with its parent stack".into()),
+            ));
+        }
+
+        if dormant_at.is_some() {
+            if !dry_run && status != "stopped" {
+                let _ = sqlx::query(
+                    "UPDATE services SET status = 'stopped', updated_at = NOW() WHERE id = $1",
+                )
+                .bind(service_id)
+                .execute(&self.db)
+                .await;
+            }
+            return Ok(make_report(
+                "skipped_dormant",
+                None,
+                Some("Project is dormant; kept stopped and preserved dormant routing".into()),
+            ));
+        }
+
+        if status == "stopped" && replicas == 0 {
+            return Ok(make_report(
+                "skipped_stopped",
+                None,
+                Some("Service was stopped prior to migration; left stopped".into()),
+            ));
+        }
+
+        if service_type == "static" {
+            return Ok(make_report(
+                "static_synced",
+                None,
+                Some("Static site served via shared nginx; config synced".into()),
+            ));
+        }
+
+        if service_type == "docker_compose" {
+            let compose_candidates = [
+                "docker-compose.yml",
+                "docker-compose.yaml",
+                "compose.yml",
+                "compose.yaml",
+            ];
+            let compose_file = compose_candidates
+                .iter()
+                .find(|name| std::path::Path::new(&directory_path).join(name).exists())
+                .map(|s| (*s).to_string());
+
+            let Some(compose_file) = compose_file else {
+                return Ok(make_report(
+                    "failed",
+                    None,
+                    Some(format!(
+                        "Compose directory or manifest missing at '{directory_path}'"
+                    )),
+                ));
+            };
+
+            if dry_run {
+                return Ok(make_report(
+                    "would_reconcile_compose",
+                    None,
+                    Some(format!("Would run docker compose up for {compose_file}")),
+                ));
+            }
+
+            let all_envs = sqlx::query_as::<_, (String, String)>(
+                "SELECT e.key, e.value_encrypted
+                 FROM service_envs e
+                 JOIN services s ON s.id = e.service_id
+                 WHERE (s.id = $1 OR s.service_parent_id = $1)
+                   AND e.key NOT LIKE '__\\_%' ESCAPE '\\'
+                 ORDER BY (s.id = $1)::int ASC, e.key ASC",
+            )
+            .bind(service_id)
+            .fetch_all(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+            if !all_envs.is_empty() {
+                let mut env_map: HashMap<String, String> = HashMap::new();
+                for (k, v) in all_envs {
+                    let plain =
+                        shipyard_common::crypto::decrypt_or_passthrough(&self.secret_key, &v);
+                    env_map.insert(k, plain);
+                }
+                let env_content: String =
+                    env_map.into_iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+                tokio::fs::write(format!("{directory_path}/.env"), env_content)
+                    .await
+                    .map_err(|e| AppError::Internal(format!("Failed to write .env file: {e}")))?;
+            }
+
+            let effective_file = self
+                .preprocess_compose_for_deploy(org_id, project_id, &directory_path, &compose_file)
+                .await?;
+
+            let output = tokio::process::Command::new("docker")
+                .args(["compose", "-f", &effective_file, "up", "-d", "--remove-orphans"])
+                .current_dir(&directory_path)
+                .output()
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to run docker compose: {e}")))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Ok(make_report(
+                    "failed",
+                    None,
+                    Some(format!("docker compose up failed: {stderr}")),
+                ));
+            }
+
+            if let Err(e) = self
+                .step_compose_sync_containers(service_id, &directory_path, &effective_file)
+                .await
+            {
+                tracing::warn!(%service_id, "compose container sync warning during reconcile: {e}");
+            }
+            self.step_compose_finalize(org_id, project_id, service_id)
+                .await?;
+
+            return Ok(make_report(
+                "reconciled_compose",
+                None,
+                Some(format!("Compose stack reconciled from {compose_file}")),
+            ));
+        }
+
+        if matches!(
+            service_type.as_str(),
+            "git" | "docker" | "database" | "manual"
+        ) {
+            let resolved_docker = self.resolve_docker_for_service(service_id).await;
+            let engine = Self {
+                docker: resolved_docker,
+                ..self.clone()
+            };
+
+            let deployed_image: Option<String> = sqlx::query_scalar(
+                "SELECT deployed_image
+                 FROM deployments
+                 WHERE service_id = $1
+                   AND status = 'success'
+                   AND deployed_image IS NOT NULL
+                   AND deployed_image <> ''
+                 ORDER BY created_at DESC
+                 LIMIT 1",
+            )
+            .bind(service_id)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+            let mut candidate_image = deployed_image.filter(|s| !s.is_empty());
+            if candidate_image.is_none() && !image_col.is_empty() {
+                candidate_image = Some(image_col.clone());
+            }
+            if candidate_image.is_none() && !self.registry_hostname.is_empty() {
+                if let Ok(Some((ns_slug, repo, tag))) = sqlx::query_as::<_, (String, String, String)>(
+                    "SELECT ns.slug, sas.repo, sas.tag
+                     FROM service_artifact_sources sas
+                     JOIN registry_namespaces ns ON ns.id = sas.namespace_id
+                     WHERE sas.service_id = $1",
+                )
+                .bind(service_id)
+                .fetch_optional(&self.db)
+                .await
+                {
+                    candidate_image = Some(format!(
+                        "{}/{}/{}:{}",
+                        self.registry_hostname.trim_end_matches('/'),
+                        ns_slug,
+                        repo,
+                        tag
+                    ));
+                }
+            }
+
+            if dry_run {
+                return match candidate_image {
+                    Some(img) => Ok(make_report(
+                        "would_reconcile",
+                        Some(img),
+                        Some("Would ensure volumes, networks, domains, and Swarm service".into()),
+                    )),
+                    None if service_type == "git" => Ok(make_report(
+                        "missing_image",
+                        None,
+                        Some("No deployed git image found; enable rebuild_missing_git_images to rebuild".into()),
+                    )),
+                    None => Ok(make_report(
+                        "failed",
+                        None,
+                        Some("Service has no image or successful deployment to reconcile".into()),
+                    )),
+                };
+            }
+
+            let image_ref = match candidate_image {
+                Some(img) => img,
+                None => {
+                    if service_type == "git" && rebuild_missing_git_images && git_repo_url.is_some()
+                    {
+                        let dep_id = Uuid::now_v7();
+                        sqlx::query(
+                            "INSERT INTO deployments (id, service_id, triggered_by, source_ref, status, created_at)
+                             VALUES ($1, $2, 'migration_reconcile', $3, 'running'::deployment_status, NOW())",
+                        )
+                        .bind(dep_id)
+                        .bind(service_id)
+                        .bind(&git_branch)
+                        .execute(&self.db)
+                        .await
+                        .map_err(|e| AppError::Database(e.to_string()))?;
+
+                        self.deploy(dep_id, service_id, "migration_reconcile", &git_branch)
+                            .await?;
+                        return Ok(make_report(
+                            "rebuilt_git",
+                            None,
+                            Some("Rebuilt missing git image from repository".into()),
+                        ));
+                    }
+                    return Ok(make_report(
+                        "missing_image",
+                        None,
+                        Some("No built/deployed image found for service; push to S3 registry or pass rebuild_missing_git_images=true".into()),
+                    ));
+                }
+            };
+
+            // Ensure the image exists locally or can be pulled onto this cluster.
+            let local_imgs = engine.docker.list_all_images().await.unwrap_or_default();
+            let has_local = local_imgs
+                .iter()
+                .any(|img| img.tags.iter().any(|t| t == &image_ref));
+
+            if !has_local {
+                let (repo, tag) = split_image_repo_tag(&image_ref);
+                if let Err(pull_err) = engine.docker.pull_image(repo, tag, None).await {
+                    if service_type == "git" && rebuild_missing_git_images && git_repo_url.is_some()
+                    {
+                        let dep_id = Uuid::now_v7();
+                        sqlx::query(
+                            "INSERT INTO deployments (id, service_id, triggered_by, source_ref, status, created_at)
+                             VALUES ($1, $2, 'migration_reconcile', $3, 'running'::deployment_status, NOW())",
+                        )
+                        .bind(dep_id)
+                        .bind(service_id)
+                        .bind(&git_branch)
+                        .execute(&self.db)
+                        .await
+                        .map_err(|e| AppError::Database(e.to_string()))?;
+
+                        self.deploy(dep_id, service_id, "migration_reconcile", &git_branch)
+                            .await?;
+                        return Ok(make_report(
+                            "rebuilt_git",
+                            Some(image_ref),
+                            Some("Pull failed; rebuilt git image from source".into()),
+                        ));
+                    }
+                    return Ok(make_report(
+                        "missing_image",
+                        Some(image_ref.clone()),
+                        Some(format!(
+                            "Failed to pull '{image_ref}': {pull_err}. Configure shared S3 registry or re-run with rebuild_missing_git_images=true."
+                        )),
+                    ));
+                }
+            }
+
+            // Clear stale Swarm node pins (e.g., node.id== from the old Swarm) and prune stale container rows.
+            let docker_svc_name = format!("{}-{}", engine.label_prefix, service_id);
+            let live_node_ids: std::collections::HashSet<String> = engine
+                .docker
+                .list_nodes()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| n.id)
+                .collect();
+
+            if !live_node_ids.is_empty() {
+                if let Ok(tasks) = engine.docker.list_tasks(&docker_svc_name).await {
+                    let has_stale_node = tasks.iter().any(|t| {
+                        t.node_id
+                            .as_deref()
+                            .map(|nid| !live_node_ids.contains(nid))
+                            .unwrap_or(false)
+                    });
+                    if has_stale_node {
+                        let _ = engine.docker.remove_service(&docker_svc_name).await;
+                    }
+                }
+                let live_vec: Vec<String> = live_node_ids.into_iter().collect();
+                let _ = sqlx::query(
+                    "DELETE FROM containers
+                     WHERE service_id = $1
+                       AND (node_id IS NULL OR NOT (node_id = ANY($2)))",
+                )
+                .bind(service_id)
+                .bind(&live_vec)
+                .execute(&engine.db)
+                .await;
+            }
+
+            let env_vars = engine.step_apply_env_vars(service_id).await?;
+            let mounts = engine
+                .step_configure_volumes(org_id, service_id, project_id, &image_ref)
+                .await?;
+            let networks = engine.step_configure_networks(org_id, service_id).await?;
+            let traefik_labels = engine.step_configure_domains(service_id, project_id).await?;
+            engine
+                .step_create_or_update_service(
+                    org_id,
+                    project_id,
+                    service_id,
+                    &image_ref,
+                    env_vars,
+                    mounts,
+                    networks,
+                    traefik_labels,
+                )
+                .await?;
+            engine.step_finalize(org_id, project_id, service_id).await?;
+
+            return Ok(make_report("reconciled", Some(image_ref), None));
+        }
+
+        Ok(make_report(
+            "skipped_unsupported",
+            None,
+            Some(format!(
+                "Service type '{service_type}' does not require Swarm reconciliation"
+            )),
+        ))
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ReconcileServiceReport {
+    pub service_id: Uuid,
+    pub project_id: Uuid,
+    pub service_name: String,
+    pub service_type: String,
+    pub action: String,
+    pub image: Option<String>,
+    pub message: Option<String>,
+}
+
+fn split_image_repo_tag(image_ref: &str) -> (&str, &str) {
+    let last_slash = image_ref.rfind('/');
+    let last_colon = image_ref.rfind(':');
+    match (last_colon, last_slash) {
+        (Some(c), Some(s)) if c > s => (&image_ref[..c], &image_ref[c + 1..]),
+        (Some(c), None) => (&image_ref[..c], &image_ref[c + 1..]),
+        _ => (image_ref, "latest"),
+    }
 }
 
 /// Sanitize a hostname into a valid Traefik router/service name (ASCII alphanum + hyphens).

@@ -118,6 +118,74 @@
 	const stepIndex = $derived(
 		step === 'welcome' ? 0 : step === 'account' ? 1 : step === 'plan' ? 2 : 3
 	);
+
+	// ── Optional Restore / Migrate from Existing Server ────────────────────────
+	let showRestore = $state(false);
+	let restoreSource = $state<'http_pull' | 's3'>('http_pull');
+	let restorePullUrl = $state('');
+	let restorePassphrase = $state('');
+	let restoreS3Endpoint = $state('');
+	let restoreS3Bucket = $state('');
+	let restoreS3AccessKey = $state('');
+	let restoreS3SecretKey = $state('');
+	let restoreS3Region = $state('us-east-1');
+	let restoreS3Key = $state('');
+	let restoreAutoReconcile = $state(true);
+	let restoring = $state(false);
+	let restoreError = $state('');
+	let restoreSuccess = $state<{
+		migration_id: string;
+		counts: { projects: number; services: number; users: number } | null;
+		warnings: string[];
+	} | null>(null);
+
+	async function handleSetupRestore() {
+		restoreError = '';
+		if (restorePassphrase.length < 12) {
+			restoreError = 'Passphrase must be at least 12 characters.';
+			return;
+		}
+		if (restoreSource === 'http_pull' && !restorePullUrl.trim()) {
+			restoreError = 'Enter the one-time Pull URL generated on the source server.';
+			return;
+		}
+		if (restoreSource === 's3' && (!restoreS3Endpoint.trim() || !restoreS3Bucket.trim() || !restoreS3Key.trim())) {
+			restoreError = 'Enter S3 endpoint, bucket, and object key.';
+			return;
+		}
+		restoring = true;
+		const res = await api.post<{
+			migration_id: string;
+			status: string;
+			counts: { projects: number; services: number; users: number } | null;
+			warnings: string[];
+		}>('/setup/restore', {
+			source: restoreSource,
+			passphrase: restorePassphrase,
+			pull_url: restoreSource === 'http_pull' ? restorePullUrl.trim() : null,
+			s3: restoreSource === 's3'
+				? {
+						endpoint: restoreS3Endpoint.trim(),
+						bucket: restoreS3Bucket.trim(),
+						access_key: restoreS3AccessKey.trim(),
+						secret_key: restoreS3SecretKey.trim(),
+						region: restoreS3Region.trim() || 'us-east-1'
+					}
+				: null,
+			s3_key: restoreSource === 's3' ? restoreS3Key.trim() : null,
+			auto_reconcile: restoreAutoReconcile
+		});
+		restoring = false;
+		if (res.error || !res.data) {
+			restoreError = res.error?.message || 'Restore failed';
+			return;
+		}
+		restoreSuccess = {
+			migration_id: res.data.migration_id,
+			counts: res.data.counts,
+			warnings: res.data.warnings || []
+		};
+	}
 </script>
 
 {#if data.alreadySetup}
@@ -196,6 +264,102 @@
 						<Button disabled={dockerStatus !== 'ok'} onclick={() => (step = 'account')}>
 							Continue
 						</Button>
+					</div>
+
+					<div style="border-top:1px solid var(--border);padding-top:16px;">
+						<button
+							type="button"
+							onclick={() => (showRestore = !showRestore)}
+							style="background:none;border:none;padding:0;color:var(--accent);font-size:13px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;"
+						>
+							{showRestore ? '▾' : '▸'} Migrating from an existing Shipyard server? Restore from backup
+						</button>
+
+						{#if showRestore}
+							<div style="margin-top:14px;display:flex;flex-direction:column;gap:14px;padding:14px;border-radius:var(--radius-md);background:var(--bg-elevated);border:1px solid var(--border);">
+								<p style="font-size:12.5px;color:var(--text-muted);margin:0;line-height:1.5;">
+									Ensure <code>SECRET_KEY</code> in this server's <code>.env</code> matches your source server so encrypted environment variables and git tokens remain readable.
+								</p>
+
+								{#if restoreError}
+									<InlineAlert tone="error">{restoreError}</InlineAlert>
+								{/if}
+
+								{#if restoreSuccess}
+									<InlineAlert tone="success">
+										Restore complete!
+										{#if restoreSuccess.counts}
+											Restored {restoreSuccess.counts.projects} projects, {restoreSuccess.counts.services} services, and {restoreSuccess.counts.users} users.
+										{/if}
+									</InlineAlert>
+									{#if restoreSuccess.warnings.length > 0}
+										<InlineAlert tone="warning">{restoreSuccess.warnings.join(' | ')}</InlineAlert>
+									{/if}
+									<div style="display:flex;justify-content:flex-end;">
+										<Button onclick={() => goto('/login')}>Go to Sign In</Button>
+									</div>
+								{:else}
+									<FormField label="Restore Source" for="setup-restore-src">
+										<select
+											id="setup-restore-src"
+											bind:value={restoreSource}
+											style="width:100%;height:36px;padding:0 10px;border-radius:var(--radius-md);background:var(--bg-base);border:1px solid var(--border-control);color:var(--text-primary);font-size:13px;"
+										>
+											<option value="http_pull">One-Time Pull URL (from source Admin UI)</option>
+											<option value="s3">S3 / Cloudflare R2 Encrypted Bundle</option>
+										</select>
+									</FormField>
+
+									{#if restoreSource === 'http_pull'}
+										<FormField label="One-Time Pull URL" for="setup-pull-url">
+											<TextField id="setup-pull-url" bind:value={restorePullUrl} placeholder="https://old-shipyard.example.com/api/migration/pull/ship_mig_..." />
+										</FormField>
+									{:else}
+										<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+											<FormField label="S3 Endpoint" for="setup-s3-ep">
+												<TextField id="setup-s3-ep" bind:value={restoreS3Endpoint} placeholder="https://..." />
+											</FormField>
+											<FormField label="Bucket" for="setup-s3-bkt">
+												<TextField id="setup-s3-bkt" bind:value={restoreS3Bucket} placeholder="shipyard-migrations" />
+											</FormField>
+											<FormField label="Access Key" for="setup-s3-ak">
+												<TextField id="setup-s3-ak" bind:value={restoreS3AccessKey} />
+											</FormField>
+											<FormField label="Secret Key" for="setup-s3-sk">
+												<TextField id="setup-s3-sk" type="password" bind:value={restoreS3SecretKey} />
+											</FormField>
+										</div>
+										<div style="display:grid;grid-template-columns:1fr 2fr;gap:10px;">
+											<FormField label="Region" for="setup-s3-reg">
+												<TextField id="setup-s3-reg" bind:value={restoreS3Region} placeholder="us-east-1" />
+											</FormField>
+											<FormField label="S3 Object Key" for="setup-s3-key">
+												<TextField id="setup-s3-key" bind:value={restoreS3Key} placeholder="migrations/<job-id>.shpmig" />
+											</FormField>
+										</div>
+									{/if}
+
+									<FormField label="Bundle Decryption Passphrase (min 12 chars)" for="setup-restore-pass">
+										<TextField id="setup-restore-pass" type="password" bind:value={restorePassphrase} placeholder="Passphrase set during export" />
+									</FormField>
+
+									<label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-secondary);cursor:pointer;">
+										<input type="checkbox" bind:checked={restoreAutoReconcile} />
+										Reconcile Docker Swarm services automatically after restore
+									</label>
+
+									<div style="display:flex;justify-content:flex-end;">
+										<Button onclick={handleSetupRestore} disabled={restoring}>
+											{#if restoring}
+												<Spinner size={14} tone="current" /> Restoring…
+											{:else}
+												Restore Server
+											{/if}
+										</Button>
+									</div>
+								{/if}
+							</div>
+						{/if}
 					</div>
 				</div>
 

@@ -107,3 +107,8 @@ pub fn org_members(org_id: Uuid) -> String {
 pub fn users() -> String {
     "platform/users".to_string()
 }
+
+/// Build MQTT topic for live server migration job progress events.
+pub fn migration_progress(migration_id: Uuid) -> String {
+    format!("platform/admin/migration/{migration_id}")
+}

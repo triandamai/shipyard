@@ -80,6 +80,7 @@ pub fn routes() -> Router<AppState> {
         .route("/check-docker", post(check_docker))
         .route("/check-swarm", post(check_swarm))
         .route("/init", post(init))
+        .route("/restore", post(crate::admin::migration::setup_restore))
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────

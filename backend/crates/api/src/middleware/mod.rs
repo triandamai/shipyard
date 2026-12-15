@@ -1,4 +1,5 @@
 pub mod audit;
+pub mod maintenance;
 pub mod rate_limit;
 pub mod rbac;
 

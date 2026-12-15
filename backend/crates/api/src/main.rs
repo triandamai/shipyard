@@ -452,6 +452,22 @@ async fn async_main() {
 
     let swarm_sync_trigger = Arc::new(Notify::new());
 
+    let maintenance_initial = sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT value FROM system_config WHERE key = 'maintenance_mode'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten()
+    .and_then(|v| {
+        v.as_bool()
+            .or_else(|| v.get("enabled").and_then(|b| b.as_bool()))
+    })
+    .unwrap_or(false);
+    if maintenance_initial {
+        tracing::warn!("Shipyard starting in MAINTENANCE_MODE (from system_config)");
+    }
+
     let state = AppState {
         config: Arc::new(config),
         db: pool,
@@ -464,6 +480,7 @@ async fn async_main() {
         swarm_sync_trigger: Arc::clone(&swarm_sync_trigger),
         registry_storage,
         node_metrics: node_metrics::new_store(),
+        maintenance_mode: Arc::new(std::sync::atomic::AtomicBool::new(maintenance_initial)),
     };
 
     // ── Swarm node metrics agent reconciliation ───────────────────────────────
@@ -498,9 +515,14 @@ async fn async_main() {
         let sched_mqtt    = Arc::clone(&state.mqtt);
         let sched_config  = Arc::clone(&state.config);
         let sched_storage = Arc::clone(&state.registry_storage);
+        let sched_maint   = Arc::clone(&state.maintenance_mode);
 
         tokio::spawn(async move {
             loop {
+                if sched_maint.load(std::sync::atomic::Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
                 // Read current max_parallel setting first — when 0 (disabled) we
                 // skip all scheduling work and back off to 60 s to avoid pointless
                 // DB churn (was: 1 query every 5 s even when the feature is off).
@@ -712,8 +734,12 @@ async fn async_main() {
         });
     }
 
-    // Build the API sub-router with the initialization gate middleware.
+    // Build the API sub-router with the initialization & maintenance gate middlewares.
     let api = routes::api_router()
+        .layer(axum_middleware::from_fn_with_state(
+            state.clone(),
+            middleware::maintenance::maintenance_gate_middleware,
+        ))
         .layer(axum_middleware::from_fn_with_state(
             state.clone(),
             setup::require_initialized_middleware,
@@ -813,11 +839,34 @@ async fn async_main() {
         // RegistryState is extracted from AppState via FromRef.
         .nest("/registry", registry_router::<AppState>())
         // Platform integrations (ship_int_ keys) — shares AppState with the dashboard API.
-        .nest("/openapi/v1/integration", integration::routes())
-        .nest("/integration", integration::routes())
-        .nest("/integrations", integration::routes())
+        .nest(
+            "/openapi/v1/integration",
+            integration::routes().layer(axum_middleware::from_fn_with_state(
+                state.clone(),
+                middleware::maintenance::maintenance_gate_middleware,
+            )),
+        )
+        .nest(
+            "/integration",
+            integration::routes().layer(axum_middleware::from_fn_with_state(
+                state.clone(),
+                middleware::maintenance::maintenance_gate_middleware,
+            )),
+        )
+        .nest(
+            "/integrations",
+            integration::routes().layer(axum_middleware::from_fn_with_state(
+                state.clone(),
+                middleware::maintenance::maintenance_gate_middleware,
+            )),
+        )
         // Merge at root for direct calls like /orgs/:org/apps/...
-        .merge(integration::routes())
+        .merge(
+            integration::routes().layer(axum_middleware::from_fn_with_state(
+                state.clone(),
+                middleware::maintenance::maintenance_gate_middleware,
+            )),
+        )
         // Public Open API — mounted separately so it can use its own state/auth.
         .nest_service("/openapi/v1", openapi)
         .layer(axum_middleware::from_fn(middleware::rate_limit::rate_limit))

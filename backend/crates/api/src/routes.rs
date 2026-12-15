@@ -56,6 +56,7 @@ pub fn api_router() -> Router<AppState> {
         .nest("/auth", auth::routes::routes())
         .merge(auth::oauth::routes())
         .nest("/setup", setup::routes())
+        .nest("/migration", admin::migration::public_pull_routes())
         .nest("/orgs", orgs::routes())
         // Public invite routes — no auth required
         .nest("/invite", orgs::public_routes())

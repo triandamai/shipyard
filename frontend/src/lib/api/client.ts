@@ -230,6 +230,39 @@ class ApiClient {
 		}
 	}
 
+	async downloadFile(path: string, fallbackFilename: string, _retry = false): Promise<string | null> {
+		const headers: Record<string, string> = {};
+		if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+		try {
+			const response = await fetch(`${this.baseUrl}${path}`, {
+				method: 'GET',
+				headers,
+				credentials: 'same-origin'
+			});
+			if (response.status === 401 && !_retry) {
+				const refreshed = await this._tryRefresh();
+				if (refreshed) return this.downloadFile(path, fallbackFilename, true);
+			}
+			if (!response.ok) {
+				return `Download failed (HTTP ${response.status})`;
+			}
+			const blob = await response.blob();
+			const url = URL.createObjectURL(blob);
+			const a = document.createElement('a');
+			a.href = url;
+			const disp = response.headers.get('content-disposition');
+			const match = disp?.match(/filename="([^"]+)"/);
+			a.download = match?.[1] || fallbackFilename;
+			document.body.appendChild(a);
+			a.click();
+			a.remove();
+			URL.revokeObjectURL(url);
+			return null;
+		} catch (error) {
+			return error instanceof Error ? error.message : 'Download error';
+		}
+	}
+
 	// ─── Auth ────────────────────────────────────────────────────────
 	async login(
 		email: string,

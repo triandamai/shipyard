@@ -3867,6 +3867,7 @@ dependencies = [
  "tracing-subscriber",
  "urlencoding",
  "uuid",
+ "walkdir",
  "zip",
 ]
 
@@ -3909,6 +3910,7 @@ version = "0.0.43"
 dependencies = [
  "aes-gcm",
  "anyhow",
+ "argon2",
  "base64 0.22.1",
  "chrono",
  "config",
@@ -3916,6 +3918,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 1.0.69",
  "tracing",
  "uuid",
