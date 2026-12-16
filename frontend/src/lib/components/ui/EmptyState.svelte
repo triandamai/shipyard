@@ -33,7 +33,7 @@
 	.ui-empty-icon {
 		width: 56px;
 		height: 56px;
-		border-radius: 34%;
+		border-radius: var(--radius-md);
 		background: var(--md-sys-color-surface-container);
 		color: var(--text-muted);
 		display: inline-flex;

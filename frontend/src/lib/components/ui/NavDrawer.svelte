@@ -137,7 +137,7 @@
 		width: 0;
 		background: var(--md-sys-color-surface-container-low);
 		border-right: 1px solid var(--border);
-		border-radius: 0 var(--radius-xl) var(--radius-xl) 0;
+		border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
 		overflow: hidden;
 		transition: width var(--spring-spatial);
 		z-index: 4;
@@ -207,7 +207,7 @@
 		width: 32px;
 		height: 32px;
 		border: none;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		background: transparent;
 		color: var(--text-muted);
 		display: inline-flex;
@@ -240,9 +240,9 @@
 		display: flex;
 		align-items: center;
 		gap: 12px;
-		height: 42px;
-		padding: 0 16px;
-		border-radius: var(--radius-full);
+		height: 40px;
+		padding: 0 14px;
+		border-radius: var(--radius-md);
 		font-size: 13.5px;
 		font-weight: 500;
 		color: var(--text-secondary);
@@ -299,7 +299,7 @@
 			max-width: 100%;
 			z-index: 59;
 			border-right: 1px solid var(--border);
-			border-radius: 0 var(--radius-xl) var(--radius-xl) 0;
+			border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
 			box-shadow: var(--shadow-lg);
 			transform: translateX(-100%);
 			transition: transform var(--spring-spatial), visibility var(--transition-normal);

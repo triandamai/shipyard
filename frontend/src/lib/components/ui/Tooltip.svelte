@@ -29,7 +29,7 @@
 		font-size: 11.5px;
 		font-weight: 500;
 		padding: 5px 11px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		white-space: nowrap;
 		pointer-events: none;
 		opacity: 0;

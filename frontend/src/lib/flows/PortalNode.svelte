@@ -201,7 +201,7 @@
 	.node-icon-box {
 		width: 34px;
 		height: 34px;
-		border-radius: 34%;
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-primary-container);
 		color: var(--md-sys-color-on-primary-container);
 		display: flex;
@@ -255,7 +255,7 @@
 		color: var(--md-sys-color-on-secondary-container);
 		background: var(--md-sys-color-secondary-container);
 		padding: 2px 8px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-xs);
 		white-space: nowrap;
 		flex-shrink: 0;
 	}

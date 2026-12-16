@@ -396,7 +396,7 @@
 	}
 	.project-card-top { display: flex; align-items: center; justify-content: space-between; }
 	.project-chevron {
-		width: 28px; height: 28px; border-radius: var(--radius-full);
+		width: 28px; height: 28px; border-radius: var(--radius-sm);
 		display: inline-flex; align-items: center; justify-content: center;
 		color: var(--text-dim);
 		transition: background var(--transition-fast), color var(--transition-fast);

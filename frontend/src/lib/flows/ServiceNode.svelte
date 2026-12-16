@@ -274,7 +274,7 @@
 	.node-icon-box {
 		width: 36px;
 		height: 36px;
-		border-radius: 34%;
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-surface-container);
 		border: 1px solid var(--border);
 		display: flex;
@@ -323,7 +323,7 @@
 		align-items: center;
 		gap: 5px;
 		padding: 3px 9px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-xs);
 		font-size: 10.5px;
 		font-weight: 600;
 		white-space: nowrap;
@@ -386,7 +386,7 @@
 		font-size: 10.5px;
 		font-weight: 600;
 		padding: 2px 8px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-xs);
 		background: var(--md-sys-color-surface-container-low);
 		color: var(--text-secondary);
 		border: 1px solid var(--border);

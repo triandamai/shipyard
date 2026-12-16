@@ -30,7 +30,7 @@
 		align-items: center;
 		gap: 6px;
 		padding: 6px 10px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-lg);
 		border: 1px solid var(--border);
 		box-shadow: var(--shadow-lg);
 		backdrop-filter: blur(14px);

@@ -159,7 +159,7 @@
 		width: fit-content;
 		padding: 4px;
 		background: var(--md-sys-color-surface-container);
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 	}
 	.ui-tabs--pill .ui-tab {
 		display: inline-flex;
@@ -173,7 +173,7 @@
 		color: var(--text-secondary);
 		background: transparent;
 		border: none;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		cursor: pointer;
 		white-space: nowrap;
 		text-decoration: none;

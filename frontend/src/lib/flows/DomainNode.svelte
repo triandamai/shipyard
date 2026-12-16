@@ -233,7 +233,7 @@
 	.node-icon {
 		width: 32px;
 		height: 32px;
-		border-radius: 34%;
+		border-radius: var(--radius-sm);
 		background: var(--accent-green-muted);
 		color: var(--accent-green);
 		display: flex;
@@ -273,7 +273,7 @@
 		font-size: 10px;
 		font-weight: 700;
 		padding: 2px 7px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-xs);
 		background: var(--accent-green-muted);
 		color: var(--accent-green-text);
 		border: 1px solid color-mix(in srgb, var(--accent-green) 25%, transparent);

@@ -127,7 +127,7 @@
 
 <style>
 	.ui-dropdown { position: relative; display: inline-block; }
-	.ui-dropdown-trigger { background: none; border: none; padding: 0; cursor: pointer; border-radius: var(--radius-full); }
+	.ui-dropdown-trigger { background: none; border: none; padding: 0; cursor: pointer; border-radius: var(--radius-md); }
 	.ui-dropdown-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 	.ui-dropdown-menu {
 		position: absolute;
@@ -136,7 +136,7 @@
 		overflow-y: auto;
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-lg);
+		border-radius: var(--radius-md);
 		box-shadow: var(--shadow-lg);
 		z-index: 70;
 		padding: 6px;

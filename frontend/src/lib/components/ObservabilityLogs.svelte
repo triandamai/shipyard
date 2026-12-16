@@ -507,14 +507,14 @@
 	}
 	.obs-search { flex: 1 1 240px; min-width: 200px; max-width: 420px; }
 	.obs-select { flex: 0 1 180px; min-width: 140px; }
-	.obs-select :global(.ui-select) { height: 38px; font-size: 13px; border-radius: var(--radius-full); }
+	.obs-select :global(.ui-select) { height: 38px; font-size: 13px; border-radius: var(--radius-md); }
 	.obs-toolbar-end { display: flex; align-items: center; gap: 10px; margin-left: auto; }
 
-	/* Segmented control: M3 Expressive pill container */
+	/* Segmented control: refined container */
 	.obs-seg {
 		display: inline-flex;
 		background: var(--md-sys-color-surface-container);
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 		padding: 3px;
 		gap: 2px;
 	}
@@ -525,7 +525,7 @@
 		height: 30px;
 		padding: 0 12px;
 		border: none;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		background: transparent;
 		color: var(--text-secondary);
 		font: 500 12.5px var(--font-sans);
@@ -563,7 +563,7 @@
 		border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
 		background: var(--md-sys-color-primary-container);
 		color: var(--md-sys-color-on-primary-container);
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		font-size: 12px;
 		font-weight: 600;
 	}

@@ -61,7 +61,7 @@
 		align-items: center;
 		justify-content: center;
 		gap: 7px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 		font-family: var(--font-sans);
 		font-weight: 600;
 		letter-spacing: 0.005em;
@@ -130,13 +130,13 @@
 	}
 
 	.ui-btn--fab {
-		border-radius: var(--radius-md);
+		border-radius: var(--radius-lg);
 		background: var(--md-sys-color-primary-container);
 		color: var(--md-sys-color-on-primary-container);
 		box-shadow: var(--shadow-md);
 	}
 	.ui-btn--fab:hover:not(:disabled) { box-shadow: var(--shadow-lg); }
-	.ui-btn--fab:active:not(:disabled) { border-radius: var(--radius-xl); }
+	.ui-btn--fab:active:not(:disabled) { border-radius: var(--radius-md); }
 
 	.ui-btn--secondary {
 		background: var(--bg-surface);

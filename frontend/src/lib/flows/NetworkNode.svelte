@@ -71,7 +71,7 @@
 	.node-icon {
 		width: 30px;
 		height: 30px;
-		border-radius: 34%;
+		border-radius: var(--radius-sm);
 		background: var(--accent-blue-muted);
 		color: var(--accent-blue);
 		display: flex;

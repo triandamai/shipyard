@@ -64,7 +64,7 @@
 		align-items: center;
 		gap: 12px;
 		padding: 10px 10px 10px 14px;
-		border-radius: var(--radius-xl);
+		border-radius: var(--radius-lg);
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
 		box-shadow: var(--shadow-lg);

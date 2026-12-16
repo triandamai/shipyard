@@ -146,7 +146,7 @@
 		top: -50px;
 		width: 240px;
 		height: 240px;
-		border-radius: 38%;
+		border-radius: var(--radius-lg);
 		transform: rotate(24deg);
 		background: color-mix(in srgb, var(--accent) 10%, transparent);
 	}
@@ -206,7 +206,7 @@
 		display: inline-flex;
 		align-self: flex-start;
 		padding: 4px 12px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-primary-container);
 		color: var(--md-sys-color-on-primary-container);
 		font-size: 11.5px;
@@ -260,7 +260,7 @@
 	.feat-icon {
 		width: 28px;
 		height: 28px;
-		border-radius: 34%;
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-primary-container);
 		color: var(--md-sys-color-on-primary-container);
 		display: inline-flex;

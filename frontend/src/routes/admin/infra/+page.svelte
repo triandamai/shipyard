@@ -710,7 +710,7 @@
 		align-items: center;
 		gap: 7px;
 		padding: 6px 14px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 		border: 1px solid var(--border);
 		background: var(--bg-surface);
 		color: var(--text-secondary);

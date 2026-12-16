@@ -17,7 +17,7 @@
 		align-items: center;
 		gap: 5px;
 		padding: 3px 10px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		font-size: 11.5px;
 		font-weight: 600;
 		font-family: var(--font-sans);

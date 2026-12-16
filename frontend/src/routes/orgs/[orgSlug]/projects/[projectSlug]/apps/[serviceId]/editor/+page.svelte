@@ -731,7 +731,7 @@
 		color: var(--text-secondary);
 		background: var(--bg-surface);
 		border: 1.5px solid var(--border);
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 		padding: 0 14px;
 		outline: none;
 	}

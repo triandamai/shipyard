@@ -62,7 +62,7 @@
 		gap: 3px;
 		padding: 3px;
 		background: var(--md-sys-color-surface-container);
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 		max-width: 100%;
 		overflow-x: auto;
 		scrollbar-width: none;
@@ -76,7 +76,7 @@
 		justify-content: center;
 		gap: 6px;
 		border: none;
-		border-radius: var(--radius-xs);
+		border-radius: var(--radius-sm);
 		background: transparent;
 		color: var(--text-secondary);
 		font-family: var(--font-sans);
@@ -89,8 +89,6 @@
 			color var(--transition-fast),
 			transform var(--spring-fast);
 	}
-	.ui-seg-item:first-child { border-top-left-radius: var(--radius-full); border-bottom-left-radius: var(--radius-full); }
-	.ui-seg-item:last-child { border-top-right-radius: var(--radius-full); border-bottom-right-radius: var(--radius-full); }
 	.ui-seg--sm .ui-seg-item { height: 30px; padding: 0 12px; font-size: 12px; }
 	.ui-seg--md .ui-seg-item { height: 34px; padding: 0 14px; font-size: 12.5px; }
 
@@ -105,7 +103,7 @@
 	.ui-seg-item--selected {
 		background: var(--md-sys-color-secondary-container);
 		color: var(--md-sys-color-on-secondary-container);
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		box-shadow: var(--shadow-sm);
 	}
 
@@ -113,7 +111,7 @@
 		font-size: 10.5px;
 		font-weight: 700;
 		padding: 1px 6px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-xs);
 		background: color-mix(in srgb, currentColor 12%, transparent);
 		font-variant-numeric: tabular-nums;
 	}

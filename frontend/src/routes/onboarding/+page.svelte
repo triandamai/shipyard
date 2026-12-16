@@ -308,7 +308,7 @@
 	}
 	.onb-eyebrow {
 		padding: 4px 12px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-primary-container);
 		color: var(--md-sys-color-on-primary-container);
 		font-size: 11px;
@@ -326,7 +326,7 @@
 	}
 	.step { display: flex; flex-direction: column; align-items: center; gap: 6px; }
 	.step-dot {
-		width: 32px; height: 32px; border-radius: var(--radius-full);
+		width: 32px; height: 32px; border-radius: var(--radius-md);
 		display: flex; align-items: center; justify-content: center;
 		font-size: 13px; font-weight: 700;
 		background: var(--md-sys-color-surface-container);

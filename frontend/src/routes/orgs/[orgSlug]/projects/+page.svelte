@@ -317,7 +317,7 @@
 	.project-card:active { transform: scale(0.985); }
 	.project-top { display: flex; align-items: center; justify-content: space-between; }
 	.project-arrow {
-		width: 30px; height: 30px; border-radius: var(--radius-full);
+		width: 30px; height: 30px; border-radius: var(--radius-sm);
 		background: var(--md-sys-color-surface-container);
 		color: var(--text-muted);
 		display: inline-flex; align-items: center; justify-content: center;

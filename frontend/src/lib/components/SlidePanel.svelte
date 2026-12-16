@@ -43,7 +43,7 @@
 		height: 100dvh;
 		background: var(--bg-surface);
 		border-left: 1px solid var(--border);
-		border-radius: var(--radius-xl) 0 0 var(--radius-xl);
+		border-radius: 0;
 		display: flex;
 		flex-direction: column;
 		box-shadow: var(--shadow-lg);

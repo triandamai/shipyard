@@ -308,7 +308,7 @@
 	.drawer-btn {
 		width:34px;
 		height:34px;
-		border-radius:var(--radius-full);
+		border-radius:var(--radius-sm);
 		border:1px solid transparent;
 		background:transparent;
 		color:var(--text-secondary);
@@ -359,7 +359,7 @@
 		gap:8px;
 		height:34px;
 		padding:0 12px;
-		border-radius:var(--radius-full);
+		border-radius:var(--radius-md);
 		border:1px solid var(--border);
 		background:var(--bg-surface);
 		color:var(--text-muted);
@@ -377,7 +377,7 @@
 		font-family:var(--font-mono);
 		font-size:10.5px;
 		padding:1px 6px;
-		border-radius:var(--radius-full);
+		border-radius:var(--radius-xs);
 		background:var(--md-sys-color-surface-container-high);
 		color:var(--text-secondary);
 		border:1px solid var(--border);

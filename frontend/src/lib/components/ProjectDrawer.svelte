@@ -151,7 +151,7 @@
 			min-height: 42px;
 			padding: 0 14px;
 			border: none;
-			border-radius: var(--radius-full);
+			border-radius: var(--radius-md);
 			background: transparent;
 			font-family: var(--font-sans);
 			font-size: 13.5px;

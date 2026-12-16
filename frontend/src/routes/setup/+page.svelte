@@ -588,7 +588,7 @@
 	.setup-header { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; }
 	.setup-eyebrow {
 		padding: 4px 12px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-primary-container);
 		color: var(--md-sys-color-on-primary-container);
 		font-size: 11px;
@@ -602,7 +602,7 @@
 	.stepper-node:last-child { flex: 0 0 auto; }
 	.stepper-item { display: flex; flex-direction: column; align-items: center; gap: 6px; }
 	.step-pill {
-		width: 34px; height: 34px; border-radius: var(--radius-full);
+		width: 34px; height: 34px; border-radius: var(--radius-md);
 		display: flex; align-items: center; justify-content: center;
 		font-size: 13px; font-weight: 700;
 		background: var(--md-sys-color-surface-container);

@@ -197,7 +197,7 @@
 		position: relative;
 		width: 36px;
 		height: 36px;
-		border-radius: 36%;
+		border-radius: var(--radius-md);
 		background: var(--md-sys-color-primary-container);
 		color: var(--md-sys-color-on-primary-container);
 		font-size: 13px;
@@ -208,7 +208,7 @@
 		flex-shrink: 0;
 		transition: border-radius var(--spring-fast), transform var(--spring-fast);
 	}
-	.app-nav-avatar:hover { border-radius: var(--radius-full); transform: scale(1.04); }
+	.app-nav-avatar:hover { transform: scale(1.04); }
 	.app-nav-avatar--lg { width: 38px; height: 38px; }
 	.app-nav-update-dot {
 		position: absolute;

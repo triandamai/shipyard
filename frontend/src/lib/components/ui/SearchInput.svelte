@@ -55,7 +55,7 @@
 		padding: 0 34px 0 38px;
 		background: var(--md-sys-color-surface-container);
 		border: 1.5px solid transparent;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 		font-size: 13px;
 		color: var(--text-primary);
 		outline: none;
@@ -81,7 +81,7 @@
 		right: 8px;
 		width: 24px;
 		height: 24px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		border: none;
 		background: transparent;
 		color: var(--text-muted);

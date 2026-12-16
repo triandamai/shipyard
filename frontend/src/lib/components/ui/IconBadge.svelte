@@ -19,7 +19,7 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		border-radius: 34%;
+		border-radius: var(--radius-md);
 		flex-shrink: 0;
 	}
 	.ui-icon-badge--blue    { background: var(--md-sys-color-primary-container);  color: var(--md-sys-color-on-primary-container); }

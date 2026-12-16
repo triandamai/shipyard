@@ -124,7 +124,7 @@
 		width: 32px;
 		height: 32px;
 		border: none;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		background: none;
 		color: var(--text-muted);
 		cursor: pointer;

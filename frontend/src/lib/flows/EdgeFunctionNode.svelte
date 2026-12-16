@@ -107,7 +107,7 @@
 	}
 
 	.live-badge {
-		font-size: 9px; font-weight: 700; padding: 1px 6px; border-radius: 99px;
+		font-size: 9px; font-weight: 700; padding: 1px 6px; border-radius: var(--radius-xs);
 		background: color-mix(in srgb, var(--accent-green) 15%, transparent);
 		color: var(--accent-green); border: 1px solid color-mix(in srgb, var(--accent-green) 30%, transparent);
 		flex-shrink: 0;
@@ -126,7 +126,7 @@
 	.node-icon {
 		width: 30px;
 		height: 30px;
-		border-radius: 34%;
+		border-radius: var(--radius-sm);
 		background: color-mix(in srgb, var(--accent) 12%, transparent);
 		color: var(--accent);
 		display: flex;

@@ -15,7 +15,7 @@
    Three-tier M3 Expressive system:
    1. Reference & System Color Roles (Primary Cobalt-Indigo, Secondary Slate-Cyan,
       Tertiary Coral-Terracotta) with 5-step tonal surface containers.
-   2. Expressive Shape Scale (8px / 10px / 14px / 20px / 28px / pill) &
+   2. Refined M3 Shape Scale (4px / 6px / 8px / 10px / 14px / pill) &
       Spring-Physics Motion Tokens (spatial bounce vs non-overshooting effects).
    3. Backward-compatible Shipyard semantic aliases (--bg-*, --accent*, --rail-*,
       --border*, --text-*, --radius-*, --shadow-*, --transition-*).
@@ -112,12 +112,12 @@
   --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, monospace;
 
-  /* ── M3 Expressive Shape Scale ── */
-  --radius-xs: 8px;
-  --radius-sm: 10px;
-  --radius-md: 14px;
-  --radius-lg: 20px;
-  --radius-xl: 28px;
+  /* ── M3 Expressive Shape Scale (Refined Control-Plane Density) ── */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
   --radius-full: 9999px;
 
   /* ── Elevation ── */

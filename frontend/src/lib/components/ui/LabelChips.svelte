@@ -61,7 +61,7 @@
 		gap: 4px;
 		max-width: 220px;
 		padding: 2px 9px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-surface-container-high);
 		color: var(--text-secondary);
 		font-size: 11px;

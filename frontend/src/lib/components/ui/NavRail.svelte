@@ -112,7 +112,7 @@
 		transition: border-radius var(--spring-fast), transform var(--spring-fast);
 	}
 	.ui-nav-rail-logo:hover {
-		border-radius: var(--radius-lg);
+		border-radius: var(--radius-md);
 		transform: scale(1.04);
 	}
 	.ui-nav-rail-items {
@@ -150,9 +150,9 @@
 	/* M3 Expressive pill active indicator */
 	.ui-nav-rail-icon {
 		position: relative;
-		width: 56px;
+		width: 52px;
 		height: 32px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 		display: flex;
 		align-items: center;
 		justify-content: center;

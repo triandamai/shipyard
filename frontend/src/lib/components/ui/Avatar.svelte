@@ -20,7 +20,7 @@
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		border-radius: 36%;
+		border-radius: var(--radius-md);
 		font-weight: 700;
 		font-family: var(--font-sans);
 		flex-shrink: 0;

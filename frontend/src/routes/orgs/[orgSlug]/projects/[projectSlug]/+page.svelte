@@ -922,7 +922,7 @@
 		font-weight: 600;
 		color: var(--text-secondary);
 		padding: 6px 12px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 		text-decoration: none;
 		transition: color var(--transition-fast), background var(--transition-fast);
 		max-width: 160px;
@@ -951,7 +951,7 @@
 		padding: 6px 14px;
 		background: var(--md-sys-color-secondary-container);
 		border: 1px solid transparent;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 		font-size: 13.5px;
 		font-weight: 700;
 		color: var(--md-sys-color-on-secondary-container);

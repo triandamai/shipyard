@@ -74,7 +74,7 @@
 	.ui-pagination-size { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 	.ui-pagination-size-label { white-space: nowrap; }
 	.ui-pagination-size :global(.ui-select-wrap) { width: 76px; }
-	.ui-pagination-size :global(select) { width: 76px; height: 32px; border-radius: var(--radius-full); padding: 0 28px 0 12px; font-size: 12.5px; }
+	.ui-pagination-size :global(select) { width: 76px; height: 32px; border-radius: var(--radius-sm); padding: 0 28px 0 12px; font-size: 12.5px; }
 	.ui-pagination-range { font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 500; }
 	.ui-pagination-nav { display: flex; gap: 2px; flex-shrink: 0; }
 	.ui-pagination-nav :global(.ui-btn--icon) { width: 34px; height: 34px; }

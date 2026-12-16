@@ -94,7 +94,7 @@
 		display: inline-flex;
 		align-items: center;
 		padding: 3px 10px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-primary-container);
 		color: var(--md-sys-color-on-primary-container);
 		font-size: 11px;

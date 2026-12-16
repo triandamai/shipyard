@@ -364,8 +364,8 @@
 		color: var(--text-muted);
 		background: var(--md-sys-color-surface-container);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-full);
-		padding: 3px 10px;
+		border-radius: var(--radius-xs);
+		padding: 3px 8px;
 		cursor: pointer;
 		flex-shrink: 0;
 		transition: background var(--transition-fast);
@@ -416,7 +416,7 @@
 	.item-icon {
 		width: 32px;
 		height: 32px;
-		border-radius: 34%;
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-surface-container);
 		display: flex;
 		align-items: center;

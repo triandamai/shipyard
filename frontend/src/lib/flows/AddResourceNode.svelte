@@ -20,7 +20,7 @@
 	.add-resource-node {
 		background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
 		border: 2px dashed var(--border-control);
-		border-radius: var(--radius-xl);
+		border-radius: var(--radius-lg);
 		padding: 20px 26px;
 		display: flex;
 		flex-direction: column;
@@ -50,7 +50,7 @@
 	.node-icon {
 		width: 40px;
 		height: 40px;
-		border-radius: 34%;
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-primary-container);
 		color: var(--md-sys-color-on-primary-container);
 		display: flex;

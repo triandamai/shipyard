@@ -422,7 +422,7 @@
 		align-items: center;
 		gap: 8px;
 		padding: 4px 12px 4px 5px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-md);
 		background: var(--md-sys-color-surface-container);
 		border: 1px solid var(--border);
 	}
@@ -483,7 +483,7 @@
 	}
 	.org-card-arrow {
 		width: 34px; height: 34px;
-		border-radius: var(--radius-full);
+		border-radius: var(--radius-sm);
 		background: var(--md-sys-color-surface-container);
 		color: var(--text-muted);
 		display: inline-flex; align-items: center; justify-content: center;
@@ -514,7 +514,7 @@
 	.step-indicator { display: flex; align-items: center; gap: 8px; }
 	.step-pill {
 		font-size: 12px; font-weight: 600;
-		padding: 4px 10px; border-radius: var(--radius-full);
+		padding: 4px 10px; border-radius: var(--radius-sm);
 		background: var(--md-sys-color-surface-container);
 		color: var(--text-muted);
 	}
