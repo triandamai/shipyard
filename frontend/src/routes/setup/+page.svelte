@@ -155,15 +155,67 @@
 		warnings: string[];
 	} | null>(null);
 
+	function normalizePullUrlInput(raw: string): { url: string; error: string | null } {
+		let cleaned = raw.trim();
+		while (
+			(cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+			(cleaned.startsWith("'") && cleaned.endsWith("'")) ||
+			(cleaned.startsWith('`') && cleaned.endsWith('`'))
+		) {
+			cleaned = cleaned.slice(1, -1).trim();
+		}
+		cleaned = cleaned.replace(/\s+/g, '');
+
+		if (!cleaned) {
+			return { url: '', error: 'Enter the one-time Pull URL generated on the source server.' };
+		}
+		if (cleaned.startsWith('/') || cleaned.startsWith('ship_mig_')) {
+			return {
+				url: cleaned,
+				error:
+					'Invalid Pull URL: missing source server host. Paste the full URL starting with https:// or http:// (e.g. https://old-server.example.com/api/migration/pull/ship_mig_...).'
+			};
+		}
+		if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
+			if (!cleaned.includes('://')) {
+				return {
+					url: cleaned,
+					error: `Invalid Pull URL: missing 'https://' or 'http://' prefix. Try 'https://${cleaned}' (or 'http://${cleaned}' if not using HTTPS).`
+				};
+			}
+			return { url: cleaned, error: "Invalid Pull URL: scheme must be 'https://' or 'http://'." };
+		}
+		try {
+			const parsed = new URL(cleaned);
+			if (!parsed.pathname.includes('/migration/pull/ship_mig_')) {
+				return {
+					url: cleaned,
+					error:
+						"Invalid Pull URL: path must point to '/api/migration/pull/ship_mig_...'. Generate a One-Time Pull URL on the source server."
+				};
+			}
+			return { url: parsed.toString(), error: null };
+		} catch {
+			return {
+				url: cleaned,
+				error: 'Invalid Pull URL format. Paste the full URL generated on the source server.'
+			};
+		}
+	}
+
 	async function handleSetupRestore() {
 		restoreError = '';
 		if (restorePassphrase.length < 12) {
 			restoreError = 'Passphrase must be at least 12 characters.';
 			return;
 		}
-		if (restoreSource === 'http_pull' && !restorePullUrl.trim()) {
-			restoreError = 'Enter the one-time Pull URL generated on the source server.';
-			return;
+		if (restoreSource === 'http_pull') {
+			const normalized = normalizePullUrlInput(restorePullUrl);
+			restorePullUrl = normalized.url;
+			if (normalized.error) {
+				restoreError = normalized.error;
+				return;
+			}
 		}
 		if (restoreSource === 's3' && (!restoreS3Endpoint.trim() || !restoreS3Bucket.trim() || !restoreS3Key.trim())) {
 			restoreError = 'Enter S3 endpoint, bucket, and object key.';
@@ -316,7 +368,7 @@
 							{#if showRestore}
 								<div class="restore-panel">
 									<InlineAlert tone="info">
-										Ensure <code>SECRET_KEY</code> in this server's <code>.env</code> matches your source server so encrypted environment variables and git tokens remain readable.
+										Ensure <code>SHIPYARD__AUTH__SECRET_KEY</code> in <code>/opt/shipyard/.env</code> matches your source server so encrypted environment variables and git tokens remain readable.
 									</InlineAlert>
 
 									{#if restoreError}

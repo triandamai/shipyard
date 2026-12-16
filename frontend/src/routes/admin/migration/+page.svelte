@@ -34,6 +34,7 @@
 		Trash2,
 		FileText,
 		Copy,
+		Check,
 		Play,
 		Database,
 		Server,
@@ -195,6 +196,7 @@
 	let tokenTtlMinutes = $state('30');
 	let tokenLoading = $state(false);
 	let tokenError = $state('');
+	let tokenCopied = $state(false);
 	let generatedToken = $state<{ token: string; expires_at: string; pull_path: string } | null>(null);
 
 	// Portable Project Export
@@ -316,13 +318,99 @@
 		}
 	}
 
-	async function copyText(text: string, label: string) {
-		try {
-			await navigator.clipboard.writeText(text);
-			copyNotice = `${label} copied`;
+	async function copyText(text: string, label: string): Promise<boolean> {
+		let copied = false;
+		if (typeof navigator !== 'undefined' && navigator.clipboard && window.isSecureContext) {
+			try {
+				await navigator.clipboard.writeText(text);
+				copied = true;
+			} catch {
+				copied = false;
+			}
+		}
+		if (!copied && typeof document !== 'undefined') {
+			const textarea = document.createElement('textarea');
+			textarea.value = text;
+			textarea.setAttribute('readonly', '');
+			textarea.style.position = 'fixed';
+			textarea.style.top = '0';
+			textarea.style.left = '0';
+			textarea.style.opacity = '0';
+			textarea.style.pointerEvents = 'none';
+			document.body.appendChild(textarea);
+			try {
+				textarea.focus();
+				textarea.select();
+				textarea.setSelectionRange(0, text.length);
+				copied = document.execCommand('copy');
+			} catch {
+				copied = false;
+			} finally {
+				document.body.removeChild(textarea);
+			}
+		}
+		copyNotice = copied
+			? `${label} copied`
+			: 'Clipboard unavailable — select the URL and press Ctrl+C / Cmd+C';
+		if (copied) {
 			setTimeout(() => (copyNotice = ''), 2500);
+		}
+		return copied;
+	}
+
+	async function copyPullTokenUrl(url: string) {
+		const ok = await copyText(url, 'Pull URL');
+		if (ok) {
+			tokenCopied = true;
+			setTimeout(() => (tokenCopied = false), 2500);
+		}
+	}
+
+	function normalizePullUrlInput(raw: string): { url: string; error: string | null } {
+		let cleaned = raw.trim();
+		while (
+			(cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+			(cleaned.startsWith("'") && cleaned.endsWith("'")) ||
+			(cleaned.startsWith('`') && cleaned.endsWith('`'))
+		) {
+			cleaned = cleaned.slice(1, -1).trim();
+		}
+		cleaned = cleaned.replace(/\s+/g, '');
+
+		if (!cleaned) {
+			return { url: '', error: 'Enter the one-time Pull URL from the source server.' };
+		}
+		if (cleaned.startsWith('/') || cleaned.startsWith('ship_mig_')) {
+			return {
+				url: cleaned,
+				error:
+					'Invalid Pull URL: missing source server host. Paste the full URL starting with https:// or http:// (e.g. https://old-server.example.com/api/migration/pull/ship_mig_...).'
+			};
+		}
+		if (!cleaned.startsWith('http://') && !cleaned.startsWith('https://')) {
+			if (!cleaned.includes('://')) {
+				return {
+					url: cleaned,
+					error: `Invalid Pull URL: missing 'https://' or 'http://' prefix. Try 'https://${cleaned}' (or 'http://${cleaned}' if not using HTTPS).`
+				};
+			}
+			return { url: cleaned, error: "Invalid Pull URL: scheme must be 'https://' or 'http://'." };
+		}
+		try {
+			const parsed = new URL(cleaned);
+			if (!parsed.pathname.includes('/migration/pull/ship_mig_')) {
+				return {
+					url: cleaned,
+					error:
+						"Invalid Pull URL: path must point to '/api/migration/pull/ship_mig_...'. Generate a One-Time Pull URL on the source server."
+				};
+			}
+			return { url: parsed.toString(), error: null };
 		} catch {
-			copyNotice = 'Clipboard unavailable';
+			return {
+				url: cleaned,
+				error: 'Invalid Pull URL format. Paste the full URL generated on the source server.'
+			};
 		}
 	}
 
@@ -478,12 +566,16 @@
 		tokenJobId = jobId;
 		tokenTtlMinutes = '30';
 		tokenError = '';
+		tokenCopied = false;
+		copyNotice = '';
 		generatedToken = null;
 		tokenModalOpen = true;
 	}
 
 	async function handleCreateToken() {
 		tokenError = '';
+		tokenCopied = false;
+		copyNotice = '';
 		tokenLoading = true;
 		const ttl = parseInt(tokenTtlMinutes, 10) || 30;
 		const res = await api.post<{ token: string; expires_at: string; pull_path: string }>(
@@ -553,9 +645,13 @@
 			importError = 'Passphrase must be at least 12 characters.';
 			return;
 		}
-		if (importSource === 'http_pull' && !importPullUrl.trim()) {
-			importError = 'Enter the one-time Pull URL from the source server.';
-			return;
+		if (importSource === 'http_pull') {
+			const normalized = normalizePullUrlInput(importPullUrl);
+			importPullUrl = normalized.url;
+			if (normalized.error) {
+				importError = normalized.error;
+				return;
+			}
 		}
 		if (importSource === 'local' && !importUploadedStorageKey) {
 			importError = 'Upload a .shpmig bundle file first.';
@@ -1464,9 +1560,18 @@
 				<TextField id="tok-url" value={fullUrl} readonly />
 			</FormField>
 		</div>
-		<div style="margin-top:10px;display:flex;justify-content:flex-end;">
-			<Button variant="secondary" size="sm" onclick={() => copyText(fullUrl, 'Pull URL')}>
-				<Copy size={13} /> Copy Full Pull URL
+		<div style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:12px;">
+			<div style="font-size:12px;color:var(--text-warning, #b45309);">
+				{#if !tokenCopied && copyNotice.startsWith('Clipboard')}
+					{copyNotice}
+				{/if}
+			</div>
+			<Button variant="secondary" size="sm" onclick={() => copyPullTokenUrl(fullUrl)}>
+				{#if tokenCopied}
+					<Check size={13} /> Copied!
+				{:else}
+					<Copy size={13} /> Copy Full Pull URL
+				{/if}
 			</Button>
 		</div>
 	{/if}

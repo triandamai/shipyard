@@ -738,6 +738,77 @@ fn validate_passphrase(passphrase: &str) -> Result<(), ApiAppError> {
     Ok(())
 }
 
+/// Clean surrounding quotes and whitespace from a pasted Pull URL, then verify it is
+/// an absolute `http(s)://.../migration/pull/ship_mig_...` URL before calling `reqwest`.
+fn normalize_and_validate_pull_url(raw: &str) -> AppResult<reqwest::Url> {
+    let mut cleaned = raw.trim().to_string();
+    loop {
+        let stripped = cleaned
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| cleaned.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .or_else(|| cleaned.strip_prefix('`').and_then(|s| s.strip_suffix('`')));
+        match stripped {
+            Some(inner) => cleaned = inner.trim().to_string(),
+            None => break,
+        }
+    }
+    cleaned.retain(|c| !matches!(c, '\r' | '\n' | '\t' | ' '));
+
+    if cleaned.is_empty() {
+        return Err(AppError::BadRequest("One-time Pull URL is required".into()));
+    }
+
+    if cleaned.starts_with('/') || cleaned.starts_with("ship_mig_") {
+        return Err(AppError::BadRequest(
+            "Invalid Pull URL: missing source server host. Paste the full URL (e.g. https://old-server.example.com/api/migration/pull/ship_mig_...).".into(),
+        ));
+    }
+
+    if !cleaned.starts_with("http://") && !cleaned.starts_with("https://") {
+        if !cleaned.contains("://") {
+            return Err(AppError::BadRequest(format!(
+                "Invalid Pull URL: missing 'https://' or 'http://' prefix. Try 'https://{cleaned}' (or 'http://{cleaned}' if the source server does not use HTTPS)."
+            )));
+        }
+        return Err(AppError::BadRequest(
+            "Invalid Pull URL: scheme must be 'https://' or 'http://'.".into(),
+        ));
+    }
+
+    let parsed = reqwest::Url::parse(&cleaned)
+        .map_err(|e| AppError::BadRequest(format!("Invalid Pull URL: {e}")))?;
+
+    if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
+        return Err(AppError::BadRequest(
+            "Invalid Pull URL: missing source server hostname or IP address.".into(),
+        ));
+    }
+
+    if !parsed.path().contains("/migration/pull/ship_mig_") {
+        return Err(AppError::BadRequest(
+            "Invalid Pull URL: URL path must point to '/api/migration/pull/ship_mig_...'. Generate a One-Time Pull URL on the source server in Admin -> Migration.".into(),
+        ));
+    }
+
+    Ok(parsed)
+}
+
+fn format_http_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut out = err.to_string();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !out.contains(&s) {
+            out.push_str(": ");
+            out.push_str(&s);
+        }
+        cur = src.source();
+    }
+    out
+}
+
 fn migrations_dir(data_dir: &str) -> PathBuf {
     Path::new(data_dir).join("migrations")
 }
@@ -1785,7 +1856,7 @@ async fn upload_bundle(
 async fn start_import(
     State(state): State<AppState>,
     auth: AuthUser,
-    Json(req): Json<ImportRequest>,
+    Json(mut req): Json<ImportRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<MigrationJobRecord>>), ApiAppError> {
     require_superadmin(&state.db, auth.user_id).await?;
     validate_passphrase(&req.passphrase)?;
@@ -1796,10 +1867,10 @@ async fn start_import(
         None
     };
 
-    if req.source == "http_pull" && req.pull_url.as_deref().unwrap_or("").trim().is_empty() {
-        return Err(ApiAppError(AppError::BadRequest(
-            "pull_url is required when source is 'http_pull'".into(),
-        )));
+    if req.source == "http_pull" {
+        let raw = req.pull_url.as_deref().unwrap_or("");
+        let validated = normalize_and_validate_pull_url(raw).map_err(ApiAppError)?;
+        req.pull_url = Some(validated.to_string());
     }
     if req.source == "local"
         && req.storage_key.as_deref().unwrap_or("").trim().is_empty()
@@ -1887,7 +1958,7 @@ async fn start_import(
 
 pub async fn setup_restore(
     State(state): State<AppState>,
-    Json(req): Json<SetupRestoreRequest>,
+    Json(mut req): Json<SetupRestoreRequest>,
 ) -> Result<Json<ApiResponse<SetupRestoreResponse>>, ApiAppError> {
     if crate::setup::is_initialized(&state.db).await {
         return Err(ApiAppError(AppError::Conflict(
@@ -1900,11 +1971,9 @@ pub async fn setup_restore(
     let s3_backend = if req.source == "s3" {
         Some(resolve_s3_storage(&state, req.s3.as_ref()).await?)
     } else if req.source == "http_pull" {
-        if req.pull_url.as_deref().unwrap_or("").trim().is_empty() {
-            return Err(ApiAppError(AppError::BadRequest(
-                "pull_url is required when source is 'http_pull'".into(),
-            )));
-        }
+        let raw = req.pull_url.as_deref().unwrap_or("");
+        let validated = normalize_and_validate_pull_url(raw).map_err(ApiAppError)?;
+        req.pull_url = Some(validated.to_string());
         None
     } else {
         return Err(ApiAppError(AppError::BadRequest(
@@ -1990,23 +2059,32 @@ async fn run_import_pipeline(
                 Err(AppError::BadRequest("Missing local bundle reference".into()))
             }
         }
-        "http_pull" => {
-            match req.pull_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                None => Err(AppError::BadRequest("Missing pull_url".into())),
-                Some(url) => match state.http_client.get(url).send().await {
-                    Err(e) => Err(AppError::Internal(format!("HTTP pull failed: {e}"))),
-                    Ok(resp) if !resp.status().is_success() => Err(AppError::Internal(format!(
-                        "Source server returned HTTP {} on pull URL",
+        "http_pull" => match req.pull_url.as_deref() {
+            None => Err(AppError::BadRequest("Missing pull_url".into())),
+            Some(raw) => match normalize_and_validate_pull_url(raw) {
+                Err(e) => Err(e),
+                Ok(parsed_url) => match state.http_client.get(parsed_url).send().await {
+                    Err(e) => Err(AppError::Internal(format!(
+                        "HTTP pull failed: {}",
+                        format_http_error(&e)
+                    ))),
+                    Ok(resp) if !resp.status().is_success() => Err(AppError::BadRequest(format!(
+                        "Source server returned HTTP {} on pull URL (token may be expired or already used)",
                         resp.status()
                     ))),
                     Ok(resp) => resp
                         .bytes()
                         .await
                         .map(|b| (b.to_vec(), None))
-                        .map_err(|e| AppError::Internal(format!("Read HTTP pull body: {e}"))),
+                        .map_err(|e| {
+                            AppError::Internal(format!(
+                                "Read HTTP pull body: {}",
+                                format_http_error(&e)
+                            ))
+                        }),
                 },
-            }
-        }
+            },
+        },
         "s3" => match s3_backend {
             None => Err(AppError::BadRequest("S3 backend missing".into())),
             Some(s3) => match req.s3_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3774,5 +3852,57 @@ mod tests {
         assert_eq!(extract_pg_server_major(stderr), Some(16));
         assert_eq!(pg_mismatch_major(stderr), Some(16));
         assert_eq!(pg_mismatch_major("connection refused"), None);
+    }
+
+    #[test]
+    fn validates_and_normalizes_pull_urls() {
+        let valid_https = normalize_and_validate_pull_url(
+            "https://old.example.com/api/migration/pull/ship_mig_abcdef1234",
+        )
+        .unwrap();
+        assert_eq!(
+            valid_https.as_str(),
+            "https://old.example.com/api/migration/pull/ship_mig_abcdef1234"
+        );
+
+        let valid_http = normalize_and_validate_pull_url(
+            "http://192.168.1.10:3000/api/migration/pull/ship_mig_abcdef1234",
+        )
+        .unwrap();
+        assert_eq!(
+            valid_http.as_str(),
+            "http://192.168.1.10:3000/api/migration/pull/ship_mig_abcdef1234"
+        );
+
+        let wrapped = normalize_and_validate_pull_url(
+            "  \"https://old.example.com/api/migration/pull/\nship_mig_abcdef1234\"  ",
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped.as_str(),
+            "https://old.example.com/api/migration/pull/ship_mig_abcdef1234"
+        );
+
+        let err_ip = normalize_and_validate_pull_url(
+            "1.2.3.4:3000/api/migration/pull/ship_mig_abc",
+        )
+        .unwrap_err();
+        assert!(err_ip.to_string().contains("missing 'https://' or 'http://' prefix"));
+
+        let err_domain = normalize_and_validate_pull_url(
+            "old.example.com/api/migration/pull/ship_mig_abc",
+        )
+        .unwrap_err();
+        assert!(err_domain.to_string().contains("missing 'https://' or 'http://' prefix"));
+
+        let err_rel = normalize_and_validate_pull_url("/api/migration/pull/ship_mig_abc").unwrap_err();
+        assert!(err_rel.to_string().contains("missing source server host"));
+
+        let err_tok = normalize_and_validate_pull_url("ship_mig_abc").unwrap_err();
+        assert!(err_tok.to_string().contains("missing source server host"));
+
+        let err_path =
+            normalize_and_validate_pull_url("https://old.example.com/admin/migration").unwrap_err();
+        assert!(err_path.to_string().contains("/api/migration/pull/ship_mig_"));
     }
 }
