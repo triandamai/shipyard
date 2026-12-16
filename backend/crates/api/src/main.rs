@@ -151,21 +151,39 @@ async fn async_main() {
     // Write Traefik dynamic config (shipyard.yml) on every startup so Traefik
     // always has the global routes and middleware definitions, even after a volume wipe.
     if let Some(ref dir) = config.traefik.dynamic_config_dir {
+        let effective_app_url = if config.app_url == "http://localhost:5173" {
+            std::env::var("DOMAIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|dom| {
+                    let proto = std::env::var("PROTOCOL")
+                        .ok()
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| "https".to_string());
+                    format!("{proto}://{dom}")
+                })
+                .unwrap_or_else(|| config.app_url.clone())
+        } else {
+            config.app_url.clone()
+        };
+
         // Derive the API domain from config or fall back to "api-<domain>".
-        let raw_domain = config.app_url
+        let raw_domain = effective_app_url
             .trim_start_matches("https://")
             .trim_start_matches("http://")
             .split('/')
             .next()
-            .unwrap_or(&config.app_url)
+            .unwrap_or(&effective_app_url)
             .split(':')
             .next()
-            .unwrap_or(&config.app_url);
+            .unwrap_or(&effective_app_url);
         let default_api_domain = format!("api-{raw_domain}");
         let api_domain = config.api_domain.as_deref().unwrap_or(&default_api_domain);
 
         write_shipyard_traefik_config(
-            &config.app_url,
+            &effective_app_url,
             api_domain,
             &config.registry.hostname,
             dir,
@@ -1106,6 +1124,12 @@ async fn write_shipyard_traefik_config(
         .unwrap_or(app_url);
 
     let is_https = app_url.starts_with("https://");
+    let router_ep = if is_https { entrypoint_https } else { entrypoint_http };
+    let router_tls = if is_https {
+        format!("\n      tls:\n        certResolver: {cert_resolver}")
+    } else {
+        String::new()
+    };
     let static_entrypoints = if is_https { entrypoint_https } else { entrypoint_http };
     let static_tls = if is_https { "      tls: {}" } else { "" };
 
@@ -1114,49 +1138,44 @@ async fn write_shipyard_traefik_config(
   routers:
     shipyard-frontend:
       rule: "Host(`{domain}`)"
-      entryPoints: [{entrypoint_https}]
-      service: shipyard-frontend
-      tls:
-        certResolver: {cert_resolver}
+      entryPoints: [{router_ep}]
+      service: shipyard-frontend{router_tls}
+
+    shipyard-exec-ws:
+      rule: "Host(`{domain}`) && PathRegexp(`^/api/projects/[^/]+/services/[^/]+/exec$`)"
+      priority: 100
+      entryPoints: [{router_ep}]
+      service: shipyard-backend{router_tls}
 
     shipyard-api:
       rule: "Host(`{api_domain}`)"
-      entryPoints: [{entrypoint_https}]
-      service: shipyard-backend
-      tls:
-        certResolver: {cert_resolver}
+      entryPoints: [{router_ep}]
+      service: shipyard-backend{router_tls}
 
     shipyard-registry:
       rule: "Host(`{registry_hostname}`)"
-      entryPoints: [{entrypoint_https}]
+      entryPoints: [{router_ep}]
       service: shipyard-backend
       middlewares:
-        - shipyard-registry-prefix
-      tls:
-        certResolver: {cert_resolver}
+        - shipyard-registry-prefix{router_tls}
 
     shipyard-fn-invoke:
       rule: "Host(`{domain}`) && PathPrefix(`/fn/`)"
-      entryPoints: [{entrypoint_https}]
-      service: shipyard-backend
-      tls:
-        certResolver: {cert_resolver}
+      entryPoints: [{router_ep}]
+      service: shipyard-backend{router_tls}
 
     shipyard-openapi:
       rule: "Host(`{domain}`) && (PathPrefix(`/mcp`) || PathPrefix(`/openapi`) || PathPrefix(`/integration`) || PathPrefix(`/integrations`) || (PathPrefix(`/orgs`) && PathRegexp(`/orgs/[^/]+/apps`)) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_int_`))"
-      entryPoints: [{entrypoint_https}]
-      service: shipyard-backend
-      tls:
-        certResolver: {cert_resolver}
+      priority: 90
+      entryPoints: [{router_ep}]
+      service: shipyard-backend{router_tls}
 
     shipyard-mqtt:
       rule: "Host(`{domain}`) && PathPrefix(`/mqtt`)"
-      entryPoints: [{entrypoint_https}]
+      entryPoints: [{router_ep}]
       service: shipyard-mqtt
       middlewares:
-        - shipyard-mqtt-strip
-      tls:
-        certResolver: {cert_resolver}
+        - shipyard-mqtt-strip{router_tls}
 
     static-sites:
       rule: "HostRegexp(`.+`)"

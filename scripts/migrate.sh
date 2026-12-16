@@ -21,6 +21,7 @@ DRY_RUN=0
 FORCE=0
 CONFIRM_DECOMMISSION=0
 PURGE_DATA=0
+OVERWRITE_PLATFORM_CONFIG=0
 
 usage() {
   cat <<'EOF'
@@ -50,8 +51,9 @@ Options:
   --api-url <url>         Shipyard API base URL (e.g. http://127.0.0.1:3001) for maintenance/reconcile calls
   --api-token <jwt>       Superadmin Bearer token for /api/admin/migration/* calls
   --stop-apps             Pause running app containers during Pass 2 (auto-restored on failure)
-  --dry-run               Preview actions without mutating local/remote state
-  --force                 Bypass SECRET_KEY mismatch guard or second purge prompt
+  --dry-run                    Preview actions without mutating local/remote state
+  --overwrite-platform-config  Replace target traefik/dynamic/shipyard.yml & host configs (off by default)
+  --force                      Bypass SECRET_KEY mismatch guard or second purge prompt
   --confirm-decommission  Skip interactive DECOMMISSION prompt for scripted retirement
   --purge-data            Also remove Docker volumes and DATA_DIR during decommission (DANGEROUS; off by default)
 
@@ -104,8 +106,9 @@ while [[ $# -gt 0 ]]; do
     --api-url)              API_URL="$2"; shift 2 ;;
     --api-token)            API_TOKEN="$2"; shift 2 ;;
     --stop-apps)            STOP_APPS=1; shift ;;
-    --dry-run)              DRY_RUN=1; shift ;;
-    --force)                FORCE=1; shift ;;
+    --dry-run)                   DRY_RUN=1; shift ;;
+    --overwrite-platform-config) OVERWRITE_PLATFORM_CONFIG=1; shift ;;
+    --force)                     FORCE=1; shift ;;
     --confirm-decommission) CONFIRM_DECOMMISSION=1; shift ;;
     --purge-data)           PURGE_DATA=1; shift ;;
     --help|-h)              usage; exit 0 ;;
@@ -273,11 +276,22 @@ cmd_sync() {
   else
     ssh "${ssh_opts[@]}" "$TARGET_HOST" "mkdir -p '${SHIPYARD_DIR}/data' '${SHIPYARD_DIR}/migration-staging'"
     rsync -aHAX --numeric-ids -e "$rsync_rsh" "${excludes[@]}" "${DATA_DIR}/" "${TARGET_HOST}:${SHIPYARD_DIR}/data/"
-    for extra in traefik traefik.yml rmqtt.toml; do
-      if [[ -e "${SHIPYARD_DIR}/${extra}" ]]; then
-        rsync -aHAX -e "$rsync_rsh" "${SHIPYARD_DIR}/${extra}" "${TARGET_HOST}:${SHIPYARD_DIR}/"
+    if [[ "$OVERWRITE_PLATFORM_CONFIG" == "1" ]]; then
+      for extra in traefik traefik.yml rmqtt.toml; do
+        if [[ -e "${SHIPYARD_DIR}/${extra}" ]]; then
+          rsync -aHAX -e "$rsync_rsh" "${SHIPYARD_DIR}/${extra}" "${TARGET_HOST}:${SHIPYARD_DIR}/"
+        fi
+      done
+    else
+      if [[ -d "${SHIPYARD_DIR}/traefik" ]]; then
+        rsync -aHAX --exclude=shipyard.yml --exclude=shipyard.yaml --exclude=traefik.yml -e "$rsync_rsh" "${SHIPYARD_DIR}/traefik/" "${TARGET_HOST}:${SHIPYARD_DIR}/traefik/"
       fi
-    done
+      for extra in traefik.yml rmqtt.toml; do
+        if [[ -e "${SHIPYARD_DIR}/${extra}" ]]; then
+          rsync -aHAX --ignore-existing -e "$rsync_rsh" "${SHIPYARD_DIR}/${extra}" "${TARGET_HOST}:${SHIPYARD_DIR}/"
+        fi
+      done
+    fi
     if [[ "$INCLUDE_ENV" == "1" && -f "$ENV_FILE" ]]; then
       rsync -a -e "$rsync_rsh" "$ENV_FILE" "${TARGET_HOST}:${SHIPYARD_DIR}/.env"
     fi
@@ -427,11 +441,35 @@ cmd_restore() {
     fi
   fi
 
-  for extra in traefik traefik.yml rmqtt.toml docker-compose.yml; do
-    if [[ -e "${tmp}/files/${extra}" ]]; then
-      cp -a "${tmp}/files/${extra}" "${SHIPYARD_DIR}/"
+  if [[ "$OVERWRITE_PLATFORM_CONFIG" == "1" ]]; then
+    for extra in traefik traefik.yml rmqtt.toml docker-compose.yml; do
+      if [[ -e "${tmp}/files/${extra}" ]]; then
+        cp -a "${tmp}/files/${extra}" "${SHIPYARD_DIR}/"
+      fi
+    done
+  else
+    if [[ -d "${tmp}/files/traefik" ]]; then
+      mkdir -p "${SHIPYARD_DIR}/traefik/dynamic"
+      if [[ -f "${tmp}/files/traefik/traefik.yml" && ! -f "${SHIPYARD_DIR}/traefik/traefik.yml" ]]; then
+        cp -a "${tmp}/files/traefik/traefik.yml" "${SHIPYARD_DIR}/traefik/traefik.yml"
+      fi
+      if [[ -d "${tmp}/files/traefik/dynamic" ]]; then
+        while IFS= read -r -d '' f; do
+          base="$(basename "$f")"
+          if [[ "$base" == "shipyard.yml" || "$base" == "shipyard.yaml" ]]; then
+            log "Preserving target ${SHIPYARD_DIR}/traefik/dynamic/${base} (pass --overwrite-platform-config to replace)."
+            continue
+          fi
+          cp -a "$f" "${SHIPYARD_DIR}/traefik/dynamic/${base}"
+        done < <(find "${tmp}/files/traefik/dynamic" -maxdepth 1 -type f -print0)
+      fi
     fi
-  done
+    for extra in traefik.yml rmqtt.toml docker-compose.yml; do
+      if [[ -e "${tmp}/files/${extra}" && ! -e "${SHIPYARD_DIR}/${extra}" ]]; then
+        cp -a "${tmp}/files/${extra}" "${SHIPYARD_DIR}/"
+      fi
+    done
+  fi
 
   if [[ -f "${SHIPYARD_DIR}/docker-compose.yml" ]]; then
     log "Starting PostgreSQL before restore..."

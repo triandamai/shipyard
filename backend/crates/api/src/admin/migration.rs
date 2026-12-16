@@ -229,6 +229,8 @@ pub struct ImportRequest {
     pub auto_reconcile: bool,
     #[serde(default)]
     pub rebuild_missing_git_images: bool,
+    #[serde(default)]
+    pub overwrite_platform_config: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,6 +247,8 @@ pub struct SetupRestoreRequest {
     pub auto_reconcile: bool,
     #[serde(default)]
     pub rebuild_missing_git_images: bool,
+    #[serde(default)]
+    pub overwrite_platform_config: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -488,6 +492,19 @@ pub(crate) fn safe_storage_filename(name: &str) -> AppResult<String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+const HOST_PLATFORM_CONFIG_KEYS: &[&str] = &[
+    "main_domain",
+    "traefik_network",
+    "traefik_entrypoint_http",
+    "traefik_entrypoint_https",
+    "traefik_cert_resolver",
+];
+
+pub(crate) fn is_platform_traefik_file(rel: &str) -> bool {
+    let trimmed = rel.trim_matches('/');
+    trimmed.eq_ignore_ascii_case("shipyard.yml") || trimmed.eq_ignore_ascii_case("shipyard.yaml")
 }
 
 pub(crate) fn generate_pull_token() -> (String, String) {
@@ -736,6 +753,77 @@ fn validate_passphrase(passphrase: &str) -> Result<(), ApiAppError> {
         ))));
     }
     Ok(())
+}
+
+/// Clean surrounding quotes and whitespace from a pasted Pull URL, then verify it is
+/// an absolute `http(s)://.../migration/pull/ship_mig_...` URL before calling `reqwest`.
+fn normalize_and_validate_pull_url(raw: &str) -> AppResult<reqwest::Url> {
+    let mut cleaned = raw.trim().to_string();
+    loop {
+        let stripped = cleaned
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| cleaned.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .or_else(|| cleaned.strip_prefix('`').and_then(|s| s.strip_suffix('`')));
+        match stripped {
+            Some(inner) => cleaned = inner.trim().to_string(),
+            None => break,
+        }
+    }
+    cleaned.retain(|c| !matches!(c, '\r' | '\n' | '\t' | ' '));
+
+    if cleaned.is_empty() {
+        return Err(AppError::BadRequest("One-time Pull URL is required".into()));
+    }
+
+    if cleaned.starts_with('/') || cleaned.starts_with("ship_mig_") {
+        return Err(AppError::BadRequest(
+            "Invalid Pull URL: missing source server host. Paste the full URL (e.g. https://old-server.example.com/api/migration/pull/ship_mig_...).".into(),
+        ));
+    }
+
+    if !cleaned.starts_with("http://") && !cleaned.starts_with("https://") {
+        if !cleaned.contains("://") {
+            return Err(AppError::BadRequest(format!(
+                "Invalid Pull URL: missing 'https://' or 'http://' prefix. Try 'https://{cleaned}' (or 'http://{cleaned}' if the source server does not use HTTPS)."
+            )));
+        }
+        return Err(AppError::BadRequest(
+            "Invalid Pull URL: scheme must be 'https://' or 'http://'.".into(),
+        ));
+    }
+
+    let parsed = reqwest::Url::parse(&cleaned)
+        .map_err(|e| AppError::BadRequest(format!("Invalid Pull URL: {e}")))?;
+
+    if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
+        return Err(AppError::BadRequest(
+            "Invalid Pull URL: missing source server hostname or IP address.".into(),
+        ));
+    }
+
+    if !parsed.path().contains("/migration/pull/ship_mig_") {
+        return Err(AppError::BadRequest(
+            "Invalid Pull URL: URL path must point to '/api/migration/pull/ship_mig_...'. Generate a One-Time Pull URL on the source server in Admin -> Migration.".into(),
+        ));
+    }
+
+    Ok(parsed)
+}
+
+fn format_http_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut out = err.to_string();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !out.contains(&s) {
+            out.push_str(": ");
+            out.push_str(&s);
+        }
+        cur = src.source();
+    }
+    out
 }
 
 fn migrations_dir(data_dir: &str) -> PathBuf {
@@ -1785,7 +1873,7 @@ async fn upload_bundle(
 async fn start_import(
     State(state): State<AppState>,
     auth: AuthUser,
-    Json(req): Json<ImportRequest>,
+    Json(mut req): Json<ImportRequest>,
 ) -> Result<(StatusCode, Json<ApiResponse<MigrationJobRecord>>), ApiAppError> {
     require_superadmin(&state.db, auth.user_id).await?;
     validate_passphrase(&req.passphrase)?;
@@ -1796,10 +1884,10 @@ async fn start_import(
         None
     };
 
-    if req.source == "http_pull" && req.pull_url.as_deref().unwrap_or("").trim().is_empty() {
-        return Err(ApiAppError(AppError::BadRequest(
-            "pull_url is required when source is 'http_pull'".into(),
-        )));
+    if req.source == "http_pull" {
+        let raw = req.pull_url.as_deref().unwrap_or("");
+        let validated = normalize_and_validate_pull_url(raw).map_err(ApiAppError)?;
+        req.pull_url = Some(validated.to_string());
     }
     if req.source == "local"
         && req.storage_key.as_deref().unwrap_or("").trim().is_empty()
@@ -1887,7 +1975,7 @@ async fn start_import(
 
 pub async fn setup_restore(
     State(state): State<AppState>,
-    Json(req): Json<SetupRestoreRequest>,
+    Json(mut req): Json<SetupRestoreRequest>,
 ) -> Result<Json<ApiResponse<SetupRestoreResponse>>, ApiAppError> {
     if crate::setup::is_initialized(&state.db).await {
         return Err(ApiAppError(AppError::Conflict(
@@ -1900,11 +1988,9 @@ pub async fn setup_restore(
     let s3_backend = if req.source == "s3" {
         Some(resolve_s3_storage(&state, req.s3.as_ref()).await?)
     } else if req.source == "http_pull" {
-        if req.pull_url.as_deref().unwrap_or("").trim().is_empty() {
-            return Err(ApiAppError(AppError::BadRequest(
-                "pull_url is required when source is 'http_pull'".into(),
-            )));
-        }
+        let raw = req.pull_url.as_deref().unwrap_or("");
+        let validated = normalize_and_validate_pull_url(raw).map_err(ApiAppError)?;
+        req.pull_url = Some(validated.to_string());
         None
     } else {
         return Err(ApiAppError(AppError::BadRequest(
@@ -1942,6 +2028,7 @@ pub async fn setup_restore(
         allow_secret_key_mismatch: req.allow_secret_key_mismatch,
         auto_reconcile: req.auto_reconcile,
         rebuild_missing_git_images: req.rebuild_missing_git_images,
+        overwrite_platform_config: req.overwrite_platform_config,
     };
 
     // During /setup/restore, disable maintenance mode after completion so the operator can sign in immediately.
@@ -1990,23 +2077,32 @@ async fn run_import_pipeline(
                 Err(AppError::BadRequest("Missing local bundle reference".into()))
             }
         }
-        "http_pull" => {
-            match req.pull_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                None => Err(AppError::BadRequest("Missing pull_url".into())),
-                Some(url) => match state.http_client.get(url).send().await {
-                    Err(e) => Err(AppError::Internal(format!("HTTP pull failed: {e}"))),
-                    Ok(resp) if !resp.status().is_success() => Err(AppError::Internal(format!(
-                        "Source server returned HTTP {} on pull URL",
+        "http_pull" => match req.pull_url.as_deref() {
+            None => Err(AppError::BadRequest("Missing pull_url".into())),
+            Some(raw) => match normalize_and_validate_pull_url(raw) {
+                Err(e) => Err(e),
+                Ok(parsed_url) => match state.http_client.get(parsed_url).send().await {
+                    Err(e) => Err(AppError::Internal(format!(
+                        "HTTP pull failed: {}",
+                        format_http_error(&e)
+                    ))),
+                    Ok(resp) if !resp.status().is_success() => Err(AppError::BadRequest(format!(
+                        "Source server returned HTTP {} on pull URL (token may be expired or already used)",
                         resp.status()
                     ))),
                     Ok(resp) => resp
                         .bytes()
                         .await
                         .map(|b| (b.to_vec(), None))
-                        .map_err(|e| AppError::Internal(format!("Read HTTP pull body: {e}"))),
+                        .map_err(|e| {
+                            AppError::Internal(format!(
+                                "Read HTTP pull body: {}",
+                                format_http_error(&e)
+                            ))
+                        }),
                 },
-            }
-        }
+            },
+        },
         "s3" => match s3_backend {
             None => Err(AppError::BadRequest("S3 backend missing".into())),
             Some(s3) => match req.s3_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2082,8 +2178,9 @@ async fn run_import_pipeline(
     let restore_files = req.restore_files;
     let restore_db = req.restore_db;
     let allow_mismatch = req.allow_secret_key_mismatch;
+    let overwrite_platform_config = req.overwrite_platform_config;
 
-    let extract_result: AppResult<MigrationManifest> = tokio::task::spawn_blocking(move || -> AppResult<MigrationManifest> {
+    let extract_result: AppResult<(MigrationManifest, bool, bool)> = tokio::task::spawn_blocking(move || -> AppResult<(MigrationManifest, bool, bool)> {
         let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
             .map_err(|e| AppError::BadRequest(format!("Invalid ZIP payload inside bundle: {e}")))?;
 
@@ -2109,6 +2206,8 @@ async fn run_import_pipeline(
 
         // Pass 1 (read-only pre-flight): validate EVERY archive entry path and dump presence BEFORE any file writes.
         let mut has_db_dump = false;
+        let mut preserved_platform_traefik = false;
+        let mut overwrote_platform_traefik = false;
         for i in 0..archive.len() {
             let file = archive
                 .by_index(i)
@@ -2190,6 +2289,16 @@ async fn run_import_pipeline(
                         continue;
                     }
                     let dst = safe_extract_path(Path::new(tdir), rel)?;
+                    if is_platform_traefik_file(rel) {
+                        if !overwrite_platform_config {
+                            preserved_platform_traefik = true;
+                            continue;
+                        }
+                        if dst.exists() {
+                            let _ = std::fs::copy(&dst, dst.with_file_name("shipyard.yml.pre-migration.bak"));
+                        }
+                        overwrote_platform_traefik = true;
+                    }
                     if file.is_dir() {
                         std::fs::create_dir_all(&dst).map_err(|e| {
                             AppError::Internal(format!("Mkdir {}: {e}", dst.display()))
@@ -2211,14 +2320,14 @@ async fn run_import_pipeline(
             }
         }
 
-        Ok(manifest)
+        Ok((manifest, preserved_platform_traefik, overwrote_platform_traefik))
     })
     .await
     .map_err(|e| AppError::Internal(format!("Archive extract task error: {e}")))
     .and_then(|r| r);
 
-    let manifest = match extract_result {
-        Ok(m) => m,
+    let (manifest, preserved_platform_traefik, overwrote_platform_traefik) = match extract_result {
+        Ok(v) => v,
         Err(e) => {
             if !prev_maintenance {
                 let _ = set_maintenance_persisted(&state, false, None).await;
@@ -2226,6 +2335,27 @@ async fn run_import_pipeline(
             return Err(e);
         }
     };
+
+    if preserved_platform_traefik {
+        append_job_log(
+            &state,
+            job_id,
+            &mut logs,
+            "info",
+            "Preserved target server's platform Traefik config (shipyard.yml)",
+        )
+        .await;
+    }
+    if overwrote_platform_traefik {
+        append_job_log(
+            &state,
+            job_id,
+            &mut logs,
+            "info",
+            "Replaced platform Traefik config (shipyard.yml) with source bundle version (backup saved to shipyard.yml.pre-migration.bak)",
+        )
+        .await;
+    }
 
     if manifest.secret_key_fingerprint != secret_fingerprint(&state.config.auth.secret_key) {
         warnings.push(
@@ -2271,6 +2401,16 @@ async fn run_import_pipeline(
             }
         }
 
+        let saved_host_settings: Vec<(String, serde_json::Value)> = if !req.overwrite_platform_config {
+            sqlx::query_as("SELECT key, value FROM system_config WHERE key = ANY($1)")
+                .bind(HOST_PLATFORM_CONFIG_KEYS)
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         append_job_log(&state, job_id, &mut logs, "info", "Restoring PostgreSQL database via pg_restore").await;
         if let Err(err_msg) = run_pg_restore_custom(&state.config.database.url, &dump_file).await {
             return Err(AppError::Internal(format!("pg_restore failed: {err_msg}")).into());
@@ -2280,6 +2420,27 @@ async fn run_import_pipeline(
         shipyard_db::run_migrations(&state.db)
             .await
             .map_err(|e| AppError::Database(format!("Post-restore sqlx migrate: {e}")))?;
+
+        if !req.overwrite_platform_config {
+            sqlx::query("DELETE FROM system_config WHERE key = ANY($1)")
+                .bind(HOST_PLATFORM_CONFIG_KEYS)
+                .execute(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+
+            for (k, v) in &saved_host_settings {
+                sqlx::query(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES ($1, $2, NOW())
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+                )
+                .bind(k)
+                .bind(v)
+                .execute(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            }
+        }
+        crate::cache::del(&state.redis, "settings").await;
 
         // Re-upsert active import job & maintenance state because pg_restore replaced DB tables.
         let logs_json = serde_json::to_value(&logs).unwrap_or_else(|_| serde_json::json!([]));
@@ -3774,5 +3935,67 @@ mod tests {
         assert_eq!(extract_pg_server_major(stderr), Some(16));
         assert_eq!(pg_mismatch_major(stderr), Some(16));
         assert_eq!(pg_mismatch_major("connection refused"), None);
+    }
+
+    #[test]
+    fn validates_and_normalizes_pull_urls() {
+        let valid_https = normalize_and_validate_pull_url(
+            "https://old.example.com/api/migration/pull/ship_mig_abcdef1234",
+        )
+        .unwrap();
+        assert_eq!(
+            valid_https.as_str(),
+            "https://old.example.com/api/migration/pull/ship_mig_abcdef1234"
+        );
+
+        let valid_http = normalize_and_validate_pull_url(
+            "http://192.168.1.10:3000/api/migration/pull/ship_mig_abcdef1234",
+        )
+        .unwrap();
+        assert_eq!(
+            valid_http.as_str(),
+            "http://192.168.1.10:3000/api/migration/pull/ship_mig_abcdef1234"
+        );
+
+        let wrapped = normalize_and_validate_pull_url(
+            "  \"https://old.example.com/api/migration/pull/\nship_mig_abcdef1234\"  ",
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped.as_str(),
+            "https://old.example.com/api/migration/pull/ship_mig_abcdef1234"
+        );
+
+        let err_ip = normalize_and_validate_pull_url(
+            "1.2.3.4:3000/api/migration/pull/ship_mig_abc",
+        )
+        .unwrap_err();
+        assert!(err_ip.to_string().contains("missing 'https://' or 'http://' prefix"));
+
+        let err_domain = normalize_and_validate_pull_url(
+            "old.example.com/api/migration/pull/ship_mig_abc",
+        )
+        .unwrap_err();
+        assert!(err_domain.to_string().contains("missing 'https://' or 'http://' prefix"));
+
+        let err_rel = normalize_and_validate_pull_url("/api/migration/pull/ship_mig_abc").unwrap_err();
+        assert!(err_rel.to_string().contains("missing source server host"));
+
+        let err_tok = normalize_and_validate_pull_url("ship_mig_abc").unwrap_err();
+        assert!(err_tok.to_string().contains("missing source server host"));
+
+        let err_path =
+            normalize_and_validate_pull_url("https://old.example.com/admin/migration").unwrap_err();
+        assert!(err_path.to_string().contains("/api/migration/pull/ship_mig_"));
+    }
+
+    #[test]
+    fn identifies_platform_traefik_config_files() {
+        assert!(is_platform_traefik_file("shipyard.yml"));
+        assert!(is_platform_traefik_file("/shipyard.yml"));
+        assert!(is_platform_traefik_file("SHIPYARD.YAML"));
+        assert!(!is_platform_traefik_file("my-app.yml"));
+        assert!(!is_platform_traefik_file("dormant-0193a1b2-c3d4-7e5f-8071-8293a4b5c6d7.yml"));
+        assert!(!is_platform_traefik_file("sub/shipyard.yml"));
     }
 }
