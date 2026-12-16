@@ -512,11 +512,12 @@
 
 <style>
 	.page {
-		padding: 28px 32px 40px;
+		padding: 4px 0 32px;
 		display: flex;
 		flex-direction: column;
 		gap: 24px;
-		max-width: 900px;
+		width: 100%;
+		box-sizing: border-box;
 	}
 
 	/* ── Stat cards ── */

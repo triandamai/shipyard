@@ -3,7 +3,14 @@
 	import { api } from '$lib/api/client';
 	import type { Plan } from '$lib/api/types';
 	import {
+		Plus, Pencil, Cpu, MemoryStick, Server, Layers, CreditCard, Sparkles, CheckCircle2, Ban
+	} from '@lucide/svelte';
+	import {
 		PageHeader,
+		StatCard,
+		SectionLabel,
+		IconBadge,
+		Badge,
 		Card,
 		Toggle,
 		Button,
@@ -21,9 +28,6 @@
 		return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`;
 	}
 
-	// -1 is the "unlimited" sentinel on these quota-style fields (same
-	// convention as orgs' quota modal) — render it as ∞ rather than the
-	// literal number. Matches this page's pre-migration formatting exactly.
 	function fmtLimit(n: number): string {
 		return n === -1 ? '∞' : String(n);
 	}
@@ -33,23 +37,6 @@
 	let error = $state<string | null>(null);
 	let saving = $state<string | null>(null);
 
-	// ── Shared 9-field numeric quota grid ───────────────────────────────────
-	// Same fields/shape as orgs' quota modal (Task 41): cpu_cores, memory_mb,
-	// max_replicas, node_count, max_members, max_projects, max_orgs,
-	// max_parallel_deployments, max_git_providers. Reused as-is by both the
-	// Create and Edit modals below.
-	//
-	// NOTE: a type="number" TextField numerically coerces its bound value on
-	// every edit (Svelte checks the live DOM input's own `type` at runtime,
-	// regardless of how dynamic the `type` prop looked at the call site) — so
-	// these form fields are strings only until the user touches one, at which
-	// point that field becomes a real JS number. planNumber() below normalizes
-	// either shape before building the save payload for the backend's
-	// strict numeric-typed plan endpoint. A previous task (orgs' quota-edit
-	// modal, which this modal explicitly reuses the pattern from) originally
-	// wrote this helper as `(raw: string) => raw.trim()...` and crashed with
-	// "raw.trim is not a function" the instant a numeric field was edited,
-	// leaving Save stuck on "Saving…" forever with no visible error.
 	type QuotaKey =
 		| 'cpu_cores'
 		| 'memory_mb'
@@ -63,16 +50,19 @@
 
 	type QuotaFormFields = Record<QuotaKey, string>;
 
-	const quotaFieldDefs: { key: QuotaKey; label: string; hint?: string }[] = [
-		{ key: 'cpu_cores', label: 'CPU Cores' },
-		{ key: 'memory_mb', label: 'Memory (MB)' },
-		{ key: 'max_replicas', label: 'Max Replicas', hint: '-1 = unlimited' },
-		{ key: 'node_count', label: 'Node Count' },
-		{ key: 'max_members', label: 'Max Members', hint: '-1 = unlimited' },
-		{ key: 'max_projects', label: 'Max Projects', hint: '-1 = unlimited' },
-		{ key: 'max_orgs', label: 'Max Orgs', hint: '-1 = unlimited' },
-		{ key: 'max_parallel_deployments', label: 'Parallel Deployments', hint: '-1 = unlimited' },
-		{ key: 'max_git_providers', label: 'Max Git Providers', hint: '-1 = unlimited' }
+	const computeFieldDefs: { key: QuotaKey; label: string; hint?: string }[] = [
+		{ key: 'cpu_cores',    label: 'CPU Cores' },
+		{ key: 'memory_mb',    label: 'Memory (MB)' },
+		{ key: 'node_count',   label: 'Node Count' },
+		{ key: 'max_replicas', label: 'Max Replicas', hint: '-1 = unlimited' }
+	];
+
+	const workspaceFieldDefs: { key: QuotaKey; label: string; hint?: string }[] = [
+		{ key: 'max_projects',             label: 'Max Projects',          hint: '-1 = unlimited' },
+		{ key: 'max_members',              label: 'Max Members',           hint: '-1 = unlimited' },
+		{ key: 'max_orgs',                 label: 'Max Organizations',     hint: '-1 = unlimited' },
+		{ key: 'max_parallel_deployments', label: 'Parallel Deployments',  hint: '-1 = unlimited' },
+		{ key: 'max_git_providers',        label: 'Max Git Providers',     hint: '-1 = unlimited' }
 	];
 
 	function emptyQuotaForm(): QuotaFormFields {
@@ -89,13 +79,6 @@
 		};
 	}
 
-	// `raw` is typed `string | number` defensively: a type="number" TextField
-	// bound via a computed member expression (`form[field.key]`) inside an
-	// {#each} loop can end up holding a real JS number at runtime the instant
-	// the user edits that field, not just a numeric string. -1 is a valid
-	// sentinel ("unlimited"); blank or non-numeric input falls back to 0
-	// rather than being sent to the backend as a string.
-	// Blank = never sleeps (null); otherwise whole days >= 1.
 	function dormantDays(raw: string | number | null): number | null {
 		const trimmed = String(raw ?? '').trim();
 		if (trimmed === '') return null;
@@ -131,10 +114,6 @@
 	}
 
 	// ── Create modal ─────────────────────────────────────────────────────────
-	// 11 fields total: name, price/mo, + the 9 shared quota fields above —
-	// plus an Enabled toggle. The Edit modal (below) exposes the same
-	// price_monthly field too — the pre-migration page let admins edit price
-	// after creation, so this migration preserves that.
 	let showCreate = $state(false);
 	let creating = $state(false);
 	let createError = $state<string | null>(null);
@@ -190,8 +169,6 @@
 				await load();
 			}
 		} catch (e) {
-			// Belt-and-suspenders: an unexpected error here must never leave the
-			// modal permanently stuck mid-save with no feedback.
 			createError = e instanceof Error ? e.message : 'Failed to create plan.';
 		} finally {
 			creating = false;
@@ -199,14 +176,6 @@
 	}
 
 	// ── Edit modal ───────────────────────────────────────────────────────────
-	// The same 9 shared quota fields as orgs' quota modal, plus name, enabled,
-	// and price_monthly (11 fields total). The pre-migration page's planFields
-	// array had price_monthly as its first entry and was shared verbatim by
-	// both the Create and Edit modal templates — i.e. price was always
-	// editable after creation too. (Confirmed against pre-migration source;
-	// an earlier draft of this migration read too much into the task brief's
-	// paraphrased "9 numeric fields... plus name+enabled" description for
-	// Edit and dropped price here, which was a behavior regression — fixed.)
 	let editModalOpen = $state(false);
 	let editPlan = $state<Plan | null>(null);
 	let editSaving = $state(false);
@@ -254,8 +223,6 @@
 		editError = null;
 	}
 
-	// Modal can also close itself (Escape key / backdrop click) without going
-	// through closeEdit() — keep the rest of the edit state in sync either way.
 	$effect(() => {
 		if (!editModalOpen && editPlan) {
 			editPlan = null;
@@ -296,103 +263,237 @@
 			editSaving = false;
 		}
 	}
+
+	function planTone(plan: Plan): 'green' | 'blue' | 'purple' {
+		if (plan.price_monthly === 0) return 'green';
+		if (plan.price_monthly >= 99) return 'purple';
+		return 'blue';
+	}
+
+	let activeCount = $derived(plans.filter((p) => p.enabled).length);
+	let paidCount = $derived(plans.filter((p) => p.price_monthly > 0).length);
 </script>
 
-<PageHeader title="Subscription Plans" subtitle="Manage available plans for organizations.">
-	{#snippet actions()}
-		<Button size="sm" onclick={openCreate}>+ New Plan</Button>
-	{/snippet}
-</PageHeader>
+<div class="pl-page">
+	<PageHeader
+		eyebrow="Billing & Quotas"
+		title="Subscription Plans"
+		subtitle="Configure pricing tiers, compute allocations, workspace limits, and idle sleep policies."
+	>
+		{#snippet actions()}
+			<Button size="sm" onclick={openCreate}>
+				<Plus size={14} />
+				New Plan
+			</Button>
+		{/snippet}
+	</PageHeader>
 
-{#if loading}
-	<div class="pl-grid">
-		{#each [0, 1, 2] as _}
-			<Card padding="18px">
-				<Skeleton variant="text" width="90px" />
-				<div class="pl-sk-gap"></div>
-				<Skeleton variant="row" height="100px" />
-			</Card>
-		{/each}
-	</div>
-{:else if error}
-	<InlineAlert tone="error">{error}</InlineAlert>
-{:else if plans.length === 0}
-	<EmptyState message="No plans yet." sub="Create one to get started." />
-{:else}
-	<div class="pl-grid">
-		{#each plans as plan (plan.id)}
-			<Card padding="18px">
-				<div class="pl-card" class:pl-card--disabled={!plan.enabled}>
-					<div class="pl-hdr">
-						<div>
-							<span class="pl-name">{plan.name}</span>
-							<span class="pl-price">{plan.price_monthly > 0 ? `$${plan.price_monthly}/mo` : 'Free'}</span>
-						</div>
-						<div class="pl-hdr-r">
-							<div
-								class="pl-toggle-wrap"
-								role="button"
-								tabindex="0"
-								aria-label="Toggle plan enabled"
-								onclick={() => toggleEnabled(plan)}
-								onkeydown={(e) => {
-									if (e.key === 'Enter' || e.key === ' ') {
-										e.preventDefault();
-										toggleEnabled(plan);
-									}
-								}}
-							>
-								<Toggle checked={plan.enabled} disabled={saving === plan.id} label="Enabled" />
+	{#if loading}
+		<div class="pl-summary">
+			{#each [0, 1, 2] as _}
+				<Skeleton variant="card" height="92px" />
+			{/each}
+		</div>
+		<div class="pl-grid">
+			{#each [0, 1, 2] as _}
+				<Card padding="18px">
+					<Skeleton variant="text" width="110px" />
+					<div class="pl-sk-gap"></div>
+					<Skeleton variant="row" height="160px" />
+				</Card>
+			{/each}
+		</div>
+	{:else if error}
+		<InlineAlert tone="error">{error}</InlineAlert>
+	{:else if plans.length === 0}
+		<EmptyState message="No plans yet." sub="Create a subscription tier to assign workspace quotas and pricing.">
+			{#snippet icon()}<CreditCard size={24} />{/snippet}
+			{#snippet action()}
+				<Button size="sm" onclick={openCreate}>
+					<Plus size={14} />
+					Create First Plan
+				</Button>
+			{/snippet}
+		</EmptyState>
+	{:else}
+		<div class="pl-summary">
+			<StatCard tone="blue" value={plans.length} label="Configured Tiers" sub="Available in workspace billing">
+				{#snippet icon()}<Layers size={17} />{/snippet}
+			</StatCard>
+			<StatCard tone="green" value={activeCount} label="Active Plans" sub="{plans.length - activeCount} disabled">
+				{#snippet icon()}<CheckCircle2 size={17} />{/snippet}
+			</StatCard>
+			<StatCard tone="purple" value={paidCount} label="Paid Tiers" sub="Subscription billing enabled">
+				{#snippet icon()}<CreditCard size={17} />{/snippet}
+			</StatCard>
+		</div>
+
+		<div class="pl-grid">
+			{#each plans as plan (plan.id)}
+				{@const tone = planTone(plan)}
+				<Card padding="none">
+					<div class="pl-card" class:pl-card--disabled={!plan.enabled}>
+						<div class="pl-hdr">
+							<div class="pl-hdr-top">
+								<div class="pl-identity">
+									<IconBadge {tone} size={38}>
+										{#if tone === 'purple'}<Sparkles size={17} />
+										{:else if tone === 'green'}<Layers size={17} />
+										{:else}<CreditCard size={17} />{/if}
+									</IconBadge>
+									<div class="pl-title-col">
+										<div class="pl-name-row">
+											<span class="pl-name">{plan.name}</span>
+											{#if plan.enabled}
+												<Badge tone="green">Active</Badge>
+											{:else}
+												<Badge tone="neutral"><Ban size={11} /> Disabled</Badge>
+											{/if}
+										</div>
+										<div class="pl-price-row">
+											{#if plan.price_monthly > 0}
+												<span class="pl-price-amt">${plan.price_monthly}</span>
+												<span class="pl-price-unit">/ month</span>
+											{:else}
+												<span class="pl-price-amt">Free</span>
+												<span class="pl-price-unit">Default starter tier</span>
+											{/if}
+										</div>
+									</div>
+								</div>
+								<div class="pl-hdr-actions">
+									<div
+										class="pl-toggle-wrap"
+										role="button"
+										tabindex="0"
+										aria-label="Toggle plan enabled"
+										onclick={() => toggleEnabled(plan)}
+										onkeydown={(e) => {
+											if (e.key === 'Enter' || e.key === ' ') {
+												e.preventDefault();
+												toggleEnabled(plan);
+											}
+										}}
+									>
+										<Toggle checked={plan.enabled} disabled={saving === plan.id} label="Enabled" />
+									</div>
+									<Button variant="secondary" size="sm" onclick={() => openEdit(plan)}>
+										<Pencil size={13} />
+										Edit
+									</Button>
+								</div>
 							</div>
-							<Button variant="secondary" size="sm" onclick={() => openEdit(plan)}>Edit</Button>
+						</div>
+
+						<div class="pl-body">
+							<div class="pl-group">
+								<SectionLabel>Compute &amp; Scaling</SectionLabel>
+								<div class="pl-compute-grid">
+									<div class="pl-tile">
+										<span class="pl-tile-k"><Cpu size={12} /> CPU</span>
+										<span class="pl-tile-v">{fmtLimit(plan.cpu_cores)} vCPU</span>
+									</div>
+									<div class="pl-tile">
+										<span class="pl-tile-k"><MemoryStick size={12} /> Memory</span>
+										<span class="pl-tile-v">{fmtMem(plan.memory_mb)}</span>
+									</div>
+									<div class="pl-tile">
+										<span class="pl-tile-k"><Server size={12} /> Nodes</span>
+										<span class="pl-tile-v">{fmtLimit(plan.node_count)}</span>
+									</div>
+									<div class="pl-tile">
+										<span class="pl-tile-k"><Layers size={12} /> Replicas</span>
+										<span class="pl-tile-v">{fmtLimit(plan.max_replicas)}</span>
+									</div>
+								</div>
+							</div>
+
+							<div class="pl-group">
+								<SectionLabel>Workspace &amp; Lifecycle Quotas</SectionLabel>
+								<div class="pl-limits-grid">
+									<div class="pl-kv">
+										<span class="pl-kv-k">Projects</span>
+										<span class="pl-kv-v">{fmtLimit(plan.max_projects)}</span>
+									</div>
+									<div class="pl-kv">
+										<span class="pl-kv-k">Members</span>
+										<span class="pl-kv-v">{fmtLimit(plan.max_members)}</span>
+									</div>
+									<div class="pl-kv">
+										<span class="pl-kv-k">Organizations</span>
+										<span class="pl-kv-v">{fmtLimit(plan.max_orgs)}</span>
+									</div>
+									<div class="pl-kv">
+										<span class="pl-kv-k">Parallel Deploys</span>
+										<span class="pl-kv-v">{fmtLimit(plan.max_parallel_deployments)}</span>
+									</div>
+									<div class="pl-kv">
+										<span class="pl-kv-k">Git Providers</span>
+										<span class="pl-kv-v">{fmtLimit(plan.max_git_providers)}</span>
+									</div>
+									<div class="pl-kv">
+										<span class="pl-kv-k">Idle Sleep</span>
+										<span class="pl-kv-v">{plan.dormant_after_days ? `${plan.dormant_after_days}d` : 'Never'}</span>
+									</div>
+								</div>
+							</div>
 						</div>
 					</div>
-					{#if !plan.enabled}
-						<span class="pl-disabled-badge">Disabled</span>
-					{/if}
-					<div class="pl-stat-grid">
-						<div class="pl-stat"><span class="pl-stat-l">CPU Cores</span><span class="pl-stat-v">{fmtLimit(plan.cpu_cores)}</span></div>
-						<div class="pl-stat"><span class="pl-stat-l">Memory</span><span class="pl-stat-v">{fmtMem(plan.memory_mb)}</span></div>
-						<div class="pl-stat"><span class="pl-stat-l">Max Replicas</span><span class="pl-stat-v">{fmtLimit(plan.max_replicas)}</span></div>
-						<div class="pl-stat"><span class="pl-stat-l">Nodes</span><span class="pl-stat-v">{fmtLimit(plan.node_count)}</span></div>
-						<div class="pl-stat"><span class="pl-stat-l">Members</span><span class="pl-stat-v">{fmtLimit(plan.max_members)}</span></div>
-						<div class="pl-stat"><span class="pl-stat-l">Projects</span><span class="pl-stat-v">{fmtLimit(plan.max_projects)}</span></div>
-						<div class="pl-stat"><span class="pl-stat-l">Orgs</span><span class="pl-stat-v">{fmtLimit(plan.max_orgs)}</span></div>
-						<div class="pl-stat"><span class="pl-stat-l">Parallel Deploys</span><span class="pl-stat-v">{fmtLimit(plan.max_parallel_deployments)}</span></div>
-						<div class="pl-stat"><span class="pl-stat-l">Git Providers</span><span class="pl-stat-v">{fmtLimit(plan.max_git_providers)}</span></div>
-					</div>
-				</div>
-			</Card>
-		{/each}
-	</div>
-{/if}
+				</Card>
+			{/each}
+		</div>
+	{/if}
+</div>
 
 <!-- ── Create Plan Modal ───────────────────────────────────────────────────── -->
-<Modal bind:open={showCreate} title="Create Plan">
+<Modal bind:open={showCreate} title="Create Plan" maxWidth="600px">
 	{#snippet children()}
 		{#if createError}
 			<InlineAlert tone="error">{createError}</InlineAlert>
 		{/if}
-		<div class="pl-form-grid">
-			<div class="pl-field-wide">
-				<FormField label="Plan Name" for="cf-name">
-					<TextField id="cf-name" placeholder="e.g. Pro" bind:value={createForm.name} />
-				</FormField>
+		<div class="pl-modal-sections">
+			<div class="pl-modal-sec">
+				<SectionLabel>Identity &amp; Pricing</SectionLabel>
+				<div class="pl-form-grid">
+					<FormField label="Plan Name" for="cf-name">
+						<TextField id="cf-name" placeholder="e.g. Harbor Pro" bind:value={createForm.name} />
+					</FormField>
+					<FormField label="Price / Month ($)" hint="0 = free tier" for="cf-price">
+						<TextField id="cf-price" type="number" bind:value={createForm.price_monthly} />
+					</FormField>
+				</div>
+				<div class="pl-status-row">
+					<div>
+						<div class="pl-status-title">Available for selection</div>
+						<div class="pl-status-sub">Expose this plan during onboarding and billing upgrades</div>
+					</div>
+					<Toggle bind:checked={createForm.enabled} label="Enabled" />
+				</div>
 			</div>
-			<FormField label="Price / Month ($)" hint="0 = free" for="cf-price">
-				<TextField id="cf-price" type="number" bind:value={createForm.price_monthly} />
-			</FormField>
-			{#each quotaFieldDefs as field}
-				<FormField label={field.label} hint={field.hint} for="cf-{field.key}">
-					<TextField id="cf-{field.key}" type="number" bind:value={createForm[field.key]} />
-				</FormField>
-			{/each}
-			<FormField label="Sleep after idle (days)" hint="Empty = never" for="cf-dormant">
-				<TextField id="cf-dormant" type="number" placeholder="Never" bind:value={createForm.dormant_after_days} />
-			</FormField>
-			<div class="pl-toggle-field">
-				<Toggle bind:checked={createForm.enabled} label="Enabled" />
-				<span class="pl-toggle-field-lbl">Enabled</span>
+
+			<div class="pl-modal-sec">
+				<SectionLabel>Compute &amp; Scaling</SectionLabel>
+				<div class="pl-form-grid">
+					{#each computeFieldDefs as field}
+						<FormField label={field.label} hint={field.hint} for="cf-{field.key}">
+							<TextField id="cf-{field.key}" type="number" bind:value={createForm[field.key]} />
+						</FormField>
+					{/each}
+				</div>
+			</div>
+
+			<div class="pl-modal-sec">
+				<SectionLabel>Workspace &amp; Lifecycle Quotas</SectionLabel>
+				<div class="pl-form-grid">
+					{#each workspaceFieldDefs as field}
+						<FormField label={field.label} hint={field.hint} for="cf-{field.key}">
+							<TextField id="cf-{field.key}" type="number" bind:value={createForm[field.key]} />
+						</FormField>
+					{/each}
+					<FormField label="Sleep after idle (days)" hint="Blank = never sleep" for="cf-dormant">
+						<TextField id="cf-dormant" type="number" placeholder="Never" bind:value={createForm.dormant_after_days} />
+					</FormField>
+				</div>
 			</div>
 		</div>
 	{/snippet}
@@ -405,31 +506,54 @@
 </Modal>
 
 <!-- ── Edit Plan Modal ─────────────────────────────────────────────────────── -->
-<Modal bind:open={editModalOpen} title={editPlan ? `Edit Plan — ${editPlan.name}` : 'Edit Plan'}>
+<Modal bind:open={editModalOpen} title={editPlan ? `Edit Plan — ${editPlan.name}` : 'Edit Plan'} maxWidth="600px">
 	{#snippet children()}
 		{#if editError}
 			<InlineAlert tone="error">{editError}</InlineAlert>
 		{/if}
-		<div class="pl-form-grid">
-			<div class="pl-field-wide">
-				<FormField label="Plan Name" for="ef-name">
-					<TextField id="ef-name" placeholder="e.g. Pro" bind:value={editForm.name} />
-				</FormField>
+		<div class="pl-modal-sections">
+			<div class="pl-modal-sec">
+				<SectionLabel>Identity &amp; Pricing</SectionLabel>
+				<div class="pl-form-grid">
+					<FormField label="Plan Name" for="ef-name">
+						<TextField id="ef-name" placeholder="e.g. Harbor Pro" bind:value={editForm.name} />
+					</FormField>
+					<FormField label="Price / Month ($)" hint="0 = free tier" for="ef-price">
+						<TextField id="ef-price" type="number" bind:value={editForm.price_monthly} />
+					</FormField>
+				</div>
+				<div class="pl-status-row">
+					<div>
+						<div class="pl-status-title">Available for selection</div>
+						<div class="pl-status-sub">Expose this plan during onboarding and billing upgrades</div>
+					</div>
+					<Toggle bind:checked={editForm.enabled} label="Enabled" />
+				</div>
 			</div>
-			<FormField label="Price / Month ($)" hint="0 = free" for="ef-price">
-				<TextField id="ef-price" type="number" bind:value={editForm.price_monthly} />
-			</FormField>
-			{#each quotaFieldDefs as field}
-				<FormField label={field.label} hint={field.hint} for="ef-{field.key}">
-					<TextField id="ef-{field.key}" type="number" bind:value={editForm[field.key]} />
-				</FormField>
-			{/each}
-			<FormField label="Sleep after idle (days)" hint="Empty = never" for="ef-dormant">
-				<TextField id="ef-dormant" type="number" placeholder="Never" bind:value={editForm.dormant_after_days} />
-			</FormField>
-			<div class="pl-toggle-field">
-				<Toggle bind:checked={editForm.enabled} label="Enabled" />
-				<span class="pl-toggle-field-lbl">Enabled</span>
+
+			<div class="pl-modal-sec">
+				<SectionLabel>Compute &amp; Scaling</SectionLabel>
+				<div class="pl-form-grid">
+					{#each computeFieldDefs as field}
+						<FormField label={field.label} hint={field.hint} for="ef-{field.key}">
+							<TextField id="ef-{field.key}" type="number" bind:value={editForm[field.key]} />
+						</FormField>
+					{/each}
+				</div>
+			</div>
+
+			<div class="pl-modal-sec">
+				<SectionLabel>Workspace &amp; Lifecycle Quotas</SectionLabel>
+				<div class="pl-form-grid">
+					{#each workspaceFieldDefs as field}
+						<FormField label={field.label} hint={field.hint} for="ef-{field.key}">
+							<TextField id="ef-{field.key}" type="number" bind:value={editForm[field.key]} />
+						</FormField>
+					{/each}
+					<FormField label="Sleep after idle (days)" hint="Blank = never sleep" for="ef-dormant">
+						<TextField id="ef-dormant" type="number" placeholder="Never" bind:value={editForm.dormant_after_days} />
+					</FormField>
+				</div>
 			</div>
 		</div>
 	{/snippet}
@@ -442,40 +566,176 @@
 </Modal>
 
 <style>
-	.pl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
-	.pl-sk-gap { height: 10px; }
-
-	.pl-card.pl-card--disabled { opacity: 0.65; }
-	.pl-hdr { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 12px; gap: 8px; }
-	.pl-hdr-r { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
-	.pl-name { font-size: 15px; font-weight: 700; color: var(--text-primary); display: block; letter-spacing: -0.01em; }
-	.pl-price { font-size: 12px; font-weight: 600; color: var(--text-muted); display: block; margin-top: 2px; }
-	.pl-toggle-wrap { display: inline-flex; cursor: pointer; }
-
-	.pl-disabled-badge {
-		display: inline-flex;
-		padding: 2px 9px;
-		border-radius: 999px;
-		font-size: 10.5px;
-		font-weight: 700;
-		background: var(--accent-red-muted);
-		color: var(--accent-red);
-		margin-bottom: 10px;
+	.pl-page {
+		width: 100%;
+		min-width: 0;
+		display: flex;
+		flex-direction: column;
+		gap: 20px;
 	}
 
-	.pl-stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-	.pl-stat { display: flex; justify-content: space-between; padding: 5px 8px; background: var(--bg-hover); border-radius: var(--radius-sm); font-size: 11.5px; }
-	.pl-stat-l { color: var(--text-muted); }
-	.pl-stat-v { font-weight: 700; color: var(--text-primary); font-variant-numeric: tabular-nums; }
+	.pl-summary {
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 14px;
+	}
+	@media (max-width: 760px) {
+		.pl-summary { grid-template-columns: 1fr; }
+	}
 
-	/* 2-column grid, same pattern as orgs' `.qd-grid` (Task 41) / smtp's
-	   `.smtp-row2` (Task 32), sized for this modal's numeric fields. */
-	.pl-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-	.pl-field-wide { grid-column: 1 / -1; }
-	.pl-toggle-field { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; }
-	.pl-toggle-field-lbl { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); }
+	.pl-grid {
+		display: grid;
+		grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+		gap: 18px;
+	}
+	.pl-sk-gap { height: 10px; }
 
-	@media (max-width: 420px) {
+	.pl-card { display: flex; flex-direction: column; }
+	.pl-card.pl-card--disabled { opacity: 0.65; }
+
+	.pl-hdr {
+		padding: 18px 20px;
+		background: var(--md-sys-color-surface-container-low);
+		border-bottom: 1px solid var(--border);
+	}
+	.pl-hdr-top {
+		display: flex;
+		justify-content: space-between;
+		align-items: flex-start;
+		gap: 12px;
+	}
+	.pl-identity {
+		display: flex;
+		align-items: flex-start;
+		gap: 12px;
+		min-width: 0;
+	}
+	.pl-title-col { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+	.pl-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+	.pl-name {
+		font-size: 16px;
+		font-weight: 700;
+		color: var(--text-primary);
+		letter-spacing: -0.015em;
+	}
+	.pl-price-row { display: flex; align-items: baseline; gap: 5px; }
+	.pl-price-amt {
+		font-size: 26px;
+		font-weight: 700;
+		line-height: 1;
+		letter-spacing: -0.03em;
+		color: var(--text-primary);
+		font-variant-numeric: tabular-nums;
+	}
+	.pl-price-unit { font-size: 12px; color: var(--text-muted); font-weight: 500; }
+
+	.pl-hdr-actions {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex-shrink: 0;
+	}
+	.pl-toggle-wrap { display: inline-flex; cursor: pointer; }
+
+	.pl-body {
+		padding: 18px 20px 20px;
+		display: flex;
+		flex-direction: column;
+		gap: 18px;
+	}
+	.pl-group {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+	.pl-group :global(.ui-section-label) { margin-bottom: 0; }
+
+	.pl-compute-grid {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 8px;
+	}
+	.pl-tile {
+		display: flex;
+		flex-direction: column;
+		gap: 4px;
+		padding: 10px 12px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius-md);
+		background: var(--bg-surface);
+	}
+	.pl-tile-k {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--text-muted);
+	}
+	.pl-tile-v {
+		font-size: 15px;
+		font-weight: 700;
+		color: var(--text-primary);
+		font-variant-numeric: tabular-nums;
+	}
+
+	.pl-limits-grid {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 6px 14px;
+		padding: 10px 12px;
+		border-radius: var(--radius-md);
+		background: var(--md-sys-color-surface-container-low);
+		border: 1px solid var(--border);
+	}
+	.pl-kv {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		padding: 4px 0;
+		font-size: 12px;
+	}
+	.pl-kv-k { color: var(--text-muted); }
+	.pl-kv-v {
+		font-weight: 700;
+		color: var(--text-primary);
+		font-family: var(--font-mono);
+		font-variant-numeric: tabular-nums;
+	}
+
+	/* ── Modal Forms ── */
+	.pl-modal-sections {
+		display: flex;
+		flex-direction: column;
+		gap: 20px;
+	}
+	.pl-modal-sec {
+		display: flex;
+		flex-direction: column;
+		gap: 12px;
+	}
+	.pl-modal-sec :global(.ui-section-label) { margin-bottom: 0; }
+	.pl-form-grid {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: 12px;
+	}
+	.pl-status-row {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 12px 14px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius-md);
+		background: var(--md-sys-color-surface-container-low);
+	}
+	.pl-status-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+	.pl-status-sub { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; }
+
+	@media (max-width: 480px) {
+		.pl-grid { grid-template-columns: 1fr; }
 		.pl-form-grid { grid-template-columns: 1fr; }
 	}
 </style>

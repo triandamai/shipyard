@@ -131,7 +131,7 @@ const PLANS = [
 		max_parallel_deployments: 4,
 		max_git_providers: 10,
 		dormant_after_days: 30,
-		price_monthly: 4900
+		price_monthly: 29
 	},
 	{
 		id: 'plan-scale',
@@ -147,7 +147,7 @@ const PLANS = [
 		max_parallel_deployments: 12,
 		max_git_providers: 25,
 		dormant_after_days: null,
-		price_monthly: 19900
+		price_monthly: 99
 	}
 ];
 
@@ -1326,22 +1326,26 @@ export function handlePreviewRequest(event: RequestEvent): Response | null {
 		return sse([
 			{
 				data: {
-					system: {
-						cpu_usage_pct: 24.8,
-						memory_total_mb: 32768,
-						memory_used_mb: 14220,
-						memory_used_pct: 43.4,
-						swap_total_mb: 4096,
-						swap_used_mb: 180,
-						uptime_secs: 1843200,
-						disks: [
-							{ mount: '/', used_pct: 38.2, used_gb: 61.1, total_gb: 160.0 },
-							{ mount: '/var/lib/docker', used_pct: 52.6, used_gb: 210.4, total_gb: 400.0 }
-						],
-						networks: [
-							{ iface: 'eth0', rx_bytes: 94_210_000_000, tx_bytes: 128_440_000_000 },
-							{ iface: 'wg0', rx_bytes: 18_400_000_000, tx_bytes: 16_920_000_000 }
-						]
+					cpu_usage_pct: 24.8,
+					memory_total_mb: 32768,
+					memory_used_mb: 14220,
+					memory_used_pct: 43.4,
+					swap_total_mb: 4096,
+					swap_used_mb: 180,
+					uptime_secs: 1843200,
+					disks: [
+						{ mount: '/', used_pct: 38.2, used_gb: 61.1, total_gb: 160.0 },
+						{ mount: '/var/lib/docker', used_pct: 52.6, used_gb: 210.4, total_gb: 400.0 }
+					],
+					networks: [
+						{ iface: 'eth0', rx_bytes: 94_210_000_000, tx_bytes: 128_440_000_000 },
+						{ iface: 'wg0', rx_bytes: 18_400_000_000, tx_bytes: 16_920_000_000 }
+					],
+					container_stats: {
+						'shipyard-api': { cpu_pct: 6.4, mem_used_mb: 148, mem_limit_mb: 1024, mem_pct: 14.4 },
+						traefik: { cpu_pct: 3.1, mem_used_mb: 82, mem_limit_mb: 512, mem_pct: 16.0 },
+						postgres: { cpu_pct: 8.7, mem_used_mb: 512, mem_limit_mb: 2048, mem_pct: 25.0 },
+						redis: { cpu_pct: 1.2, mem_used_mb: 44, mem_limit_mb: 512, mem_pct: 8.6 }
 					},
 					cluster: {
 						cpu_usage_pct: 24.8,
