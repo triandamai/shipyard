@@ -514,6 +514,221 @@ fn redact_db_url(input: &str) -> String {
     out
 }
 
+fn extract_pg_server_major(stderr: &str) -> Option<u32> {
+    let idx = stderr.find("server version:")?;
+    let tail = stderr[idx + "server version:".len()..].trim_start();
+    let major_str: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    major_str.parse::<u32>().ok().filter(|&v| v >= 9 && v <= 99)
+}
+
+fn pg_mismatch_major(stderr: &str) -> Option<u32> {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("server version mismatch") || lower.contains("unsupported version") {
+        Some(extract_pg_server_major(stderr).unwrap_or(17))
+    } else {
+        None
+    }
+}
+
+fn docker_network_candidates() -> Vec<String> {
+    let mut nets = Vec::new();
+    if let Ok(host) = std::env::var("HOSTNAME") {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            nets.push(format!("container:{trimmed}"));
+        }
+    }
+    nets.push("host".to_string());
+    nets
+}
+
+async fn run_docker_pg_dump(db_url: &str, out_path: &Path, major: u32) -> Result<(), String> {
+    use std::process::Stdio;
+    let image = format!("postgres:{major}-alpine");
+    let mut last_err = String::new();
+
+    for net in docker_network_candidates() {
+        let mut child = match Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--network",
+                &net,
+                &image,
+                "pg_dump",
+                "--format=custom",
+                "--no-owner",
+                "--no-acl",
+                "--dbname",
+                db_url,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = format!("Failed to spawn docker pg_dump fallback: {e}");
+                continue;
+            }
+        };
+
+        let mut stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                last_err = "Missing stdout pipe from docker pg_dump".into();
+                continue;
+            }
+        };
+
+        let mut file = match tokio::fs::File::create(out_path).await {
+            Ok(f) => f,
+            Err(e) => return Err(format!("Create pg_dump output file: {e}")),
+        };
+
+        let copy_res = tokio::io::copy(&mut stdout, &mut file).await;
+        let output = child.wait_with_output().await;
+
+        match (copy_res, output) {
+            (Ok(bytes), Ok(out)) if out.status.success() && bytes > 0 => return Ok(()),
+            (Ok(_), Ok(out)) => {
+                let err_txt = redact_db_url(&String::from_utf8_lossy(&out.stderr));
+                last_err = format!("docker ({net}) pg_dump failed: {err_txt}");
+            }
+            (Err(e), _) => {
+                last_err = format!("Streaming docker pg_dump output failed: {e}");
+            }
+            (_, Err(e)) => {
+                last_err = format!("Waiting for docker pg_dump failed: {e}");
+            }
+        }
+        let _ = tokio::fs::remove_file(out_path).await;
+    }
+
+    Err(last_err)
+}
+
+async fn run_docker_pg_restore(db_url: &str, dump_path: &Path, major: u32) -> Result<(), String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let image = format!("postgres:{major}-alpine");
+    let mut last_err = String::new();
+
+    for net in docker_network_candidates() {
+        let mut child = match Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "-i",
+                "--network",
+                &net,
+                &image,
+                "pg_restore",
+                "--clean",
+                "--if-exists",
+                "--no-owner",
+                "--no-acl",
+                "--dbname",
+                db_url,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = format!("Failed to spawn docker pg_restore fallback: {e}");
+                continue;
+            }
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let mut file = match tokio::fs::File::open(dump_path).await {
+                Ok(f) => f,
+                Err(e) => return Err(format!("Open dump for docker pg_restore: {e}")),
+            };
+            if let Err(e) = tokio::io::copy(&mut file, &mut stdin).await {
+                last_err = format!("Streaming dump to docker pg_restore failed: {e}");
+                let _ = child.kill().await;
+                continue;
+            }
+            let _ = stdin.shutdown().await;
+        }
+
+        match child.wait_with_output().await {
+            Ok(out) if out.status.success() => return Ok(()),
+            Ok(out) => {
+                let err_txt = redact_db_url(&String::from_utf8_lossy(&out.stderr));
+                last_err = format!("docker ({net}) pg_restore failed: {err_txt}");
+            }
+            Err(e) => {
+                last_err = format!("Waiting for docker pg_restore failed: {e}");
+            }
+        }
+    }
+
+    Err(last_err)
+}
+
+async fn run_pg_dump_custom(db_url: &str, out_path: &Path) -> Result<(), String> {
+    let pg_out = Command::new("pg_dump")
+        .arg("--format=custom")
+        .arg("--no-owner")
+        .arg("--no-acl")
+        .arg("--file")
+        .arg(out_path)
+        .arg("--dbname")
+        .arg(db_url)
+        .output()
+        .await
+        .map_err(|e| {
+            format!("Failed to spawn pg_dump (ensure postgresql-client is installed): {e}")
+        })?;
+
+    if pg_out.status.success() {
+        return Ok(());
+    }
+
+    let stderr = redact_db_url(&String::from_utf8_lossy(&pg_out.stderr));
+    if let Some(major) = pg_mismatch_major(&stderr) {
+        let _ = tokio::fs::remove_file(out_path).await;
+        return run_docker_pg_dump(db_url, out_path, major)
+            .await
+            .map_err(|fb_err| format!("{stderr} (docker fallback also failed: {fb_err})"));
+    }
+
+    Err(stderr)
+}
+
+async fn run_pg_restore_custom(db_url: &str, dump_path: &Path) -> Result<(), String> {
+    let out = Command::new("pg_restore")
+        .arg("--clean")
+        .arg("--if-exists")
+        .arg("--no-owner")
+        .arg("--no-acl")
+        .arg("--dbname")
+        .arg(db_url)
+        .arg(dump_path)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to spawn pg_restore: {e}"))?;
+
+    if out.status.success() {
+        return Ok(());
+    }
+
+    let stderr = redact_db_url(&String::from_utf8_lossy(&out.stderr));
+    if let Some(major) = pg_mismatch_major(&stderr) {
+        return run_docker_pg_restore(db_url, dump_path, major)
+            .await
+            .map_err(|fb_err| format!("{stderr} (docker fallback also failed: {fb_err})"));
+    }
+
+    Err(stderr)
+}
+
 fn validate_passphrase(passphrase: &str) -> Result<(), ApiAppError> {
     if passphrase.chars().count() < MIN_PASSPHRASE_LEN {
         return Err(ApiAppError(AppError::BadRequest(format!(
@@ -1020,27 +1235,10 @@ async fn run_export_task(
     let pg_dump_path = tmp_dir.path().join("shipyard.dump");
     let devdb_dump_path = tmp_dir.path().join("devdb.sql");
 
-    // 1. Dump primary Postgres database
+    // 1. Dump primary Postgres database (uses Docker postgres:<major>-alpine fallback on version mismatch)
     append_job_log(&state, job_id, &mut logs, "info", "Running pg_dump on primary Shipyard database").await;
-    let pg_out = Command::new("pg_dump")
-        .arg("--format=custom")
-        .arg("--no-owner")
-        .arg("--no-acl")
-        .arg("--file")
-        .arg(&pg_dump_path)
-        .arg("--dbname")
-        .arg(&state.config.database.url)
-        .output()
-        .await
-        .map_err(|e| {
-            AppError::Internal(format!(
-                "Failed to spawn pg_dump (ensure postgresql-client is installed): {e}"
-            ))
-        })?;
-
-    if !pg_out.status.success() {
-        let stderr = redact_db_url(&String::from_utf8_lossy(&pg_out.stderr));
-        return Err(AppError::Internal(format!("pg_dump failed: {stderr}")));
+    if let Err(err_msg) = run_pg_dump_custom(&state.config.database.url, &pg_dump_path).await {
+        return Err(AppError::Internal(format!("pg_dump failed: {err_msg}")).into());
     }
 
     // 2. Optional dev database dump
@@ -2049,18 +2247,8 @@ async fn run_import_pipeline(
         if tokio::fs::create_dir_all(&safety_dir).await.is_ok() {
             let safety_name = format!("pre-import-safety-{job_id}.dump");
             let safety_path = safety_dir.join(&safety_name);
-            match Command::new("pg_dump")
-                .arg("--format=custom")
-                .arg("--no-owner")
-                .arg("--no-acl")
-                .arg("--file")
-                .arg(&safety_path)
-                .arg("--dbname")
-                .arg(&state.config.database.url)
-                .output()
-                .await
-            {
-                Ok(o) if o.status.success() => {
+            match run_pg_dump_custom(&state.config.database.url, &safety_path).await {
+                Ok(()) => {
                     append_job_log(
                         &state,
                         job_id,
@@ -2070,7 +2258,7 @@ async fn run_import_pipeline(
                     )
                     .await;
                 }
-                _ => {
+                Err(_) => {
                     append_job_log(
                         &state,
                         job_id,
@@ -2084,21 +2272,8 @@ async fn run_import_pipeline(
         }
 
         append_job_log(&state, job_id, &mut logs, "info", "Restoring PostgreSQL database via pg_restore").await;
-        let out = Command::new("pg_restore")
-            .arg("--clean")
-            .arg("--if-exists")
-            .arg("--no-owner")
-            .arg("--no-acl")
-            .arg("--dbname")
-            .arg(&state.config.database.url)
-            .arg(&dump_file)
-            .output()
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to spawn pg_restore: {e}")))?;
-
-        if !out.status.success() {
-            let stderr = redact_db_url(&String::from_utf8_lossy(&out.stderr));
-            return Err(AppError::Internal(format!("pg_restore failed: {stderr}")));
+        if let Err(err_msg) = run_pg_restore_custom(&state.config.database.url, &dump_file).await {
+            return Err(AppError::Internal(format!("pg_restore failed: {err_msg}")).into());
         }
 
         append_job_log(&state, job_id, &mut logs, "info", "Running SQL migrations on restored database").await;
@@ -3590,5 +3765,14 @@ mod tests {
         assert!(validate_decommission_phrase("decommission").is_err());
         assert!(validate_decommission_phrase("yes").is_err());
         assert!(validate_decommission_phrase("DESTROY").is_err());
+    }
+
+    #[test]
+    fn parses_postgres_server_major_on_version_mismatch() {
+        let stderr = "pg_dump: error: aborting because of server version mismatch\n\
+                      pg_dump: detail: server version: 16.16; pg_dump version: 15.20 (Debian 15.20-0+deb12u1)\n";
+        assert_eq!(extract_pg_server_major(stderr), Some(16));
+        assert_eq!(pg_mismatch_major(stderr), Some(16));
+        assert_eq!(pg_mismatch_major("connection refused"), None);
     }
 }

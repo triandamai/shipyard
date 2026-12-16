@@ -35,19 +35,23 @@ RUN set -eux; \
     curl -fsSL "https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-linux-${ARCH}" \
         -o /docker-compose && chmod +x /docker-compose; \
     curl -fsSL "https://github.com/docker/buildx/releases/download/${BUILDX_VERSION}/buildx-${BUILDX_VERSION}.linux-${BUILDX_ARCH}" \
-        -o /docker-buildx && chmod +x /docker-buildx
+        -o /docker-buildx && chmod +x /docker-buildx && \
+    curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc -o /pgdg.asc
 
 # ─── Runtime ─────────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim AS runtime
 
-# Only runtime library deps — postgresql-client enables UI-driven pg_dump/pg_restore migrations.
+# Runtime deps + PostgreSQL 17 PGDG client tools (pg_dump/pg_restore v17 supports PG 12–17 servers).
+COPY --from=builder /pgdg.asc /usr/share/keyrings/postgresql-pgdg.asc
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     libpq5 \
     libssl3 \
     git \
     openssh-client \
-    postgresql-client \
+    && echo "deb [signed-by=/usr/share/keyrings/postgresql-pgdg.asc] http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" > /etc/apt/sources.list.d/pgdg.list \
+    && apt-get update \
+    && apt-get install -y postgresql-client-17 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /usr/local/lib/docker/cli-plugins
@@ -64,7 +68,8 @@ ARG GIT_SHA=dev
 ARG BUILD_DATE=unknown
 ARG DOCKER_REPO=
 
-ENV SHIPYARD_GIT_SHA=$GIT_SHA \
+ENV PATH="/usr/lib/postgresql/17/bin:${PATH}" \
+    SHIPYARD_GIT_SHA=$GIT_SHA \
     SHIPYARD_BUILD_DATE=$BUILD_DATE \
     SHIPYARD_DOCKER_REPO=$DOCKER_REPO
 
