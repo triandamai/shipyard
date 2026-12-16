@@ -17,6 +17,7 @@ shipyard-engine = { path = "../engine" }
 shipyard-mqtt = { path = "../mqtt_broker" }
 shipyard-observability = { path = "../observability" }
 shipyard-collector = { path = "../collector" }
+shipyard-watcher = { path = "../watcher" }
 shipyard-openapi = { path = "../openapi" }
 shipyard-traefik = { path = "../traefik" }
 shipyard-git = { path = "../git" }

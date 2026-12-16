@@ -629,11 +629,40 @@ const LOG_ENTRIES = [
 		level: 'error',
 		trace_id: 'tr_651fa910',
 		span_id: 'sp_309',
-		message: 'Webhook delivery retry scheduled attempt=2 url=https://hooks.acme.cloud/deploy',
-		fields: { attempt: 2 }
+		message:
+			"Webhook delivery failed after 3 retries: upstream returned 502 Bad Gateway\nTraceback (most recent call last):\n  File \"/app/workers/webhook_dispatcher.py\", line 88, in dispatch_event\n    resp = await client.post(target_url, headers={\"Authorization\": \"••• [secret]\"}, json=payload)\n  File \"/app/workers/http_pool.py\", line 142, in post\n    raise UpstreamGatewayError(status=502, endpoint=target_url)\nUpstreamGatewayError: 502 Bad Gateway (attempt=3, url=https://hooks.acme.cloud/deploy)",
+		fields: { attempt: 3, status: 502, worker: 'webhook_dispatcher' }
 	},
 	{
 		id: 1005,
+		ts: minsAgo(10),
+		org_id: 'org-1',
+		project_id: 'proj-1',
+		service_id: 'svc-1',
+		deployment_id: 'dep-1',
+		source: 'app',
+		container_id: 'ctr-api-01',
+		replica: 1,
+		stream: 'stdout',
+		level: 'info',
+		trace_id: 'tr_4410be21',
+		span_id: null,
+		message: JSON.stringify(
+			{
+				event: 'deployment.succeeded',
+				service: 'api-gateway',
+				revision: 'v2.14.0',
+				replicas_ready: 3,
+				urls: ['https://api.acme.cloud'],
+				duration_ms: 14280
+			},
+			null,
+			2
+		),
+		fields: { event: 'deployment.succeeded', revision: 'v2.14.0' }
+	},
+	{
+		id: 1006,
 		ts: minsAgo(12),
 		org_id: 'org-1',
 		project_id: null,
@@ -799,7 +828,139 @@ const DB_TABLES = [
 	{ name: 'audit_logs', row_count: 4215, is_partition: false }
 ];
 
-export function handlePreviewRequest(event: RequestEvent): Response | null {
+const DB_USERS = [
+	{ name: 'postgres', is_superuser: true, can_login: true, can_create_db: true, can_create_role: true, bypass_rls: true, conn_limit: -1, valid_until: null, member_of: [] },
+	{ name: 'shipyard', is_superuser: false, can_login: true, can_create_db: true, can_create_role: false, bypass_rls: false, conn_limit: 50, valid_until: null, member_of: ['pg_read_all_data'] },
+	{ name: 'shipyard_worker', is_superuser: false, can_login: true, can_create_db: false, can_create_role: false, bypass_rls: false, conn_limit: 25, valid_until: null, member_of: ['shipyard'] },
+	{ name: 'readonly_analytics', is_superuser: false, can_login: true, can_create_db: false, can_create_role: false, bypass_rls: false, conn_limit: 10, valid_until: '2027-01-01T00:00:00Z', member_of: [] }
+];
+
+function getPreviewTableFixture(tableName: string) {
+	if (tableName === 'users') {
+		return {
+			columns: [
+				{ name: 'id', data_type: 'uuid', udt_name: 'uuid', is_nullable: false, is_primary_key: true },
+				{ name: 'email', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
+				{ name: 'name', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
+				{ name: 'role', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
+				{ name: 'created_at', data_type: 'timestamptz', udt_name: 'timestamptz', is_nullable: false, is_primary_key: false }
+			],
+			rows: [
+				['usr-1', 'trian@acme.cloud', 'Trian Damai', 'superadmin', daysAgo(120)],
+				['usr-2', 'maya@acme.cloud', 'Maya Chen', 'admin', daysAgo(64)],
+				['usr-3', 'alex@starlight.dev', 'Alex Rivera', 'developer', daysAgo(21)]
+			]
+		};
+	}
+	if (tableName === 'projects') {
+		return {
+			columns: [
+				{ name: 'id', data_type: 'uuid', udt_name: 'uuid', is_nullable: false, is_primary_key: true },
+				{ name: 'org_id', data_type: 'uuid', udt_name: 'uuid', is_nullable: false, is_primary_key: false },
+				{ name: 'name', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
+				{ name: 'slug', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
+				{ name: 'created_at', data_type: 'timestamptz', udt_name: 'timestamptz', is_nullable: false, is_primary_key: false }
+			],
+			rows: [
+				['proj-1', 'org-1', 'Core Platform', 'core-platform', daysAgo(88)],
+				['proj-2', 'org-1', 'Edge AI Workers', 'edge-workers', daysAgo(32)],
+				['proj-3', 'org-2', 'Analytics Core', 'analytics-core', daysAgo(15)]
+			]
+		};
+	}
+	if (tableName === 'services') {
+		return {
+			columns: [
+				{ name: 'id', data_type: 'uuid', udt_name: 'uuid', is_nullable: false, is_primary_key: true },
+				{ name: 'name', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
+				{ name: 'type', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
+				{ name: 'image', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
+				{ name: 'status', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false }
+			],
+			rows: [
+				['svc-api', 'api-gateway', 'app', 'ghcr.io/acme/api-gateway:v2.14.0', 'running'],
+				['svc-db', 'postgres-primary', 'database', 'postgres:16-alpine', 'running'],
+				['svc-redis', 'cache-redis', 'database', 'redis:7-alpine', 'running']
+			]
+		};
+	}
+	return {
+		columns: [
+			{ name: 'id', data_type: 'uuid', udt_name: 'uuid', is_nullable: false, is_primary_key: true },
+			{ name: 'name', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
+			{ name: 'slug', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
+			{ name: 'plan_id', data_type: 'text', udt_name: 'text', is_nullable: true, is_primary_key: false },
+			{ name: 'created_at', data_type: 'timestamptz', udt_name: 'timestamptz', is_nullable: false, is_primary_key: false }
+		],
+		rows: [
+			['org-1', 'Acme Cloud', 'acme-cloud', 'plan-pro', daysAgo(90)],
+			['org-2', 'Starlight Labs', 'starlight-labs', 'plan-scale', daysAgo(45)],
+			['org-3', 'Harbor Ops Sandbox', 'harbor-ops', 'plan-free', daysAgo(14)]
+		]
+	};
+}
+
+function runPreviewSql(sql: string) {
+	const q = sql.toLowerCase();
+	if (q.includes('information_schema.tables')) {
+		return {
+			columns: ['table_name', 'row_count'],
+			rows: [
+				['users', 3],
+				['organizations', 3],
+				['projects', 3],
+				['services', 3],
+				['deployments', 42],
+				['audit_logs', 118]
+			],
+			row_count: 6,
+			truncated: false,
+			execution_time_ms: 8
+		};
+	}
+	if (q.includes('information_schema.columns')) {
+		const m = sql.match(/table_name\s*=\s*'([^']+)'/i);
+		const tbl = m?.[1] ?? 'organizations';
+		const fx = getPreviewTableFixture(tbl);
+		return {
+			columns: ['column_name', 'data_type', 'udt_name', 'is_nullable', 'column_default'],
+			rows: fx.columns.map((c) => [c.name, c.data_type, c.udt_name, c.is_nullable ? 'YES' : 'NO', null]),
+			row_count: fx.columns.length,
+			truncated: false,
+			execution_time_ms: 6
+		};
+	}
+	if (q.includes('pg_roles')) {
+		return {
+			columns: ['role', 'superuser', 'can_login', 'create_db', 'create_role', 'conn_limit', 'valid_until'],
+			rows: DB_USERS.map((u) => [u.name, u.is_superuser, u.can_login, u.can_create_db, u.can_create_role, u.conn_limit, u.valid_until]),
+			row_count: DB_USERS.length,
+			truncated: false,
+			execution_time_ms: 5
+		};
+	}
+	if (q.includes('pg_stat_user_tables')) {
+		return {
+			columns: ['table_name', 'est_rows'],
+			rows: DB_TABLES.filter((t) => !t.is_partition).map((t) => [t.name, t.row_count]),
+			row_count: DB_TABLES.filter((t) => !t.is_partition).length,
+			truncated: false,
+			execution_time_ms: 11
+		};
+	}
+	const tableMatch = sql.match(/\bfrom\s+["`]?([a-zA-Z0-9_]+)["`]?/i);
+	const tblName = tableMatch?.[1] ?? 'organizations';
+	const fx = getPreviewTableFixture(tblName);
+	return {
+		columns: fx.columns.map((c) => c.name),
+		rows: fx.rows,
+		row_count: fx.rows.length,
+		truncated: false,
+		execution_time_ms: 9
+	};
+}
+
+export async function handlePreviewRequest(event: RequestEvent): Promise<Response | null> {
 	const pathname = event.url.pathname;
 	const method = event.request.method.toUpperCase();
 	const url = event.url;
@@ -1061,6 +1222,11 @@ export function handlePreviewRequest(event: RequestEvent): Response | null {
 	if (/^\/projects\/([^/]+)\/services$/.test(apiPath)) {
 		const pid = apiPath.split('/')[2];
 		return json(SERVICES.filter((s) => s.project_id === pid));
+	}
+	const svcDetailMatch = apiPath.match(/^\/projects\/[^/]+\/services\/([^/]+)$/);
+	if (svcDetailMatch) {
+		const sid = decodeURIComponent(svcDetailMatch[1]);
+		return json(SERVICES.find((s) => s.id === sid) ?? SERVICES[0]);
 	}
 	if (/^\/projects\/[^/]+\/networks$/.test(apiPath)) {
 		return json([
@@ -1550,33 +1716,52 @@ export function handlePreviewRequest(event: RequestEvent): Response | null {
 		});
 	}
 	if (apiPath === '/admin/db/tables') return json(DB_TABLES);
-	if (/^\/admin\/db\/tables\/[^/]+\/columns$/.test(apiPath)) {
-		return json([
-			{ name: 'id', data_type: 'uuid', udt_name: 'uuid', is_nullable: false, is_primary_key: true },
-			{ name: 'name', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
-			{ name: 'slug', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
-			{ name: 'plan_id', data_type: 'text', udt_name: 'text', is_nullable: true, is_primary_key: false },
-			{ name: 'created_at', data_type: 'timestamp with time zone', udt_name: 'timestamptz', is_nullable: false, is_primary_key: false }
-		]);
+	if (apiPath === '/admin/db/users') return json(DB_USERS);
+	if (apiPath === '/admin/db/query' && method === 'POST') {
+		let bodySql = '';
+		try {
+			const body = (await event.request.json()) as { sql?: string };
+			bodySql = body?.sql ?? '';
+		} catch {
+			bodySql = '';
+		}
+		return json(runPreviewSql(bodySql));
 	}
-	if (/^\/admin\/db\/tables\/[^/]+\/rows$/.test(apiPath)) {
+	const colMatch = apiPath.match(/^\/admin\/db\/tables\/([^/]+)\/columns$/);
+	if (colMatch) {
+		return json(getPreviewTableFixture(decodeURIComponent(colMatch[1])).columns);
+	}
+	const rowsMatch = apiPath.match(/^\/admin\/db\/tables\/([^/]+)\/rows$/);
+	if (rowsMatch) {
+		const fx = getPreviewTableFixture(decodeURIComponent(rowsMatch[1]));
 		return json({
-			columns: [
-				{ name: 'id', data_type: 'uuid', udt_name: 'uuid', is_nullable: false, is_primary_key: true },
-				{ name: 'name', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
-				{ name: 'slug', data_type: 'text', udt_name: 'text', is_nullable: false, is_primary_key: false },
-				{ name: 'plan_id', data_type: 'text', udt_name: 'text', is_nullable: true, is_primary_key: false },
-				{ name: 'created_at', data_type: 'timestamptz', udt_name: 'timestamptz', is_nullable: false, is_primary_key: false }
-			],
-			rows: [
-				['org-1', 'Acme Cloud', 'acme-cloud', 'plan-pro', daysAgo(90)],
-				['org-2', 'Starlight Labs', 'starlight-labs', 'plan-scale', daysAgo(45)],
-				['org-3', 'Harbor Ops Sandbox', 'harbor-ops', 'plan-free', daysAgo(14)]
-			],
-			total: 3,
+			columns: fx.columns,
+			rows: fx.rows,
+			total: fx.rows.length,
 			page: 1,
-			per_page: 20
+			per_page: 25
 		});
+	}
+	if (/^\/services\/[^/]+\/db\/meta$/.test(apiPath)) {
+		return json({
+			engine: 'postgres',
+			host: '127.0.0.1',
+			port: 5432,
+			username: 'postgres',
+			password: 'demo-db-password',
+			database: 'acme_prod',
+			detected: true
+		});
+	}
+	if (/^\/services\/[^/]+\/db\/query$/.test(apiPath) && method === 'POST') {
+		let bodySql = '';
+		try {
+			const body = (await event.request.json()) as { sql?: string };
+			bodySql = body?.sql ?? '';
+		} catch {
+			bodySql = '';
+		}
+		return json(runPreviewSql(bodySql));
 	}
 	if (apiPath === '/admin/redis/info') {
 		return json([

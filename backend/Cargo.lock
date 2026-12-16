@@ -3853,6 +3853,7 @@ dependencies = [
  "shipyard-openapi",
  "shipyard-registry",
  "shipyard-traefik",
+ "shipyard-watcher",
  "sqlx",
  "sysinfo 0.32.1",
  "tempfile",
@@ -4152,6 +4153,26 @@ dependencies = [
  "serde_yaml",
  "shipyard-common",
  "thiserror 1.0.69",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "shipyard-watcher"
+version = "0.0.43"
+dependencies = [
+ "async-trait",
+ "bollard",
+ "chrono",
+ "dashmap",
+ "futures",
+ "serde",
+ "serde_json",
+ "shipyard-common",
+ "shipyard-db",
+ "sqlx",
+ "thiserror 1.0.69",
+ "tokio",
  "tracing",
  "uuid",
 ]

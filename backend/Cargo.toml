@@ -15,6 +15,7 @@ members = [
     "crates/openapi",
     "crates/registry",
     "crates/traefik",
+    "crates/watcher",
 ]
 resolver = "2"
 

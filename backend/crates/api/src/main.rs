@@ -212,7 +212,7 @@ async fn async_main() {
     }
 
     // Connect to Docker
-    let docker_engine: Arc<dyn DockerEngine> = {
+    let (docker_engine, watcher_docker) = {
         let engine = match config.docker.socket_path.as_deref() {
             Some(path) => BollardDockerEngine::with_socket(path),
             None => BollardDockerEngine::new(),
@@ -235,7 +235,8 @@ async fn async_main() {
         )
         .await;
 
-        Arc::new(engine)
+        let watcher_docker = engine.client().clone();
+        (Arc::new(engine) as Arc<dyn DockerEngine>, watcher_docker)
     };
 
     // Connect to MQTT broker
@@ -468,6 +469,33 @@ async fn async_main() {
         tracing::warn!("Shipyard starting in MAINTENANCE_MODE (from system_config)");
     }
 
+    // Start unified Shipyard Event Watcher (platform lifecycle, deployments, Docker events, spikes).
+    let watcher_mqtt = Arc::clone(&mqtt_publisher);
+    let watcher = Arc::new(
+        shipyard_watcher::WatcherBuilder::new()
+            .with_source(shipyard_watcher::PlatformEventsSource::new(pool.clone()))
+            .with_source(shipyard_watcher::DockerEventsSource::new(
+                watcher_docker,
+                config.docker.label_prefix.clone(),
+            ))
+            .with_handler(shipyard_watcher::TracingHandler::new())
+            .with_handler(shipyard_watcher::FnHandler::new(
+                "mqtt_bridge",
+                shipyard_watcher::EventFilter::all(),
+                move |ev| {
+                    let mqtt = Arc::clone(&watcher_mqtt);
+                    let payload = shipyard_common::types::MqttPayload::new(&ev.event_type)
+                        .with_meta(serde_json::to_value(ev).unwrap_or_default());
+                    async move {
+                        let _ = mqtt.publish_status("platform/watcher/events", &payload).await;
+                        Ok(())
+                    }
+                },
+            ))
+            .build(),
+    );
+    watcher.start().await;
+
     let state = AppState {
         config: Arc::new(config),
         db: pool,
@@ -481,6 +509,7 @@ async fn async_main() {
         registry_storage,
         node_metrics: node_metrics::new_store(),
         maintenance_mode: Arc::new(std::sync::atomic::AtomicBool::new(maintenance_initial)),
+        watcher,
     };
 
     // ── Swarm node metrics agent reconciliation ───────────────────────────────

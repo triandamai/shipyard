@@ -77,7 +77,7 @@ async function serverRefresh(refreshToken: string): Promise<string | null> {
 
 export const handle: Handle = async ({ event, resolve }) => {
     if (env.SHIPYARD_UI_PREVIEW === '1') {
-        const previewRes = handlePreviewRequest(event);
+        const previewRes = await handlePreviewRequest(event);
         if (previewRes) return previewRes;
         return resolve(event);
     }

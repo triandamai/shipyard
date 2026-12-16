@@ -10,8 +10,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import type { StoredLog, LogPage, LogStatsResult, LogQueryParams, ApiResponse } from '$lib/api/types';
-	import { RefreshCw, X, ScrollText, Hash, Copy, Check } from '@lucide/svelte';
-	import { Button, SearchInput, Select, Toggle, InlineAlert, KeyValueList, Spinner } from '$lib/components/ui';
+	import { RefreshCw, X, ScrollText, Hash, Copy, Check, Maximize2, Minimize2 } from '@lucide/svelte';
+	import { Button, Badge, SearchInput, Select, Toggle, InlineAlert, KeyValueList, Spinner } from '$lib/components/ui';
 
 	type Range = '1h' | '6h' | '24h' | '7d' | '30d';
 	type Level = 'all' | 'error' | 'warn' | 'info' | 'debug';
@@ -76,6 +76,10 @@
 	let errorMsg = $state<string | null>(null);
 	let selected = $state<StoredLog | null>(null);
 	let copied = $state(false);
+	let copiedJson = $state(false);
+	let detailExpanded = $state(false);
+	let detailView = $state<'formatted' | 'raw'>('formatted');
+	let detailWrap = $state(true);
 	let windowFrom = $state(new Date());
 	let windowTo = $state(new Date());
 
@@ -279,6 +283,52 @@
 		return text.split(/(••• \[[a-z0-9_]+\])/g);
 	}
 
+	function splitLines(msg: string): string[] {
+		return msg.replace(/\r\n/g, '\n').split('\n');
+	}
+
+	function countLines(msg: string): number {
+		return splitLines(msg).length;
+	}
+
+	function formatBytes(msg: string): string {
+		const bytes = new TextEncoder().encode(msg).length;
+		if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+		return `${bytes} B`;
+	}
+
+	function tryPrettyJson(msg: string): string | null {
+		const trimmed = msg.trim();
+		if (!(trimmed.startsWith('{') || trimmed.startsWith('['))) return null;
+		try {
+			const parsed = JSON.parse(trimmed);
+			if (parsed && typeof parsed === 'object') {
+				return JSON.stringify(parsed, null, 2);
+			}
+			return null;
+		} catch {
+			return null;
+		}
+	}
+
+	function firstLinePreview(msg: string): string {
+		const trimmed = msg.trim();
+		if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+			return trimmed.replace(/\s+/g, ' ');
+		}
+		const first = splitLines(msg).find((l) => l.trim().length > 0) ?? msg;
+		return first.trim();
+	}
+
+	const LEVEL_BADGE_TONE: Record<StoredLog['level'], 'neutral' | 'blue' | 'yellow' | 'red'> = {
+		trace: 'neutral',
+		debug: 'neutral',
+		info: 'blue',
+		warn: 'yellow',
+		error: 'red',
+		fatal: 'red'
+	};
+
 	let detailItems = $derived(
 		selected
 			? [
@@ -295,11 +345,21 @@
 			: []
 	);
 
+	let selectedLines = $derived(selected ? splitLines(selected.message) : []);
+	let selectedPrettyJson = $derived(selected ? tryPrettyJson(selected.message) : null);
+
 	async function copyMessage() {
 		if (!selected) return;
 		await navigator.clipboard.writeText(selected.message);
 		copied = true;
 		setTimeout(() => (copied = false), 1200);
+	}
+
+	async function copyFullRecord() {
+		if (!selected) return;
+		await navigator.clipboard.writeText(JSON.stringify(selected, null, 2));
+		copiedJson = true;
+		setTimeout(() => (copiedJson = false), 1200);
 	}
 
 	function onRowKey(e: KeyboardEvent, entry: StoredLog) {
@@ -416,6 +476,9 @@
 					</div>
 				{:else}
 					{#each entries as e (e.id)}
+						{@const lineCount = countLines(e.message)}
+						{@const isJsonMsg = tryPrettyJson(e.message) !== null}
+						{@const isTruncated = e.fields?._truncated === true}
 						<div
 							role="row"
 							tabindex="0"
@@ -426,7 +489,27 @@
 							<span class="obs-cell-time">{fmtTime(e.ts)}</span>
 							<span class="obs-cell-level obs-lvl--{e.level}">{LEVEL_TAG[e.level]}</span>
 							<span class="obs-cell-origin" title={origin(e)}>{origin(e)}{#if e.replica !== null}<span class="obs-replica">.{e.replica}</span>{/if}</span>
-							<span class="obs-cell-msg">{#each splitMasked(e.message) as part}{#if part.startsWith('••• [')}<span class="obs-mask">{part}</span>{:else}{part}{/if}{/each}{#if e.trace_id}<button type="button" class="obs-trace-link" title="Show all lines for this trace" onclick={(ev) => { ev.stopPropagation(); setTrace(e.trace_id!); }}>#{e.trace_id.slice(0, 7)}</button>{/if}</span>
+							<span class="obs-cell-msg">
+								<span class="obs-msg-preview">
+									{#each splitMasked(lineCount > 1 ? firstLinePreview(e.message) : e.message) as part}
+										{#if part.startsWith('••• [')}<span class="obs-mask">{part}</span>{:else}{part}{/if}
+									{/each}
+								</span>
+								<span class="obs-msg-badges">
+									{#if lineCount > 1}
+										<span class="obs-pill obs-pill--lines">{lineCount} lines</span>
+									{/if}
+									{#if isJsonMsg}
+										<span class="obs-pill obs-pill--json">JSON</span>
+									{/if}
+									{#if isTruncated}
+										<span class="obs-pill obs-pill--warn">Truncated</span>
+									{/if}
+									{#if e.trace_id}
+										<button type="button" class="obs-trace-link" title="Show all lines for this trace" onclick={(ev) => { ev.stopPropagation(); setTrace(e.trace_id!); }}>#{e.trace_id.slice(0, 7)}</button>
+									{/if}
+								</span>
+							</span>
 						</div>
 					{/each}
 					{#if nextCursor}
@@ -448,23 +531,67 @@
 		</div>
 
 		{#if selected}
-			<aside class="obs-detail" aria-label="Log line details">
+			<aside class="obs-detail" class:obs-detail--wide={detailExpanded} aria-label="Log entry details">
 				<div class="obs-detail-head">
-					<span class="obs-detail-title">Log line</span>
-					<Button variant="ghost" size="icon" aria-label="Close details" onclick={() => (selected = null)}><X size={15} /></Button>
+					<div class="obs-detail-head-meta">
+						<Badge tone={LEVEL_BADGE_TONE[selected.level]}>{selected.level.toUpperCase()}</Badge>
+						<span class="obs-detail-title">Log Detail</span>
+						<span class="obs-detail-stats">{selectedLines.length} {selectedLines.length === 1 ? 'line' : 'lines'} &middot; {formatBytes(selected.message)}</span>
+					</div>
+					<div class="obs-detail-head-actions">
+						<Button
+							variant="ghost"
+							size="icon"
+							aria-label={detailExpanded ? 'Collapse details' : 'Expand details'}
+							title={detailExpanded ? 'Collapse panel' : 'Expand panel'}
+							onclick={() => (detailExpanded = !detailExpanded)}
+						>
+							{#if detailExpanded}<Minimize2 size={14} />{:else}<Maximize2 size={14} />{/if}
+						</Button>
+						<Button variant="ghost" size="icon" aria-label="Close details" onclick={() => (selected = null)}><X size={15} /></Button>
+					</div>
 				</div>
 				<div class="obs-detail-body">
 					<div class="obs-detail-section">
 						<div class="obs-detail-label-row">
 							<span class="obs-detail-label">Message</span>
-							<Button variant="ghost" size="sm" onclick={copyMessage}>
-								{#if copied}<Check size={13} /> Copied{:else}<Copy size={13} /> Copy{/if}
-							</Button>
+							<div class="obs-detail-tools">
+								{#if selectedPrettyJson !== null || selectedLines.length > 1}
+									<div class="obs-mini-seg" role="group" aria-label="Message view">
+										<button type="button" class={detailView === 'formatted' ? 'on' : ''} onclick={() => (detailView = 'formatted')}>Formatted</button>
+										<button type="button" class={detailView === 'raw' ? 'on' : ''} onclick={() => (detailView = 'raw')}>Raw</button>
+									</div>
+								{/if}
+								<button type="button" class="obs-wrap-btn" class:on={detailWrap} onclick={() => (detailWrap = !detailWrap)}>
+									Wrap
+								</button>
+								<Button variant="ghost" size="sm" onclick={copyMessage}>
+									{#if copied}<Check size={13} /> Copied{:else}<Copy size={13} /> Copy{/if}
+								</Button>
+								<Button variant="ghost" size="sm" onclick={copyFullRecord}>
+									{#if copiedJson}<Check size={13} /> JSON{:else}<Copy size={13} /> JSON{/if}
+								</Button>
+							</div>
 						</div>
-						<pre class="obs-detail-msg">{selected.message}</pre>
+
+						{#if detailView === 'formatted' && selectedPrettyJson !== null}
+							<pre class="obs-detail-msg obs-detail-msg--tall" class:obs-nowrap={!detailWrap}>{selectedPrettyJson}</pre>
+						{:else if detailView === 'formatted' && selectedLines.length > 1}
+							<div class="obs-headline">{selectedLines[0]}</div>
+							<div class="obs-lines-box" class:obs-nowrap={!detailWrap}>
+								{#each selectedLines as lineText, idx}
+									<div class="obs-line-row">
+										<span class="obs-line-num">{idx + 1}</span>
+										<span class="obs-line-code">{#each splitMasked(lineText) as part}{#if part.startsWith('••• [')}<span class="obs-mask">{part}</span>{:else}{part}{/if}{/each}</span>
+									</div>
+								{/each}
+							</div>
+						{:else}
+							<pre class="obs-detail-msg obs-detail-msg--tall" class:obs-nowrap={!detailWrap}>{selected.message}</pre>
+						{/if}
 					</div>
 
-					<KeyValueList items={detailItems} keyWidth="92px" />
+					<KeyValueList items={detailItems} keyWidth="96px" />
 
 					{#if selected.trace_id}
 						<div class="obs-detail-section">
@@ -688,7 +815,43 @@
 		white-space: nowrap;
 	}
 	.obs-replica { color: var(--terminal-dim); }
-	.obs-cell-msg { white-space: pre-wrap; word-break: break-word; min-width: 0; }
+	.obs-cell-msg {
+		display: flex;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 8px;
+		min-width: 0;
+	}
+	.obs-msg-preview {
+		flex: 1;
+		min-width: 0;
+		display: -webkit-box;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		-webkit-box-orient: vertical;
+		overflow: hidden;
+		word-break: break-word;
+	}
+	.obs-msg-badges {
+		display: inline-flex;
+		align-items: center;
+		gap: 5px;
+		flex-shrink: 0;
+	}
+	.obs-pill {
+		display: inline-flex;
+		align-items: center;
+		padding: 1px 6px;
+		border-radius: var(--radius-xs);
+		font: 600 10px var(--font-sans);
+		letter-spacing: 0.01em;
+		background: rgba(255, 255, 255, 0.09);
+		color: var(--terminal-fg);
+		white-space: nowrap;
+	}
+	.obs-pill--lines { color: var(--terminal-blue); background: rgba(124, 178, 255, 0.14); }
+	.obs-pill--json { color: var(--terminal-green); background: rgba(74, 222, 128, 0.14); }
+	.obs-pill--warn { color: var(--terminal-yellow); background: rgba(251, 191, 36, 0.14); }
 	.obs-mask {
 		display: inline-block;
 		padding: 0 4px;
@@ -757,7 +920,8 @@
 
 	/* ─── Detail ──────────────────────────────────────────── */
 	.obs-detail {
-		width: 360px;
+		width: min(520px, 46%);
+		min-width: 340px;
 		flex-shrink: 0;
 		display: flex;
 		flex-direction: column;
@@ -765,19 +929,92 @@
 		border: 1px solid var(--border);
 		border-radius: var(--radius-lg);
 		overflow: hidden;
+		transition: width var(--transition-fast);
+	}
+	.obs-detail.obs-detail--wide {
+		width: min(760px, 64%);
 	}
 	.obs-detail-head {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		padding: 8px 8px 8px 16px;
+		gap: 8px;
+		padding: 8px 8px 8px 14px;
 		border-bottom: 1px solid var(--border);
+		background: var(--bg-elevated);
+	}
+	.obs-detail-head-meta,
+	.obs-detail-head-actions {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 0;
 	}
 	.obs-detail-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+	.obs-detail-stats { font-size: 11px; color: var(--text-muted); font-family: var(--font-mono); white-space: nowrap; }
 	.obs-detail-body { flex: 1; overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 16px; }
+	.obs-detail-body > :global(*) { flex-shrink: 0; }
 	.obs-detail-section { display: flex; flex-direction: column; gap: 6px; }
-	.obs-detail-label-row { display: flex; align-items: center; justify-content: space-between; }
+	.obs-detail-label-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 	.obs-detail-label { font-size: 11px; font-weight: 600; color: var(--text-muted); }
+	.obs-detail-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+	.obs-mini-seg {
+		display: inline-flex;
+		padding: 2px;
+		gap: 2px;
+		border-radius: var(--radius-sm);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+	}
+	.obs-mini-seg button,
+	.obs-wrap-btn {
+		border: none;
+		background: transparent;
+		color: var(--text-muted);
+		font: 600 11px var(--font-sans);
+		padding: 3px 7px;
+		border-radius: var(--radius-xs);
+		cursor: pointer;
+	}
+	.obs-wrap-btn { border: 1px solid var(--border); }
+	.obs-mini-seg button.on,
+	.obs-wrap-btn.on {
+		background: var(--accent-muted);
+		color: var(--accent);
+	}
+	.obs-headline {
+		padding: 8px 12px;
+		border-radius: var(--radius-sm);
+		background: var(--bg-elevated);
+		border: 1px solid var(--border);
+		font: 600 12px/1.45 var(--font-mono);
+		color: var(--text-primary);
+		word-break: break-word;
+	}
+	.obs-lines-box {
+		background: var(--terminal-bg);
+		color: var(--terminal-fg);
+		border-radius: var(--radius-md);
+		padding: 8px 0;
+		font: 12px/1.55 var(--font-mono);
+		max-height: 55vh;
+		overflow: auto;
+	}
+	.obs-line-row {
+		display: grid;
+		grid-template-columns: 38px minmax(0, 1fr);
+		padding: 1px 12px 1px 4px;
+	}
+	.obs-line-row:hover { background: rgba(255, 255, 255, 0.04); }
+	.obs-line-num {
+		text-align: right;
+		padding-right: 10px;
+		color: var(--terminal-dim);
+		user-select: none;
+		font-variant-numeric: tabular-nums;
+	}
+	.obs-line-code { white-space: pre-wrap; word-break: break-word; }
+	.obs-lines-box.obs-nowrap .obs-line-code { white-space: pre; word-break: normal; }
 	.obs-detail-msg,
 	.obs-detail-json {
 		margin: 0;
@@ -788,9 +1025,11 @@
 		font: 12px/1.55 var(--font-mono);
 		white-space: pre-wrap;
 		word-break: break-word;
-		max-height: 260px;
+		max-height: 280px;
 		overflow: auto;
 	}
+	.obs-detail-msg--tall { max-height: 55vh; }
+	.obs-detail-msg.obs-nowrap { white-space: pre; word-break: normal; }
 	.obs-detail-trace { display: flex; align-items: center; gap: 8px; }
 	.obs-detail-trace code {
 		flex: 1;

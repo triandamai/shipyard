@@ -9,9 +9,9 @@ use serde_json::Value;
 use crate::mask::Masker;
 use crate::types::{LogContext, LogEntry, Stream};
 
-/// Lines longer than this are cut (on a char boundary) and flagged with
+/// Messages longer than this are cut (on a char boundary) and flagged with
 /// `fields._truncated = true`.
-pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 pub fn build_entry(
     ctx: &LogContext,
@@ -232,5 +232,36 @@ mod tests {
         assert_eq!(strip_ansi("\u{1b}]0;title\u{7}text"), "text");
         assert_eq!(strip_ansi("plain"), "plain");
         assert_eq!(strip_ansi("trailing \u{1b}"), "trailing ");
+    }
+
+    #[test]
+    fn multiline_pretty_json_builds_single_entry() {
+        let raw = r#"{
+  "level": "error",
+  "msg": "upstream request timed out",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "upstream": "http://api:8080",
+  "latency_ms": 5002
+}"#;
+        let e = build_entry(&ctx(), Stream::Stdout, now(), raw, &Masker::default());
+        assert_eq!(e.level, LogLevel::Error);
+        assert_eq!(e.message.as_str(), "upstream request timed out");
+        assert_eq!(e.trace_id.as_deref(), Some("4bf92f3577b34da6a3ce929d0e0e4736"));
+        let fields = e.fields.unwrap().into_value();
+        assert_eq!(fields["upstream"], "http://api:8080");
+        assert_eq!(fields["latency_ms"], 5002);
+    }
+
+    #[test]
+    fn multiline_stack_trace_preserves_lines_and_masks_secrets() {
+        let secret = "super-secret-db-pass";
+        let raw = format!(
+            "level=error msg=\"panic in worker\"\nthread 'main' panicked at 'postgres://user:{secret}@db:5432'\n  at src/worker.rs:42:10"
+        );
+        let e = build_entry(&ctx(), Stream::Stderr, now(), &raw, &Masker::default());
+        assert_eq!(e.level, LogLevel::Error);
+        assert!(e.message.as_str().contains('\n'));
+        assert!(e.message.as_str().contains("at src/worker.rs:42:10"));
+        assert!(!e.message.as_str().contains(secret));
     }
 }

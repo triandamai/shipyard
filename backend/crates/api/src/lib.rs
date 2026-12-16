@@ -55,6 +55,7 @@ pub mod transfers;
 pub mod download;
 pub mod node_metrics;
 pub mod telemetry;
+pub mod watcher_api;
 
 /// Short-lived OAuth state entries keyed by state UUID → (provider, org_id, created_at).
 /// `org_id` is passed through the flow so the callback redirect lands on the right org settings page.
@@ -80,6 +81,8 @@ pub struct AppState {
     pub node_metrics: node_metrics::NodeMetricsStore,
     /// When true, Shipyard rejects mutating API & integration requests (503 MAINTENANCE_MODE) during migration.
     pub maintenance_mode: Arc<std::sync::atomic::AtomicBool>,
+    /// Unified cluster & platform event watcher.
+    pub watcher: Arc<shipyard_watcher::Watcher>,
 }
 
 /// Allow registry route handlers typed `State<RegistryState>` to be used inside

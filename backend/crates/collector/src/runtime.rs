@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bollard::container::{ListContainersOptions, LogOutput, LogsOptions};
 use bollard::system::EventsOptions;
@@ -16,6 +16,8 @@ use tokio::sync::Mutex;
 
 use shipyard_observability::retention::required_partition_dates;
 use shipyard_observability::{LogSource, LogStore, PgLogStore, RetentionPolicy, Stream};
+
+use crate::assembler::{LogAssembler, StreamFramer};
 
 use crate::buffer::{LogBuffer, DEFAULT_BATCH_SIZE, DEFAULT_CHANNEL_CAPACITY, DEFAULT_FLUSH_INTERVAL};
 use crate::docker_follower::{extract_metadata, ContainerMetadata, LogIngestEngine};
@@ -228,34 +230,97 @@ impl Follower {
             }),
         );
 
-        while let Some(chunk) = stream.next().await {
-            let (stream_kind, bytes) = match chunk {
-                Ok(LogOutput::StdErr { message }) => (Stream::Stderr, message),
-                Ok(LogOutput::StdOut { message }) | Ok(LogOutput::Console { message }) => {
-                    (Stream::Stdout, message)
-                }
-                Ok(LogOutput::StdIn { .. }) => continue,
-                Err(e) => {
-                    tracing::debug!(container = %meta.name, "Log stream ended: {e}");
-                    break;
-                }
+        let mut stdout_framer = StreamFramer::new();
+        let mut stderr_framer = StreamFramer::new();
+        let mut stdout_asm = LogAssembler::new(Stream::Stdout);
+        let mut stderr_asm = LogAssembler::new(Stream::Stderr);
+
+        loop {
+            let next_flush = match (stdout_asm.next_deadline(), stderr_asm.next_deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
             };
 
-            for line in String::from_utf8_lossy(&bytes).split('\n') {
-                let Some((ts, msg)) = split_timestamp(line) else { continue };
-                // `since` has one-second resolution; skip lines we already stored.
-                if cursor.is_some_and(|c| ts <= c) {
-                    continue;
-                }
-                if meta.context.source() == LogSource::Traefik {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(msg) {
-                        self.visits.record(&v);
+            tokio::select! {
+                chunk = stream.next() => {
+                    let Some(chunk) = chunk else { break; };
+                    let (stream_kind, bytes) = match chunk {
+                        Ok(LogOutput::StdErr { message }) => (Stream::Stderr, message),
+                        Ok(LogOutput::StdOut { message }) | Ok(LogOutput::Console { message }) => {
+                            (Stream::Stdout, message)
+                        }
+                        Ok(LogOutput::StdIn { .. }) => continue,
+                        Err(e) => {
+                            tracing::debug!(container = %meta.name, "Log stream ended: {e}");
+                            break;
+                        }
+                    };
+
+                    let now = Instant::now();
+                    let (framer, asm) = match stream_kind {
+                        Stream::Stdout => (&mut stdout_framer, &mut stdout_asm),
+                        Stream::Stderr => (&mut stderr_framer, &mut stderr_asm),
+                    };
+
+                    for line in framer.push_bytes(&bytes) {
+                        let Some((ts, msg)) = split_timestamp(&line) else { continue };
+                        if cursor.is_some_and(|c| ts <= c) {
+                            continue;
+                        }
+                        if meta.context.source() == LogSource::Traefik {
+                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(msg) {
+                                self.visits.record(&v);
+                            }
+                            if is_quiet_access_line(msg) {
+                                continue;
+                            }
+                        }
+                        for assembled in asm.push(ts, msg, now) {
+                            self.engine
+                                .handle_line(meta, assembled.stream, assembled.ts, &assembled.raw)
+                                .await;
+                        }
                     }
-                    if is_quiet_access_line(msg) {
-                        continue;
+                }
+                _ = async {
+                    match next_flush {
+                        Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    let now = Instant::now();
+                    if let Some(assembled) = stdout_asm.flush_if_idle(now) {
+                        self.engine
+                            .handle_line(meta, assembled.stream, assembled.ts, &assembled.raw)
+                            .await;
+                    }
+                    if let Some(assembled) = stderr_asm.flush_if_idle(now) {
+                        self.engine
+                            .handle_line(meta, assembled.stream, assembled.ts, &assembled.raw)
+                            .await;
                     }
                 }
-                self.engine.handle_line(meta, stream_kind, ts, msg).await;
+            }
+        }
+
+        // Drain any remaining framed/buffered lines on stream EOF.
+        let now = Instant::now();
+        for (framer, asm) in [(&mut stdout_framer, &mut stdout_asm), (&mut stderr_framer, &mut stderr_asm)] {
+            if let Some(tail_line) = framer.finish() {
+                if let Some((ts, msg)) = split_timestamp(&tail_line) {
+                    if !cursor.is_some_and(|c| ts <= c) {
+                        for assembled in asm.push(ts, msg, now) {
+                            self.engine
+                                .handle_line(meta, assembled.stream, assembled.ts, &assembled.raw)
+                                .await;
+                        }
+                    }
+                }
+            }
+            if let Some(assembled) = asm.flush() {
+                self.engine
+                    .handle_line(meta, assembled.stream, assembled.ts, &assembled.raw)
+                    .await;
             }
         }
     }

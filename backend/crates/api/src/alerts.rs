@@ -83,6 +83,7 @@ async fn receive_spike(
         state.mqtt.publish_status(SPIKE_TOPIC, &payload).await.ok();
 
         // Container-level spikes belong to a service; tell its org.
+        let mut resolved_service_id: Option<uuid::Uuid> = None;
         if let Some(container_id) = event.container_id.as_deref() {
             let service_id: Option<uuid::Uuid> = sqlx::query_scalar(
                 "SELECT service_id FROM containers WHERE docker_container_id = $1 OR docker_container_id LIKE $1 || '%' LIMIT 1",
@@ -92,6 +93,7 @@ async fn receive_spike(
             .await
             .ok()
             .flatten();
+            resolved_service_id = service_id;
             if let Some(service_id) = service_id {
                 shipyard_db::events::emit_for_service(
                     &state.db,
@@ -106,6 +108,16 @@ async fn receive_spike(
                 .await;
             }
         }
+
+        let watch_ev = shipyard_watcher::SpikeDetector::from_external_spike(
+            &event.metric,
+            event.value,
+            event.threshold,
+            &event.node_id,
+            event.container_id.as_deref(),
+            resolved_service_id,
+        );
+        state.watcher.publish(watch_ev);
     }
 
     StatusCode::OK
