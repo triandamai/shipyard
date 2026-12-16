@@ -1242,19 +1242,14 @@ async fn write_shipyard_traefik_config(
     // app_url is set to (which may be localhost in container-internal configs).
     if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
         // If shipyard.yml already exists, ensure shipyard-error-pages does not intercept 404s
-        // so that existing apps can handle their own 404 responses.
+        // (while never leaving `errors.status:` empty, which causes Traefik v3 to reject the file).
         if let Ok(existing) = tokio::fs::read_to_string(&dest).await {
-            if existing.contains(r#"- "404""#) || existing.contains("- '404'") || existing.contains("          - 404\n") {
-                let updated = existing
-                    .replace("          - \"404\"\n", "")
-                    .replace("          - '404'\n", "")
-                    .replace("          - 404\n", "");
-                if updated != existing {
-                    if let Err(e) = tokio::fs::write(&dest, updated).await {
-                        tracing::warn!("Could not update traefik error pages in '{dest}': {e}");
-                    } else {
-                        tracing::info!("Updated Traefik dynamic config to exclude 404 interception: {dest}");
-                    }
+            let updated = repair_existing_traefik_error_pages(&existing);
+            if updated != existing {
+                if let Err(e) = tokio::fs::write(&dest, updated).await {
+                    tracing::warn!("Could not update traefik error pages in '{dest}': {e}");
+                } else {
+                    tracing::info!("Updated Traefik dynamic config error pages in: {dest}");
                 }
             }
         }
@@ -1264,6 +1259,47 @@ async fn write_shipyard_traefik_config(
     match tokio::fs::write(&dest, content).await {
         Ok(_) => tracing::info!("Traefik dynamic config written (bootstrap): {dest}"),
         Err(e) => tracing::warn!("Could not write traefik config '{dest}': {e}"),
+    }
+}
+
+fn repair_existing_traefik_error_pages(existing: &str) -> String {
+    existing
+        .replace("          - \"404\"\n", "")
+        .replace("          - '404'\n", "")
+        .replace("          - 404\n", "")
+        .replace(
+            "        status:\n        service:",
+            "        status:\n          - \"502-504\"\n        service:",
+        )
+        .replace(
+            "        status: \n        service:",
+            "        status:\n          - \"502-504\"\n        service:",
+        )
+}
+
+#[cfg(test)]
+mod traefik_repair_tests {
+    use super::repair_existing_traefik_error_pages;
+
+    #[test]
+    fn repairs_sole_404_or_empty_status_list() {
+        let with_404_only = "      errors:\n        status:\n          - \"404\"\n        service: nginx-static\n";
+        assert_eq!(
+            repair_existing_traefik_error_pages(with_404_only),
+            "      errors:\n        status:\n          - \"502-504\"\n        service: nginx-static\n"
+        );
+
+        let already_empty = "      errors:\n        status:\n        service: nginx-static\n";
+        assert_eq!(
+            repair_existing_traefik_error_pages(already_empty),
+            "      errors:\n        status:\n          - \"502-504\"\n        service: nginx-static\n"
+        );
+
+        let with_502_and_404 = "      errors:\n        status:\n          - \"404\"\n          - \"502-504\"\n        service: shipyard-error-backend\n";
+        assert_eq!(
+            repair_existing_traefik_error_pages(with_502_and_404),
+            "      errors:\n        status:\n          - \"502-504\"\n        service: shipyard-error-backend\n"
+        );
     }
 }
 

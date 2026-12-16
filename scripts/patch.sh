@@ -527,6 +527,8 @@ http:
       priority: 1
       entryPoints: [${T_STATIC_EP}]
       service: nginx-static
+      middlewares:
+        - shipyard-error-pages
 ${T_STATIC_TLS}
 
   services:
@@ -550,6 +552,11 @@ ${T_STATIC_TLS}
         servers:
           - url: "http://shipyard-nginx-static:80"
 
+    shipyard-error-backend:
+      loadBalancer:
+        servers:
+          - url: "http://shipyard-backend:3001"
+
   middlewares:
     shipyard-registry-prefix:
       addPrefix:
@@ -568,7 +575,7 @@ ${T_STATIC_TLS}
         status:
           - "502-504"
         service: shipyard-error-backend
-        query: "/_errors/{{status}}.html"
+        query: "/_errors/{status}.html"
 TRAEFIK_CONF
 
     success "shipyard.yml rewritten — Traefik will hot-reload automatically"

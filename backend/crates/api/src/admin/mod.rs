@@ -2,7 +2,7 @@ use axum::{
     body::Body,
     extract::{Path, Query, State},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -88,7 +88,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/stats", get(get_stats))
         .route("/orgs", get(list_orgs))
-        .route("/orgs/:org_id", patch(patch_org))
+        .route("/orgs/:org_id", patch(patch_org).delete(delete_admin_org))
         .route("/orgs/:org_id/quota", get(get_org_quota).put(put_org_quota))
         .route("/users", get(list_users))
         .route("/users/:user_id", patch(patch_user))
@@ -98,6 +98,7 @@ pub fn routes() -> Router<AppState> {
         .route("/audit-logs", get(list_all_audit_logs))
         // new routes
         .route("/projects", get(list_projects))
+        .route("/projects/:project_id", delete(delete_admin_project))
         .route("/deployments/app", get(list_app_deployments))
         .route("/deployments/provisioning", get(list_provisioning))
         .route("/infra/core-services", get(list_core_services))
@@ -173,6 +174,7 @@ struct AdminOrg {
     tier: Option<String>,
     sub_status: Option<String>,
     member_count: i64,
+    project_count: i64,
     node_count: i64,
     created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -189,6 +191,7 @@ async fn list_orgs(
                ob.tier::text AS tier,
                ob.sub_status,
                (SELECT COUNT(*) FROM org_members om WHERE om.org_id = o.id) AS member_count,
+               (SELECT COUNT(*) FROM projects p WHERE p.org_id = o.id) AS project_count,
                (SELECT COUNT(*) FROM compute_nodes cn WHERE cn.org_id = o.id
                   AND cn.status NOT IN ('failed'::node_status, 'stopped'::node_status)) AS node_count
            FROM organizations o
@@ -229,6 +232,51 @@ async fn patch_org(
     }
 
     Ok(Json(ApiResponse::ok(serde_json::json!({ "updated": true }))))
+}
+
+// ─── DELETE /admin/orgs/:org_id ───────────────────────────────────────────────
+
+async fn delete_admin_org(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(org_id): Path<Uuid>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
+    require_admin_access(&state.db, auth.user_id, "shipyard:admin:organization:manage").await?;
+
+    let org_meta: Option<(String, String)> =
+        sqlx::query_as("SELECT name, slug FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    let Some((org_name, org_slug)) = org_meta else {
+        return Err(ApiAppError(AppError::NotFound(
+            "Organization not found".to_string(),
+        )));
+    };
+
+    let report = crate::projects::teardown::teardown_organization(&state, org_id).await?;
+
+    crate::middleware::audit::write_audit_log(
+        &state.db,
+        &auth,
+        "admin_delete_org",
+        Some("org"),
+        Some(org_id),
+        None,
+        Some(serde_json::json!({
+            "name": org_name,
+            "slug": org_slug,
+            "report": report,
+        })),
+    )
+    .await;
+
+    Ok(Json(ApiResponse::ok(serde_json::json!({
+        "deleted": true,
+        "report": report,
+    }))))
 }
 
 // ─── GET /admin/orgs/:org_id/quota ────────────────────────────────────────────
@@ -798,6 +846,70 @@ async fn list_projects(
         "total": total.0,
         "page":  params.page.unwrap_or(0),
         "limit": limit,
+    }))))
+}
+
+// ─── DELETE /admin/projects/:project_id ──────────────────────────────────────
+
+async fn delete_admin_project(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Path(project_id): Path<Uuid>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
+    require_admin_access(&state.db, auth.user_id, "shipyard:admin:projects:manage").await?;
+
+    let proj_meta: Option<(Uuid, String, String)> =
+        sqlx::query_as("SELECT org_id, name, slug FROM projects WHERE id = $1")
+            .bind(project_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    let Some((org_id, name, slug)) = proj_meta else {
+        return Err(ApiAppError(AppError::NotFound(
+            "Project not found".to_string(),
+        )));
+    };
+
+    let report = crate::projects::teardown::teardown_project(
+        &state,
+        project_id,
+        crate::projects::teardown::TeardownOptions {
+            remove_volumes: true,
+        },
+    )
+    .await?;
+
+    shipyard_db::events::emit(
+        &state.db,
+        shipyard_db::events::Scope::project(org_id, project_id),
+        "project.deleted",
+        serde_json::json!({
+            "services_removed": report.services,
+            "deleted_by_admin": true,
+        }),
+    )
+    .await;
+
+    crate::middleware::audit::write_audit_log(
+        &state.db,
+        &auth,
+        "admin_delete_project",
+        Some("project"),
+        Some(project_id),
+        None,
+        Some(serde_json::json!({
+            "org_id": org_id,
+            "name": name,
+            "slug": slug,
+            "services_removed": report.services,
+        })),
+    )
+    .await;
+
+    Ok(Json(ApiResponse::ok(serde_json::json!({
+        "deleted": true,
+        "report": report,
     }))))
 }
 

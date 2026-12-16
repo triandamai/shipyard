@@ -176,18 +176,27 @@ pub async fn head_blob(
     State(state): State<RegistryState>,
     Path((_org, _project, _repo, digest)): Path<(String, String, String, String)>,
 ) -> Result<Response> {
-    let row = sqlx::query_as::<_, (i64,)>(
-        "SELECT size_bytes FROM registry_blobs WHERE digest = $1",
+    let row = sqlx::query_as::<_, (i64, String)>(
+        "SELECT size_bytes, storage_key FROM registry_blobs WHERE digest = $1",
     )
     .bind(&digest)
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| RegistryError::BlobNotFound(digest.clone()))?;
 
+    let (size, storage_key) = row;
+    if !state.storage.exists(&storage_key).await? {
+        let _ = sqlx::query("DELETE FROM registry_blobs WHERE digest = $1")
+            .bind(&digest)
+            .execute(&state.db)
+            .await;
+        return Err(RegistryError::BlobNotFound(digest));
+    }
+
     Ok((
         StatusCode::OK,
         [
-            ("Content-Length", row.0.to_string()),
+            ("Content-Length", size.to_string()),
             ("Docker-Content-Digest", digest),
             ("Content-Type", "application/octet-stream".to_string()),
         ],
@@ -209,7 +218,17 @@ pub async fn get_blob(
     .ok_or_else(|| RegistryError::BlobNotFound(digest.clone()))?;
 
     let (size, storage_key) = row;
-    let stream = state.storage.get(&storage_key).await?;
+    let stream = match state.storage.get(&storage_key).await {
+        Ok(s) => s,
+        Err(crate::storage::StorageError::NotFound(_)) => {
+            let _ = sqlx::query("DELETE FROM registry_blobs WHERE digest = $1")
+                .bind(&digest)
+                .execute(&state.db)
+                .await;
+            return Err(RegistryError::BlobNotFound(digest));
+        }
+        Err(e) => return Err(RegistryError::Storage(e)),
+    };
 
     let digest_header = HeaderValue::from_str(&digest)
         .map_err(|_| RegistryError::InvalidDigest(digest.clone()))?;
