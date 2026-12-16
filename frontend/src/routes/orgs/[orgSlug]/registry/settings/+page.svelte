@@ -231,7 +231,8 @@
 		display: flex;
 		flex-direction: column;
 		gap: 32px;
-		max-width: 760px;
+		width: 100%;
+		box-sizing: border-box;
 	}
 
 	.section { display: flex; flex-direction: column; gap: 12px; }

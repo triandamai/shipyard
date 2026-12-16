@@ -165,8 +165,8 @@
 	.stack-layer {
 		position: absolute;
 		inset: 0;
-		border-radius: var(--radius-md);
-		background: color-mix(in srgb, var(--bg-elevated) 85%, var(--bg-surface));
+		border-radius: var(--radius-lg);
+		background: var(--md-sys-color-surface-container-low);
 		border: 1px solid var(--border);
 		box-shadow: var(--shadow-sm);
 		cursor: pointer;
@@ -175,7 +175,7 @@
 		align-items: flex-end;
 		justify-content: center;
 		gap: 5px;
-		padding: 0 10px 5px;
+		padding: 0 12px 6px;
 		color: var(--text-secondary);
 	}
 
@@ -211,20 +211,21 @@
 		z-index: 1;
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		padding: 11px 13px;
-		min-width: 220px;
-		max-width: 280px;
+		border-radius: var(--radius-lg);
+		padding: 14px 16px;
+		min-width: 236px;
+		max-width: 296px;
 		cursor: pointer;
 		box-shadow: var(--shadow-sm);
-		transition: border-color var(--transition-fast), box-shadow var(--transition-fast), transform var(--transition-fast);
+		transition: border-color var(--transition-fast), box-shadow var(--transition-fast), transform var(--spring-fast);
 		font-family: var(--font-sans);
 		user-select: none;
 	}
 
 	.service-node:hover {
-		border-color: var(--border-hover);
+		border-color: var(--accent);
 		box-shadow: var(--shadow-md);
+		transform: translateY(-2px);
 	}
 
 	.service-node.selected {
@@ -271,10 +272,10 @@
 	}
 
 	.node-icon-box {
-		width: 32px;
-		height: 32px;
+		width: 36px;
+		height: 36px;
 		border-radius: var(--radius-sm);
-		background: var(--bg-elevated);
+		background: var(--md-sys-color-surface-container);
 		border: 1px solid var(--border);
 		display: flex;
 		align-items: center;
@@ -320,11 +321,11 @@
 	.status-pill {
 		display: flex;
 		align-items: center;
-		gap: 4px;
-		padding: 2px 6px;
-		border-radius: var(--radius-sm);
-		font-size: 10px;
-		font-weight: 500;
+		gap: 5px;
+		padding: 3px 9px;
+		border-radius: var(--radius-xs);
+		font-size: 10.5px;
+		font-weight: 600;
 		white-space: nowrap;
 		flex-shrink: 0;
 		border: 1px solid transparent;
@@ -382,14 +383,14 @@
 	}
 
 	.meta-tag {
-		font-size: 10px;
-		font-weight: 500;
-		padding: 2px 6px;
-		border-radius: var(--radius-sm);
-		background: var(--bg-elevated);
+		font-size: 10.5px;
+		font-weight: 600;
+		padding: 2px 8px;
+		border-radius: var(--radius-xs);
+		background: var(--md-sys-color-surface-container-low);
 		color: var(--text-secondary);
 		border: 1px solid var(--border);
-		line-height: 1.2;
+		line-height: 1.3;
 	}
 
 	.type-tag {

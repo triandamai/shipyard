@@ -20,9 +20,10 @@
 		value: string;
 		onChange?: (id: string) => void;
 		ariaLabel?: string;
+		variant?: 'underline' | 'pill';
 	}
 
-	let { tabs, value = $bindable(), onChange, ariaLabel }: Props = $props();
+	let { tabs, value = $bindable(), onChange, ariaLabel, variant = 'underline' }: Props = $props();
 
 	let isLinkMode = $derived(tabs.length > 0 && tabs.every((t) => !!t.href));
 	let listEl: HTMLDivElement | undefined = $state();
@@ -50,7 +51,7 @@
 </script>
 
 {#if isLinkMode}
-	<nav class="ui-tabs" aria-label={ariaLabel}>
+	<nav class="ui-tabs ui-tabs--{variant}" aria-label={ariaLabel}>
 		{#each tabs as tab (tab.id)}
 			{@const Icon = tab.icon}
 			<a
@@ -60,14 +61,14 @@
 				class:ui-tab--danger={tab.danger}
 				aria-current={tab.id === value ? 'page' : undefined}
 			>
-				{#if Icon}<Icon size={14} />{/if}
+				{#if Icon}<Icon size={15} />{/if}
 				<span>{tab.label}</span>
 				{#if tab.badge}<Badge tone="neutral">{tab.badge}</Badge>{/if}
 			</a>
 		{/each}
 	</nav>
 {:else}
-	<div class="ui-tabs" role="tablist" aria-label={ariaLabel} tabindex="-1" bind:this={listEl} onkeydown={onKeydown}>
+	<div class="ui-tabs ui-tabs--{variant}" role="tablist" aria-label={ariaLabel} tabindex="-1" bind:this={listEl} onkeydown={onKeydown}>
 		{#each tabs as tab (tab.id)}
 			{@const Icon = tab.icon}
 			<button
@@ -82,7 +83,7 @@
 				class:ui-tab--danger={tab.danger}
 				onclick={() => activate(tab.id)}
 			>
-				{#if Icon}<Icon size={14} />{/if}
+				{#if Icon}<Icon size={15} />{/if}
 				<span>{tab.label}</span>
 				{#if tab.badge}<Badge tone="neutral">{tab.badge}</Badge>{/if}
 			</button>
@@ -93,8 +94,7 @@
 <style>
 	.ui-tabs {
 		display: flex;
-		gap: 2px;
-		border-bottom: 1px solid var(--border);
+		gap: 4px;
 		overflow-x: auto;
 		scrollbar-width: none;
 		outline: none;
@@ -103,29 +103,100 @@
 		-webkit-overflow-scrolling: touch;
 	}
 	.ui-tabs::-webkit-scrollbar { display: none; }
-	.ui-tab {
+
+	/* Underline (Primary M3 Tabs) */
+	.ui-tabs--underline {
+		border-bottom: 1px solid var(--border);
+	}
+	.ui-tabs--underline .ui-tab {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
-		gap: 6px;
-		padding: 8px 12px;
-		font-size: 12.5px;
+		gap: 7px;
+		height: 42px;
+		padding: 0 14px;
+		font-size: 13px;
 		font-weight: 500;
 		font-family: var(--font-sans);
 		color: var(--text-muted);
 		background: none;
 		border: none;
-		border-bottom: 2px solid transparent;
-		margin-bottom: -1px;
+		border-radius: var(--radius-sm) var(--radius-sm) 0 0;
 		cursor: pointer;
 		white-space: nowrap;
 		text-decoration: none;
-		transition: color var(--transition-fast), border-color var(--transition-fast);
+		transition: color var(--transition-fast), background var(--transition-fast);
 	}
-	.ui-tab:hover { color: var(--text-primary); }
-	.ui-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius-sm); }
-	.ui-tab:disabled { opacity: 0.5; cursor: not-allowed; }
-	.ui-tab--active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
-	.ui-tab--danger:hover,
-	.ui-tab--danger.ui-tab--active { color: var(--accent-red); }
-	.ui-tab--danger.ui-tab--active { border-bottom-color: var(--accent-red); }
+	.ui-tabs--underline .ui-tab::after {
+		content: '';
+		position: absolute;
+		left: 12px;
+		right: 12px;
+		bottom: 0;
+		height: 3px;
+		border-radius: 3px 3px 0 0;
+		background: var(--accent);
+		transform: scaleX(0);
+		transition: transform var(--spring-fast);
+	}
+	.ui-tabs--underline .ui-tab:hover {
+		color: var(--text-primary);
+		background: var(--md-sys-color-surface-container-low);
+	}
+	.ui-tabs--underline .ui-tab--active {
+		color: var(--accent);
+		font-weight: 700;
+	}
+	.ui-tabs--underline .ui-tab--active::after {
+		transform: scaleX(1);
+	}
+	.ui-tabs--underline .ui-tab--danger:hover,
+	.ui-tabs--underline .ui-tab--danger.ui-tab--active { color: var(--accent-red); }
+	.ui-tabs--underline .ui-tab--danger.ui-tab--active::after { background: var(--accent-red); }
+
+	/* Pill (M3 Expressive Segmented Pill Tabs) */
+	.ui-tabs--pill {
+		width: fit-content;
+		padding: 4px;
+		background: var(--md-sys-color-surface-container);
+		border-radius: var(--radius-md);
+	}
+	.ui-tabs--pill .ui-tab {
+		display: inline-flex;
+		align-items: center;
+		gap: 7px;
+		height: 34px;
+		padding: 0 16px;
+		font-size: 13px;
+		font-weight: 500;
+		font-family: var(--font-sans);
+		color: var(--text-secondary);
+		background: transparent;
+		border: none;
+		border-radius: var(--radius-sm);
+		cursor: pointer;
+		white-space: nowrap;
+		text-decoration: none;
+		transition:
+			background var(--transition-fast),
+			color var(--transition-fast),
+			transform var(--spring-fast);
+	}
+	.ui-tabs--pill .ui-tab:hover:not(.ui-tab--active) {
+		color: var(--text-primary);
+		background: var(--md-sys-color-surface-container-high);
+	}
+	.ui-tabs--pill .ui-tab--active {
+		background: var(--md-sys-color-secondary-container);
+		color: var(--md-sys-color-on-secondary-container);
+		font-weight: 700;
+		box-shadow: var(--shadow-sm);
+	}
+	.ui-tabs--pill .ui-tab--danger.ui-tab--active {
+		background: var(--accent-red-muted);
+		color: var(--accent-red-text);
+	}
+
+	.ui-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+	.ui-tab:disabled { opacity: 0.45; cursor: not-allowed; }
 </style>

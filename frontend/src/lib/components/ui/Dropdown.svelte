@@ -116,7 +116,7 @@
 			{:else}
 				{#each options as opt (opt.value)}
 					<button type="button" class="ui-dropdown-item" role="menuitem" onclick={() => select(opt.value)}>
-						<span class="ui-dropdown-check">{#if opt.value === value}<Check size={13} />{/if}</span>
+						<span class="ui-dropdown-check">{#if opt.value === value}<Check size={14} />{/if}</span>
 						{opt.label}
 					</button>
 				{/each}
@@ -131,49 +131,56 @@
 	.ui-dropdown-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 	.ui-dropdown-menu {
 		position: absolute;
-		min-width: 180px;
-		max-height: 320px;
+		min-width: 200px;
+		max-height: 340px;
 		overflow-y: auto;
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
 		border-radius: var(--radius-md);
-		box-shadow: var(--shadow-md);
+		box-shadow: var(--shadow-lg);
 		z-index: 70;
-		padding: 4px;
+		padding: 6px;
 		outline: none;
+		animation: ui-menu-in var(--spring-fast);
 	}
-	.ui-dropdown-menu--bottom-start { top: calc(100% + 6px); left: 0; }
-	.ui-dropdown-menu--bottom-end   { top: calc(100% + 6px); right: 0; }
-	.ui-dropdown-menu--top-start    { bottom: calc(100% + 6px); left: 0; }
-	.ui-dropdown-menu--right-end    { left: calc(100% + 8px); bottom: 0; }
+	@keyframes ui-menu-in {
+		from { opacity: 0; transform: scale(0.95) translateY(-4px); }
+		to   { opacity: 1; transform: scale(1) translateY(0); }
+	}
+	.ui-dropdown-menu--bottom-start { top: calc(100% + 8px); left: 0; }
+	.ui-dropdown-menu--bottom-end   { top: calc(100% + 8px); right: 0; }
+	.ui-dropdown-menu--top-start    { bottom: calc(100% + 8px); left: 0; }
+	.ui-dropdown-menu--right-end    { left: calc(100% + 10px); bottom: 0; }
 
 	.ui-dropdown-menu :global(.ui-dropdown-item) {
 		display: flex;
 		align-items: center;
-		gap: 8px;
+		gap: 10px;
 		width: 100%;
-		padding: 7px 9px;
+		padding: 9px 12px;
 		background: none;
 		border: none;
 		border-radius: var(--radius-sm);
-		font-size: 12.5px;
+		font-size: 13px;
+		font-weight: 500;
 		font-family: var(--font-sans);
 		color: var(--text-secondary);
 		text-align: left;
 		text-decoration: none;
 		cursor: pointer;
+		transition: background var(--transition-fast), color var(--transition-fast);
 	}
 	.ui-dropdown-menu :global(.ui-dropdown-item:hover),
 	.ui-dropdown-menu :global(.ui-dropdown-item:focus-visible) {
-		background: var(--bg-hover);
+		background: var(--md-sys-color-surface-container-high);
 		color: var(--text-primary);
 		outline: none;
 	}
-	.ui-dropdown-menu :global(.ui-dropdown-item:disabled) { opacity: 0.5; cursor: not-allowed; }
+	.ui-dropdown-menu :global(.ui-dropdown-item:disabled) { opacity: 0.45; cursor: not-allowed; }
 	.ui-dropdown-menu :global(.ui-dropdown-item--danger) { color: var(--accent-red); }
 	.ui-dropdown-menu :global(.ui-dropdown-item--danger:hover),
-	.ui-dropdown-menu :global(.ui-dropdown-item--danger:focus-visible) { background: var(--accent-red-muted); color: var(--accent-red); }
-	.ui-dropdown-menu :global(.ui-dropdown-sep) { height: 1px; background: var(--border); margin: 4px 0; }
-	.ui-dropdown-menu :global(.ui-dropdown-header) { padding: 8px 9px; }
-	.ui-dropdown-check { width: 13px; display: flex; color: var(--accent); flex-shrink: 0; }
+	.ui-dropdown-menu :global(.ui-dropdown-item--danger:focus-visible) { background: var(--accent-red-muted); color: var(--accent-red-text); }
+	.ui-dropdown-menu :global(.ui-dropdown-sep) { height: 1px; background: var(--border); margin: 6px 4px; }
+	.ui-dropdown-menu :global(.ui-dropdown-header) { padding: 8px 12px; }
+	.ui-dropdown-check { width: 14px; display: flex; color: var(--accent); flex-shrink: 0; }
 </style>

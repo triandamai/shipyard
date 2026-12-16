@@ -4,7 +4,14 @@
 	import { authStore } from '$lib/stores/auth.store';
 	import { setAuthCookies } from '$lib/auth/cookies';
 	import type { Plan } from '$lib/api/types';
-	import { Card, Button, FormField, TextField, InlineAlert, Spinner } from '$lib/components/ui';
+	import {
+		Anchor, CheckCircle2, XCircle, Container, ChevronDown, ChevronRight,
+		Check, ArrowRight, ArrowLeft, DatabaseBackup, Sun, Moon
+	} from '@lucide/svelte';
+	import {
+		Card, Button, FormField, TextField, Select, Checkbox,
+		InlineAlert, Spinner, IconBadge
+	} from '$lib/components/ui';
 	import type { PageData } from './$types';
 
 	let { data }: { data: PageData } = $props();
@@ -12,6 +19,17 @@
 	type Step = 'welcome' | 'account' | 'plan' | 'done';
 
 	let step = $state<Step>('welcome');
+
+	let isDark = $state(
+		typeof document !== 'undefined'
+			? document.documentElement.getAttribute('data-theme') === 'dark'
+			: false
+	);
+	function toggleTheme() {
+		isDark = !isDark;
+		try { localStorage.setItem('shipyard_theme', isDark ? 'dark' : 'light'); } catch { /* */ }
+		document.documentElement.setAttribute('data-theme', isDark ? 'dark' : '');
+	}
 
 	// Step 1 — Docker check
 	let dockerStatus = $state<'idle' | 'checking' | 'ok' | 'error'>('idle');
@@ -31,7 +49,6 @@
 	let plansError = $state<string | null>(null);
 	let selectedPlanId = $state<string | null>(null);
 
-	// Auto-derive slug from org name
 	$effect(() => {
 		orgSlug = orgName
 			.toLowerCase()
@@ -59,9 +76,8 @@
 		const res = await api.getPlans();
 		if (res.data) {
 			plans = res.data;
-			// Pre-select free plan
 			const free = plans.find((p) => p.price_monthly === 0);
-			if (free) selectedPlanId = free.id;
+			selectedPlanId = free?.id ?? plans[0]?.id ?? null;
 		} else {
 			plansError = res.error?.message ?? 'Failed to load plans';
 		}
@@ -105,7 +121,7 @@
 	}
 
 	function formatLimit(v: number) {
-		return v === -1 ? '∞' : String(v);
+		return v === -1 ? 'Unlimited' : String(v);
 	}
 
 	function fmtMem(mb: number): string {
@@ -114,12 +130,12 @@
 		return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`;
 	}
 
-	const stepLabels = ['Welcome', 'Create Admin', 'Select Plan', 'Done'];
+	const stepLabels = ['Environment', 'Admin Account', 'Select Plan', 'Ready'];
 	const stepIndex = $derived(
 		step === 'welcome' ? 0 : step === 'account' ? 1 : step === 'plan' ? 2 : 3
 	);
 
-	// ── Optional Restore / Migrate from Existing Server ────────────────────────
+	// Optional Restore / Migrate from Existing Server
 	let showRestore = $state(false);
 	let restoreSource = $state<'http_pull' | 's3'>('http_pull');
 	let restorePullUrl = $state('');
@@ -189,376 +205,497 @@
 </script>
 
 {#if data.alreadySetup}
-<div style="min-height:100vh;background:var(--bg-base);display:flex;align-items:center;justify-content:center;padding:24px;">
-	<div style="width:100%;max-width:480px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:24px;">
-		<div style="width:72px;height:72px;border-radius:50%;background:var(--accent-muted);border:1px solid color-mix(in srgb, var(--accent) 25%, transparent);display:flex;align-items:center;justify-content:center;font-size:32px;">⚓</div>
-		<div>
-			<h1 style="font-size:24px;font-weight:700;margin:0 0 10px;color:var(--text-primary);">Shipyard is already set up</h1>
-			<p style="font-size:14px;line-height:1.7;color:var(--text-muted);margin:0;">This instance has already been initialized. Setup can only be performed once.</p>
+	<div class="setup-done-page">
+		<div class="setup-done-card">
+			<IconBadge tone="blue" size={68}>
+				<Anchor size={32} strokeWidth={2.3} />
+			</IconBadge>
+			<div class="setup-done-text">
+				<h1 class="setup-title">Shipyard is already initialized</h1>
+				<p class="setup-subtitle">This instance has already been configured. Initial setup can only be run once.</p>
+			</div>
+			<Button size="lg" onclick={() => goto('/login')}>
+				Go to Sign in <ArrowRight size={15} />
+			</Button>
 		</div>
-		<Button onclick={() => goto('/login')}>Go to Login</Button>
 	</div>
-</div>
 {:else}
-<div class="setup-wrap">
-	<div class="setup-inner" class:setup-wide={step === 'plan'}>
-
-		<!-- Header -->
-		<div style="text-align:center;">
-			<h1 style="font-size:28px;font-weight:700;margin-bottom:8px;">Shipyard Setup</h1>
-			<p style="color:var(--text-muted);font-size:14px;">Configure your Shipyard instance</p>
+	<div class="setup-wrap">
+		<div class="setup-topbar">
+			<div class="setup-brand">
+				<span class="brand-squircle"><Anchor size={18} strokeWidth={2.4} /></span>
+				<span class="brand-text">Shipyard Setup</span>
+			</div>
+			<Button variant="tonal" size="icon" aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onclick={toggleTheme}>
+				{#if isDark}<Sun size={16} />{:else}<Moon size={16} />{/if}
+			</Button>
 		</div>
 
-		<!-- Step indicators -->
-		<div style="display:flex;align-items:center;gap:0;">
-			{#each stepLabels as label, i}
-				<div style="display:flex;align-items:center;flex:1;">
-					<div style="display:flex;flex-direction:column;align-items:center;gap:6px;flex:1;">
-						<div class="step-circle" class:step-done={i < stepIndex} class:step-active={i === stepIndex}>
-							{#if i < stepIndex}✓{:else}{i + 1}{/if}
-						</div>
-						<span class="step-label" class:step-label-active={i === stepIndex}>{label}</span>
-					</div>
-					{#if i < stepLabels.length - 1}
-						<div class="step-line" class:step-line-done={i < stepIndex}></div>
-					{/if}
-				</div>
-			{/each}
-		</div>
+		<div class="setup-inner" class:setup-wide={step === 'plan'}>
+			<div class="setup-header">
+				<span class="setup-eyebrow">First-Time Initialization</span>
+				<h1 class="setup-title">Configure your Shipyard instance</h1>
+				<p class="setup-subtitle">Verify Docker connectivity, create your superadmin account, and choose a starting plan.</p>
+			</div>
 
-		<!-- Step content card -->
-		<Card padding="clamp(20px, 5vw, 32px)">
-
-			<!-- Step 1: Welcome / Docker check -->
-			{#if step === 'welcome'}
-				<div class="step-body">
-					<div>
-						<h2 class="step-title">Welcome to Shipyard</h2>
-						<p class="step-desc">Before getting started, let's verify that your environment is ready.</p>
-					</div>
-
-					<div class="docker-row">
-						<div class="docker-icon"
-							style="background:{dockerStatus === 'ok' ? 'var(--accent-green-muted)' : dockerStatus === 'error' ? 'var(--accent-red-muted)' : 'var(--bg-hover)'}">
-							{#if dockerStatus === 'checking'}
-								<Spinner size={14} />
-							{:else if dockerStatus === 'ok'}✅
-							{:else if dockerStatus === 'error'}❌
-							{:else}🐳{/if}
-						</div>
-						<div style="flex:1;min-width:0;">
-							<div style="font-size:13px;font-weight:500;color:var(--text-primary);">Docker</div>
-							<div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
-								{#if dockerStatus === 'idle'}Not checked yet
-								{:else if dockerStatus === 'checking'}Checking…
-								{:else if dockerStatus === 'ok'}{dockerMessage || 'Docker is available'}
-								{:else}{dockerMessage || 'Docker not available'}{/if}
-							</div>
-						</div>
-						<Button variant="secondary" size="sm" onclick={checkDocker} disabled={dockerStatus === 'checking'}>
-							{dockerStatus === 'idle' ? 'Check' : 'Retry'}
-						</Button>
-					</div>
-
-					<div style="display:flex;justify-content:flex-end;">
-						<Button disabled={dockerStatus !== 'ok'} onclick={() => (step = 'account')}>
-							Continue
-						</Button>
-					</div>
-
-					<div style="border-top:1px solid var(--border);padding-top:16px;">
-						<button
-							type="button"
-							onclick={() => (showRestore = !showRestore)}
-							style="background:none;border:none;padding:0;color:var(--accent);font-size:13px;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:6px;"
-						>
-							{showRestore ? '▾' : '▸'} Migrating from an existing Shipyard server? Restore from backup
-						</button>
-
-						{#if showRestore}
-							<div style="margin-top:14px;display:flex;flex-direction:column;gap:14px;padding:14px;border-radius:var(--radius-md);background:var(--bg-elevated);border:1px solid var(--border);">
-								<p style="font-size:12.5px;color:var(--text-muted);margin:0;line-height:1.5;">
-									Ensure <code>SECRET_KEY</code> in this server's <code>.env</code> matches your source server so encrypted environment variables and git tokens remain readable.
-								</p>
-
-								{#if restoreError}
-									<InlineAlert tone="error">{restoreError}</InlineAlert>
-								{/if}
-
-								{#if restoreSuccess}
-									<InlineAlert tone="success">
-										Restore complete!
-										{#if restoreSuccess.counts}
-											Restored {restoreSuccess.counts.projects} projects, {restoreSuccess.counts.services} services, and {restoreSuccess.counts.users} users.
-										{/if}
-									</InlineAlert>
-									{#if restoreSuccess.warnings.length > 0}
-										<InlineAlert tone="warning">{restoreSuccess.warnings.join(' | ')}</InlineAlert>
-									{/if}
-									<div style="display:flex;justify-content:flex-end;">
-										<Button onclick={() => goto('/login')}>Go to Sign In</Button>
-									</div>
+			<!-- Expressive Stepper -->
+			<div class="stepper" role="list">
+				{#each stepLabels as label, i}
+					<div class="stepper-node" role="listitem">
+						<div class="stepper-item">
+							<div class="step-pill" class:step-done={i < stepIndex} class:step-active={i === stepIndex}>
+								{#if i < stepIndex}
+									<Check size={14} strokeWidth={3} />
 								{:else}
-									<FormField label="Restore Source" for="setup-restore-src">
-										<select
-											id="setup-restore-src"
-											bind:value={restoreSource}
-											style="width:100%;height:36px;padding:0 10px;border-radius:var(--radius-md);background:var(--bg-base);border:1px solid var(--border-control);color:var(--text-primary);font-size:13px;"
-										>
-											<option value="http_pull">One-Time Pull URL (from source Admin UI)</option>
-											<option value="s3">S3 / Cloudflare R2 Encrypted Bundle</option>
-										</select>
-									</FormField>
-
-									{#if restoreSource === 'http_pull'}
-										<FormField label="One-Time Pull URL" for="setup-pull-url">
-											<TextField id="setup-pull-url" bind:value={restorePullUrl} placeholder="https://old-shipyard.example.com/api/migration/pull/ship_mig_..." />
-										</FormField>
-									{:else}
-										<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-											<FormField label="S3 Endpoint" for="setup-s3-ep">
-												<TextField id="setup-s3-ep" bind:value={restoreS3Endpoint} placeholder="https://..." />
-											</FormField>
-											<FormField label="Bucket" for="setup-s3-bkt">
-												<TextField id="setup-s3-bkt" bind:value={restoreS3Bucket} placeholder="shipyard-migrations" />
-											</FormField>
-											<FormField label="Access Key" for="setup-s3-ak">
-												<TextField id="setup-s3-ak" bind:value={restoreS3AccessKey} />
-											</FormField>
-											<FormField label="Secret Key" for="setup-s3-sk">
-												<TextField id="setup-s3-sk" type="password" bind:value={restoreS3SecretKey} />
-											</FormField>
-										</div>
-										<div style="display:grid;grid-template-columns:1fr 2fr;gap:10px;">
-											<FormField label="Region" for="setup-s3-reg">
-												<TextField id="setup-s3-reg" bind:value={restoreS3Region} placeholder="us-east-1" />
-											</FormField>
-											<FormField label="S3 Object Key" for="setup-s3-key">
-												<TextField id="setup-s3-key" bind:value={restoreS3Key} placeholder="migrations/<job-id>.shpmig" />
-											</FormField>
-										</div>
-									{/if}
-
-									<FormField label="Bundle Decryption Passphrase (min 12 chars)" for="setup-restore-pass">
-										<TextField id="setup-restore-pass" type="password" bind:value={restorePassphrase} placeholder="Passphrase set during export" />
-									</FormField>
-
-									<label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-secondary);cursor:pointer;">
-										<input type="checkbox" bind:checked={restoreAutoReconcile} />
-										Reconcile Docker Swarm services automatically after restore
-									</label>
-
-									<div style="display:flex;justify-content:flex-end;">
-										<Button onclick={handleSetupRestore} disabled={restoring}>
-											{#if restoring}
-												<Spinner size={14} tone="current" /> Restoring…
-											{:else}
-												Restore Server
-											{/if}
-										</Button>
-									</div>
+									{i + 1}
 								{/if}
 							</div>
+							<span class="step-label" class:step-label-active={i === stepIndex}>{label}</span>
+						</div>
+						{#if i < stepLabels.length - 1}
+							<div class="step-line" class:step-line-done={i < stepIndex}></div>
 						{/if}
 					</div>
-				</div>
+				{/each}
+			</div>
 
-			<!-- Step 2: Create admin account -->
-			{:else if step === 'account'}
-				<div class="step-body">
-					<div>
-						<h2 class="step-title">Create Admin Account</h2>
-						<p class="step-desc">Set up your admin user and the first organization.</p>
+			<Card padding="clamp(22px, 4vw, 32px)">
+				{#if step === 'welcome'}
+					<div class="step-body">
+						<div class="step-head">
+							<h2 class="step-title">Environment readiness</h2>
+							<p class="step-desc">Verify that Shipyard can reach the local Docker daemon before initializing the database.</p>
+						</div>
+
+						<div class="docker-row">
+							<IconBadge
+								tone={dockerStatus === 'ok' ? 'green' : dockerStatus === 'error' ? 'red' : 'blue'}
+								size={42}
+							>
+								{#if dockerStatus === 'checking'}
+									<Spinner size={17} tone="current" />
+								{:else if dockerStatus === 'ok'}
+									<CheckCircle2 size={20} />
+								{:else if dockerStatus === 'error'}
+									<XCircle size={20} />
+								{:else}
+									<Container size={20} />
+								{/if}
+							</IconBadge>
+							<div class="docker-meta">
+								<div class="docker-name">Docker Engine</div>
+								<div class="docker-status">
+									{#if dockerStatus === 'idle'}Not checked yet — click Check to verify
+									{:else if dockerStatus === 'checking'}Checking Docker socket…
+									{:else if dockerStatus === 'ok'}{dockerMessage || 'Docker is available and responsive'}
+									{:else}{dockerMessage || 'Docker not available'}{/if}
+								</div>
+							</div>
+							<Button variant="tonal" size="sm" onclick={checkDocker} disabled={dockerStatus === 'checking'}>
+								{dockerStatus === 'idle' ? 'Check Docker' : 'Re-check'}
+							</Button>
+						</div>
+
+						<div class="step-actions step-actions--end">
+							<Button size="md" disabled={dockerStatus !== 'ok'} onclick={() => (step = 'account')}>
+								Continue <ArrowRight size={15} />
+							</Button>
+						</div>
+
+						<div class="restore-section">
+							<button
+								type="button"
+								class="restore-toggle"
+								onclick={() => (showRestore = !showRestore)}
+							>
+								<DatabaseBackup size={15} />
+								<span>Migrating from an existing Shipyard server? Restore from backup</span>
+								{#if showRestore}<ChevronDown size={15} />{:else}<ChevronRight size={15} />{/if}
+							</button>
+
+							{#if showRestore}
+								<div class="restore-panel">
+									<InlineAlert tone="info">
+										Ensure <code>SECRET_KEY</code> in this server's <code>.env</code> matches your source server so encrypted environment variables and git tokens remain readable.
+									</InlineAlert>
+
+									{#if restoreError}
+										<InlineAlert tone="error">{restoreError}</InlineAlert>
+									{/if}
+
+									{#if restoreSuccess}
+										<InlineAlert tone="success">
+											Restore complete!
+											{#if restoreSuccess.counts}
+												Restored {restoreSuccess.counts.projects} projects, {restoreSuccess.counts.services} services, and {restoreSuccess.counts.users} users.
+											{/if}
+										</InlineAlert>
+										{#if restoreSuccess.warnings.length > 0}
+											<InlineAlert tone="warning">{restoreSuccess.warnings.join(' | ')}</InlineAlert>
+										{/if}
+										<div class="step-actions step-actions--end">
+											<Button onclick={() => goto('/login')}>Go to Sign In</Button>
+										</div>
+									{:else}
+										<FormField label="Restore Source" for="setup-restore-src">
+											<Select
+												id="setup-restore-src"
+												bind:value={restoreSource}
+												options={[
+													{ value: 'http_pull', label: 'One-Time Pull URL (from source Admin UI)' },
+													{ value: 's3', label: 'S3 / Cloudflare R2 Encrypted Bundle' }
+												]}
+											/>
+										</FormField>
+
+										{#if restoreSource === 'http_pull'}
+											<FormField label="One-Time Pull URL" for="setup-pull-url">
+												<TextField id="setup-pull-url" bind:value={restorePullUrl} placeholder="https://old-shipyard.example.com/api/migration/pull/ship_mig_..." />
+											</FormField>
+										{:else}
+											<div class="restore-grid2">
+												<FormField label="S3 Endpoint" for="setup-s3-ep">
+													<TextField id="setup-s3-ep" bind:value={restoreS3Endpoint} placeholder="https://..." />
+												</FormField>
+												<FormField label="Bucket" for="setup-s3-bkt">
+													<TextField id="setup-s3-bkt" bind:value={restoreS3Bucket} placeholder="shipyard-migrations" />
+												</FormField>
+												<FormField label="Access Key" for="setup-s3-ak">
+													<TextField id="setup-s3-ak" bind:value={restoreS3AccessKey} />
+												</FormField>
+												<FormField label="Secret Key" for="setup-s3-sk">
+													<TextField id="setup-s3-sk" type="password" bind:value={restoreS3SecretKey} />
+												</FormField>
+											</div>
+											<div class="restore-grid-asym">
+												<FormField label="Region" for="setup-s3-reg">
+													<TextField id="setup-s3-reg" bind:value={restoreS3Region} placeholder="us-east-1" />
+												</FormField>
+												<FormField label="S3 Object Key" for="setup-s3-key">
+													<TextField id="setup-s3-key" bind:value={restoreS3Key} placeholder="migrations/<job-id>.shpmig" />
+												</FormField>
+											</div>
+										{/if}
+
+										<FormField label="Bundle Decryption Passphrase (min 12 chars)" for="setup-restore-pass">
+											<TextField id="setup-restore-pass" type="password" bind:value={restorePassphrase} placeholder="Passphrase set during export" />
+										</FormField>
+
+										<Checkbox bind:checked={restoreAutoReconcile} label="Reconcile Docker Swarm services automatically after restore" />
+
+										<div class="step-actions step-actions--end">
+											<Button onclick={handleSetupRestore} disabled={restoring}>
+												{#if restoring}
+													<Spinner size={14} tone="current" /> Restoring…
+												{:else}
+													Restore Server
+												{/if}
+											</Button>
+										</div>
+									{/if}
+								</div>
+							{/if}
+						</div>
 					</div>
 
-					{#if submitError}
-						<div role="alert"><InlineAlert tone="error">{submitError}</InlineAlert></div>
-					{/if}
+				{:else if step === 'account'}
+					<div class="step-body">
+						<div class="step-head">
+							<h2 class="step-title">Create superadmin &amp; first organization</h2>
+							<p class="step-desc">Your admin credentials manage platform infrastructure and your initial tenant workspace.</p>
+						</div>
 
-					<div style="display:flex;flex-direction:column;gap:16px;">
-						<FormField label="Admin Email" for="admin-email">
-							<TextField id="admin-email" type="email" placeholder="admin@example.com" bind:value={adminEmail} autocomplete="email" />
-						</FormField>
-						<FormField label="Admin Password" for="admin-password">
-							<TextField id="admin-password" type="password" placeholder="••••••••" bind:value={adminPassword} autocomplete="new-password" />
-						</FormField>
-						<FormField label="Organization Name" for="org-name">
-							<TextField id="org-name" type="text" placeholder="My Organization" bind:value={orgName} />
-						</FormField>
-						<FormField label="Organization Slug" for="org-slug" hint="Lowercase letters, numbers, and hyphens only">
-							<TextField id="org-slug" type="text" placeholder="my-organization" bind:value={orgSlug} pattern="[a-z0-9][a-z0-9-]*" />
-						</FormField>
-						<div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
-							<Button variant="ghost" onclick={() => (step = 'welcome')}>Back</Button>
+						{#if submitError}
+							<div role="alert"><InlineAlert tone="error">{submitError}</InlineAlert></div>
+						{/if}
+
+						<div class="form-stack">
+							<FormField label="Admin Email" for="admin-email">
+								<TextField id="admin-email" type="email" placeholder="admin@example.com" bind:value={adminEmail} autocomplete="email" />
+							</FormField>
+							<FormField label="Admin Password" for="admin-password" hint="Use a strong password (at least 8 characters)">
+								<TextField id="admin-password" type="password" placeholder="••••••••" bind:value={adminPassword} autocomplete="new-password" />
+							</FormField>
+							<FormField label="Organization Name" for="org-name">
+								<TextField id="org-name" type="text" placeholder="My Organization" bind:value={orgName} />
+							</FormField>
+							<FormField label="Organization Slug" for="org-slug" hint="Lowercase letters, numbers, and hyphens only">
+								<TextField id="org-slug" type="text" placeholder="my-organization" bind:value={orgSlug} pattern="[a-z0-9][a-z0-9-]*" />
+							</FormField>
+						</div>
+
+						<div class="step-actions">
+							<Button variant="ghost" onclick={() => (step = 'welcome')}>
+								<ArrowLeft size={14} /> Back
+							</Button>
 							<Button
 								disabled={!adminEmail || !adminPassword || !orgName || !orgSlug || plansLoading}
 								onclick={goToPlan}
 							>
-								{plansLoading ? 'Loading plans…' : 'Continue'}
+								{#if plansLoading}
+									<Spinner size={14} tone="current" /> Loading plans…
+								{:else}
+									Continue <ArrowRight size={14} />
+								{/if}
 							</Button>
 						</div>
 					</div>
-				</div>
 
-			<!-- Step 3: Select Plan -->
-			{:else if step === 'plan'}
-				<div class="step-body">
-					<div>
-						<h2 class="step-title">Select a Plan</h2>
-						<p class="step-desc">Choose the plan for your organization. You can upgrade later.</p>
-					</div>
+				{:else if step === 'plan'}
+					<div class="step-body">
+						<div class="step-head">
+							<h2 class="step-title">Select starting plan</h2>
+							<p class="step-desc">Choose the resource quota tier for your first organization. You can adjust this later in Admin.</p>
+						</div>
 
-					{#if plansError}
-						<div role="alert"><InlineAlert tone="error">{plansError}</InlineAlert></div>
-					{/if}
+						{#if plansError}
+							<div role="alert"><InlineAlert tone="error">{plansError}</InlineAlert></div>
+						{/if}
 
-					{#if plans.length === 0 && !plansError}
-						<div class="plans-empty">No plans available — the free plan will be applied.</div>
-					{:else}
-						<div class="plans-grid">
-							{#each plans as plan}
-								<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-								<div
-									class="plan-card"
-									class:plan-selected={selectedPlanId === plan.id}
-									onclick={() => (selectedPlanId = plan.id)}
-								>
-									<div class="plan-card-hdr">
-										<div>
-											<div class="plan-name">{plan.name}</div>
-											<div class="plan-price">
-												{#if plan.price_monthly === 0}Free{:else}${plan.price_monthly}/mo{/if}
+						{#if plans.length === 0 && !plansError}
+							<div class="plans-empty">No plans available — the default free plan will be applied.</div>
+						{:else}
+							<div class="plans-grid">
+								{#each plans as plan (plan.id)}
+									<button
+										type="button"
+										class="plan-card"
+										class:plan-selected={selectedPlanId === plan.id}
+										onclick={() => (selectedPlanId = plan.id)}
+									>
+										<div class="plan-card-hdr">
+											<div>
+												<div class="plan-name">{plan.name}</div>
+												<div class="plan-price">
+													{#if plan.price_monthly === 0}Free{:else}${plan.price_monthly}/mo{/if}
+												</div>
+											</div>
+											<div class="plan-check" class:plan-check--on={selectedPlanId === plan.id}>
+												{#if selectedPlanId === plan.id}<Check size={12} strokeWidth={3} />{/if}
 											</div>
 										</div>
-										<div class="plan-radio" class:plan-radio-on={selectedPlanId === plan.id}></div>
-									</div>
-									<div class="plan-stats">
-										<div class="ps"><span class="ps-l">Projects</span><span class="ps-v">{formatLimit(plan.max_projects)}</span></div>
-										<div class="ps"><span class="ps-l">Members</span><span class="ps-v">{formatLimit(plan.max_members)}</span></div>
-										<div class="ps"><span class="ps-l">Replicas</span><span class="ps-v">{formatLimit(plan.max_replicas)}</span></div>
-										<div class="ps"><span class="ps-l">CPU Cores</span><span class="ps-v">{plan.cpu_cores}</span></div>
-										<div class="ps"><span class="ps-l">Memory</span><span class="ps-v">{fmtMem(plan.memory_mb)}</span></div>
-										<div class="ps"><span class="ps-l">Git Providers</span><span class="ps-v">{formatLimit(plan.max_git_providers)}</span></div>
-									</div>
-								</div>
-							{/each}
+										<div class="plan-stats">
+											<div class="ps"><span class="ps-l">Projects</span><span class="ps-v">{formatLimit(plan.max_projects)}</span></div>
+											<div class="ps"><span class="ps-l">Members</span><span class="ps-v">{formatLimit(plan.max_members)}</span></div>
+											<div class="ps"><span class="ps-l">Replicas</span><span class="ps-v">{formatLimit(plan.max_replicas)}</span></div>
+											<div class="ps"><span class="ps-l">CPU</span><span class="ps-v">{plan.cpu_cores} cores</span></div>
+											<div class="ps"><span class="ps-l">Memory</span><span class="ps-v">{fmtMem(plan.memory_mb)}</span></div>
+											<div class="ps"><span class="ps-l">Git</span><span class="ps-v">{formatLimit(plan.max_git_providers)}</span></div>
+										</div>
+									</button>
+								{/each}
+							</div>
+						{/if}
+
+						{#if submitError}
+							<div role="alert"><InlineAlert tone="error">{submitError}</InlineAlert></div>
+						{/if}
+
+						<div class="step-actions">
+							<Button variant="ghost" onclick={() => (step = 'account')} disabled={submitting}>
+								<ArrowLeft size={14} /> Back
+							</Button>
+							<Button onclick={handleSetupSubmit} disabled={submitting}>
+								{#if submitting}
+									<Spinner size={14} tone="current" />
+									Initializing…
+								{:else}
+									Initialize Shipyard <ArrowRight size={14} />
+								{/if}
+							</Button>
 						</div>
-					{/if}
+					</div>
 
-					{#if submitError}
-						<div role="alert"><InlineAlert tone="error">{submitError}</InlineAlert></div>
-					{/if}
-
-					<div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
-						<Button variant="ghost" onclick={() => (step = 'account')} disabled={submitting}>Back</Button>
-						<Button onclick={handleSetupSubmit} disabled={submitting}>
-							{#if submitting}
-								<Spinner size={14} tone="current" />
-								Setting up…
-							{:else}
-								Initialize Shipyard
-							{/if}
+				{:else}
+					<div class="done-body">
+						<IconBadge tone="green" size={64}><CheckCircle2 size={30} /></IconBadge>
+						<div class="step-head">
+							<h2 class="done-title">Shipyard is ready!</h2>
+							<p class="step-desc">Your superadmin account and organization have been created.</p>
+						</div>
+						<Button size="lg" onclick={() => goto('/admin')}>
+							Go to Admin Panel <ArrowRight size={15} />
 						</Button>
 					</div>
-				</div>
-
-			<!-- Step 4: Done -->
-			{:else}
-				<div class="done-body">
-					<div class="done-icon">✓</div>
-					<div>
-						<h2 class="done-title">Shipyard is ready!</h2>
-						<p class="step-desc">Your super admin account and organization have been created.</p>
-					</div>
-					<div style="margin-top:8px;">
-						<Button onclick={() => goto('/admin')}>Go to Admin Panel</Button>
-					</div>
-				</div>
-			{/if}
-
-		</Card>
+				{/if}
+			</Card>
+		</div>
 	</div>
-</div>
 {/if}
 
 <style>
+	.setup-done-page {
+		min-height: 100vh;
+		background: var(--bg-base);
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		padding: 24px;
+	}
+	.setup-done-card {
+		max-width: 460px;
+		width: 100%;
+		background: var(--bg-surface);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-xl);
+		padding: 40px 32px;
+		text-align: center;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 20px;
+		box-shadow: var(--shadow-md);
+	}
+	.setup-done-text { display: flex; flex-direction: column; gap: 8px; }
+
 	.setup-wrap {
-		min-height:100vh; background:var(--bg-base);
-		display:flex; align-items:center; justify-content:center; padding:24px;
+		min-height: 100vh;
+		background:
+			radial-gradient(circle at 12% 8%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 45%),
+			radial-gradient(circle at 88% 92%, color-mix(in srgb, var(--md-sys-color-tertiary) 9%, transparent), transparent 45%),
+			var(--bg-base);
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		padding: 20px 24px 64px;
 	}
+	.setup-topbar {
+		width: 100%;
+		max-width: 960px;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		margin-bottom: 24px;
+	}
+	.setup-brand { display: flex; align-items: center; gap: 10px; }
+	.brand-squircle {
+		width: 36px; height: 36px; border-radius: var(--radius-md);
+		background: var(--accent); color: var(--accent-fg);
+		display: inline-flex; align-items: center; justify-content: center;
+	}
+	.brand-text { font-size: 15px; font-weight: 700; color: var(--text-primary); }
+
 	.setup-inner {
-		width:100%; max-width:560px;
-		display:flex; flex-direction:column; gap:32px;
+		width: 100%;
+		max-width: 620px;
+		display: flex;
+		flex-direction: column;
+		gap: 26px;
+		transition: max-width var(--spring-spatial);
 	}
-	.setup-wide { max-width:860px; }
+	.setup-wide { max-width: 880px; }
 
-	/* Step indicator */
-	.step-circle {
-		width:32px; height:32px; border-radius:50%;
-		display:flex; align-items:center; justify-content:center;
-		font-size:13px; font-weight:600; transition:all .2s;
-		background:var(--bg-elevated); color:var(--text-muted);
-		border:1px solid var(--border);
+	.setup-header { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+	.setup-eyebrow {
+		padding: 4px 12px;
+		border-radius: var(--radius-sm);
+		background: var(--md-sys-color-primary-container);
+		color: var(--md-sys-color-on-primary-container);
+		font-size: 11px;
+		font-weight: 700;
 	}
-	.step-done { background:var(--accent-green) !important; color:white !important; border-color:var(--accent-green) !important; }
-	.step-active { background:var(--accent) !important; color:var(--accent-fg) !important; border-color:var(--accent) !important; }
-	.step-label { font-size:11px; font-weight:500; color:var(--text-muted); }
-	.step-label-active { color:var(--text-primary); }
-	.step-line { height:1px; flex:1; margin-bottom:20px; background:var(--border); transition:background .3s; }
-	.step-line-done { background:var(--accent-green); }
+	.setup-title { font-size: 28px; font-weight: 700; letter-spacing: -0.025em; margin: 0; color: var(--text-primary); }
+	.setup-subtitle { font-size: 14px; color: var(--text-muted); margin: 0; max-width: 52ch; line-height: 1.5; }
 
-	.step-body { display:flex; flex-direction:column; gap:24px; }
-	.step-title { font-size:18px; margin-bottom:8px; }
-	.step-desc { color:var(--text-muted); font-size:14px; line-height:1.6; margin:0; }
+	.stepper { display: flex; align-items: center; width: 100%; }
+	.stepper-node { display: flex; align-items: center; flex: 1; }
+	.stepper-node:last-child { flex: 0 0 auto; }
+	.stepper-item { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+	.step-pill {
+		width: 34px; height: 34px; border-radius: var(--radius-md);
+		display: flex; align-items: center; justify-content: center;
+		font-size: 13px; font-weight: 700;
+		background: var(--md-sys-color-surface-container);
+		color: var(--text-muted);
+		border: 1.5px solid var(--border);
+		transition: background var(--spring-fast), color var(--transition-fast), border-color var(--transition-fast);
+	}
+	.step-done { background: var(--accent-green); color: #fff; border-color: var(--accent-green); }
+	.step-active { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-muted); }
+	.step-label { font-size: 11.5px; font-weight: 600; color: var(--text-dim); white-space: nowrap; }
+	.step-label-active { color: var(--text-primary); }
+	.step-line { height: 2px; flex: 1; margin: 0 8px 20px; background: var(--border); border-radius: 2px; transition: background var(--transition-normal); }
+	.step-line-done { background: var(--accent-green); }
 
-	/* Docker row */
+	.step-body { display: flex; flex-direction: column; gap: 22px; }
+	.step-head { display: flex; flex-direction: column; gap: 4px; }
+	.step-title { font-size: 19px; font-weight: 700; color: var(--text-primary); margin: 0; }
+	.step-desc { color: var(--text-muted); font-size: 13.5px; line-height: 1.55; margin: 0; }
+
 	.docker-row {
-		display:flex; align-items:center; gap:12px; padding:14px 16px;
-		border-radius:var(--radius-md); background:var(--bg-elevated); border:1px solid var(--border);
+		display: flex; align-items: center; gap: 14px; padding: 16px 18px;
+		border-radius: var(--radius-lg);
+		background: var(--md-sys-color-surface-container-low);
+		border: 1px solid var(--border);
 	}
-	.docker-icon {
-		width:36px; height:36px; border-radius:var(--radius-sm);
-		display:flex; align-items:center; justify-content:center; font-size:18px; flex-shrink:0;
-	}
+	.docker-meta { flex: 1; min-width: 0; }
+	.docker-name { font-size: 14px; font-weight: 600; color: var(--text-primary); }
+	.docker-status { font-size: 12.5px; color: var(--text-muted); margin-top: 2px; }
 
-	/* Plan grid */
-	.plans-grid {
-		display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr)); gap:12px;
+	.form-stack { display: flex; flex-direction: column; gap: 16px; }
+	.step-actions { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+	.step-actions--end { justify-content: flex-end; }
+
+	.restore-section { border-top: 1px solid var(--border); padding-top: 16px; }
+	.restore-toggle {
+		background: none; border: none; padding: 4px 0;
+		color: var(--accent); font-size: 13px; font-weight: 600; font-family: inherit;
+		cursor: pointer; display: inline-flex; align-items: center; gap: 8px;
 	}
+	.restore-panel {
+		margin-top: 14px; display: flex; flex-direction: column; gap: 14px;
+		padding: 16px; border-radius: var(--radius-lg);
+		background: var(--md-sys-color-surface-container-low);
+		border: 1px solid var(--border);
+	}
+	.restore-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+	.restore-grid-asym { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; }
+
+	.plans-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(235px, 1fr)); gap: 14px; }
 	.plans-empty {
-		padding:24px; text-align:center; font-size:13px; color:var(--text-muted);
-		background:var(--bg-elevated); border:1px solid var(--border); border-radius:var(--radius-md);
+		padding: 24px; text-align: center; font-size: 13px; color: var(--text-muted);
+		background: var(--md-sys-color-surface-container-low); border: 1px solid var(--border); border-radius: var(--radius-md);
 	}
 	.plan-card {
-		background:var(--bg-elevated); border:2px solid var(--border);
-		border-radius:var(--radius-md); padding:16px; cursor:pointer;
-		transition:border-color .15s, box-shadow .15s;
+		text-align: left; font-family: inherit;
+		background: var(--md-sys-color-surface-container-low);
+		border: 2px solid var(--border);
+		border-radius: var(--radius-lg);
+		padding: 18px; cursor: pointer;
+		transition: border-color var(--transition-fast), background var(--transition-fast), transform var(--spring-fast);
 	}
-	.plan-card:hover { border-color:var(--accent); }
-	.plan-selected { border-color:var(--accent) !important; box-shadow:0 0 0 3px var(--accent-muted); }
-	.plan-card-hdr { display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:12px; }
-	.plan-name { font-size:15px; font-weight:800; color:var(--text-primary); letter-spacing:-0.01em; }
-	.plan-price { font-size:12px; color:var(--text-muted); margin-top:2px; font-weight:600; }
-	.plan-radio {
-		width:16px; height:16px; border-radius:50%; border:2px solid var(--border);
-		flex-shrink:0; margin-top:2px; transition:border-color .15s, background .15s;
+	.plan-card:hover { border-color: var(--border-hover); transform: translateY(-2px); }
+	.plan-selected {
+		border-color: var(--accent);
+		background: color-mix(in srgb, var(--md-sys-color-primary-container) 55%, var(--bg-surface));
+		box-shadow: 0 0 0 3px var(--accent-muted);
 	}
-	.plan-radio-on { border-color:var(--accent); background:var(--accent); }
-	.plan-stats { display:grid; grid-template-columns:1fr 1fr; gap:5px; }
-	.ps { display:flex; justify-content:space-between; padding:4px 7px; background:var(--bg-hover); border-radius:4px; font-size:11.5px; }
-	.ps-l { color:var(--text-muted); }
-	.ps-v { font-weight:700; color:var(--text-primary); }
+	.plan-card-hdr { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 14px; }
+	.plan-name { font-size: 16px; font-weight: 700; color: var(--text-primary); text-transform: capitalize; }
+	.plan-price { font-size: 20px; font-weight: 700; color: var(--accent); margin-top: 2px; }
+	.plan-check {
+		width: 22px; height: 22px; border-radius: var(--radius-full);
+		border: 2px solid var(--border-control);
+		display: flex; align-items: center; justify-content: center;
+		color: var(--accent-fg); flex-shrink: 0;
+	}
+	.plan-check--on { background: var(--accent); border-color: var(--accent); }
+	.plan-stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+	.ps {
+		display: flex; justify-content: space-between;
+		padding: 6px 8px;
+		background: var(--bg-surface);
+		border-radius: var(--radius-xs);
+		font-size: 11.5px;
+	}
+	.ps-l { color: var(--text-muted); }
+	.ps-v { font-weight: 700; color: var(--text-primary); }
 
-	/* Done */
-	.done-body { display:flex; flex-direction:column; align-items:center; gap:20px; text-align:center; padding:16px 0; }
-	.done-icon {
-		width:64px; height:64px; border-radius:50%;
-		background:var(--accent-green-muted); border:1px solid var(--accent-green);
-		display:flex; align-items:center; justify-content:center; font-size:28px;
-	}
-	.done-title { font-size:20px; margin-bottom:8px; color:var(--accent-green); }
+	.done-body { display: flex; flex-direction: column; align-items: center; gap: 18px; text-align: center; padding: 16px 0; }
+	.done-title { font-size: 22px; font-weight: 700; margin: 0; color: var(--text-primary); }
 
 	@media (max-width: 640px) {
-		.plans-grid { grid-template-columns:1fr; }
+		.plans-grid, .restore-grid2, .restore-grid-asym { grid-template-columns: 1fr; }
+		.docker-row { flex-wrap: wrap; }
 	}
 </style>

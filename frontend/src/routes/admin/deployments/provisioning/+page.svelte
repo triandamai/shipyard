@@ -1,6 +1,11 @@
 <script lang="ts">
 	import { api } from '$lib/api/client';
-	import { DataTable, StatusDot, Badge, PageHeader } from '$lib/components/ui';
+	import { DataTable, StatusDot, Badge, PageHeader, Tabs } from '$lib/components/ui';
+
+	const deploymentTabs = [
+		{ id: '/admin/deployments', label: 'App Deployments', href: '/admin/deployments' },
+		{ id: '/admin/deployments/provisioning', label: 'Node Provisioning', href: '/admin/deployments/provisioning' }
+	];
 
 	interface ProvisioningJob {
 		id: string;
@@ -76,11 +81,15 @@
 	}
 </script>
 
-<PageHeader title="Tenant Provisioning" subtitle="Compute nodes being provisioned for tenant organizations.">
+<PageHeader title="Deployments & Provisioning" subtitle="Compute nodes being provisioned for tenant organizations.">
 	{#snippet actions()}
 		<Badge tone="neutral">{totalJobs} total</Badge>
 	{/snippet}
 </PageHeader>
+
+<div class="pv-tabs">
+	<Tabs tabs={deploymentTabs} value="/admin/deployments/provisioning" variant="pill" ariaLabel="Deployment views" />
+</div>
 
 <DataTable
 	fetchPage={fetchProvisioningPage}
@@ -114,6 +123,7 @@
 </DataTable>
 
 <style>
+	.pv-tabs { margin-bottom: 16px; }
 	.pv-link { color: var(--text-primary); text-decoration: none; }
 	.pv-link:hover { text-decoration: underline; color: var(--accent); }
 	.pv-mono { font-family: var(--font-mono); }

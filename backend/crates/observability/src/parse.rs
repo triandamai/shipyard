@@ -38,7 +38,12 @@ pub fn parse_line(raw: &str, stream: Stream) -> ParsedLine {
         }
     }
 
-    let pairs = logfmt_pairs(trimmed);
+    let pair_input = if trimmed.contains('\n') {
+        trimmed.lines().next().unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let pairs = logfmt_pairs(pair_input);
     let get = |keys: &[&str]| {
         pairs
             .iter()
@@ -365,5 +370,28 @@ mod tests {
         );
         let p = parse_line(r#"{"trace_id":"nope"}"#, Stream::Stdout);
         assert_eq!(p.trace_id, None);
+    }
+
+    #[test]
+    fn multiline_pretty_json_extracts_fields() {
+        let raw = format!(
+            "{{\n  \"level\": \"warn\",\n  \"msg\": \"slow query\",\n  \"trace_id\": \"{TID}\",\n  \"duration_ms\": 412\n}}"
+        );
+        let p = parse_line(&raw, Stream::Stdout);
+        assert_eq!(p.level, LogLevel::Warn);
+        assert_eq!(p.message, "slow query");
+        assert_eq!(p.trace_id.as_deref(), Some(TID));
+        assert_eq!(p.fields.unwrap()["duration_ms"], json!(412));
+    }
+
+    #[test]
+    fn multiline_logfmt_header_with_stack_trace() {
+        let raw = format!(
+            "level=error msg=\"handler failed\" trace_id={TID}\nTraceback (most recent call last):\n  File \"app.py\", line 14, in handle\nValueError: bad input"
+        );
+        let p = parse_line(&raw, Stream::Stderr);
+        assert_eq!(p.level, LogLevel::Error);
+        assert_eq!(p.trace_id.as_deref(), Some(TID));
+        assert_eq!(p.message, raw);
     }
 }

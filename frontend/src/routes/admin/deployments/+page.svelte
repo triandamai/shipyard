@@ -1,8 +1,12 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { api } from '$lib/api/client';
 	import { RefreshCw } from '@lucide/svelte';
-	import { DataTable, StatusDot, Badge, Button, PageHeader, Select, TextField } from '$lib/components/ui';
+	import { DataTable, StatusDot, Badge, Button, PageHeader, Select, TextField, Tabs } from '$lib/components/ui';
+
+	const deploymentTabs = [
+		{ id: '/admin/deployments', label: 'App Deployments', href: '/admin/deployments' },
+		{ id: '/admin/deployments/provisioning', label: 'Node Provisioning', href: '/admin/deployments/provisioning' }
+	];
 
 	interface AppDeployment {
 		id: string;
@@ -75,14 +79,15 @@
 	}
 </script>
 
-<PageHeader title="App Deployments" subtitle="All service deployments across organizations.">
+<PageHeader title="Deployments & Provisioning" subtitle="All service deployments and node provisioning across organizations.">
 	{#snippet actions()}
 		<Badge tone="neutral">{totalDeployments} total</Badge>
-		<Button variant="ghost" size="sm" onclick={() => goto('/admin/deployments/provisioning')}>
-			Tenant Provisioning &rarr;
-		</Button>
 	{/snippet}
 </PageHeader>
+
+<div class="dp-tabs">
+	<Tabs tabs={deploymentTabs} value="/admin/deployments" variant="pill" ariaLabel="Deployment views" />
+</div>
 
 <div class="dp-toolbar">
 	<div class="dp-org">
@@ -129,6 +134,7 @@
 {/key}
 
 <style>
+	.dp-tabs { margin-bottom: 16px; }
 	.dp-toolbar {
 		display: flex;
 		align-items: center;

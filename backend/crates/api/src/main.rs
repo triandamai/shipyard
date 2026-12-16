@@ -38,7 +38,7 @@ use shipyard_api::{
     admin, alerts, auth, cache, compose, email, error, routes, setup, orgs, projects, services,
     resources, containers, deployments, topology, logs, middleware, templates, webhooks, settings,
     shorthand, dbclient, static_site, git_providers, billing, nodes, plans, provisioning, compute,
-    edge_functions, artifactory, artifact_source, sandbox_runtime, dormancy, integration, static_deployments,
+    edge_functions, artifactory, artifact_source, sandbox_runtime, dormancy, integration, mcp, static_deployments,
     node_metrics, AppState, OAuthStates
 };
 
@@ -212,7 +212,7 @@ async fn async_main() {
     }
 
     // Connect to Docker
-    let docker_engine: Arc<dyn DockerEngine> = {
+    let (docker_engine, watcher_docker) = {
         let engine = match config.docker.socket_path.as_deref() {
             Some(path) => BollardDockerEngine::with_socket(path),
             None => BollardDockerEngine::new(),
@@ -235,7 +235,8 @@ async fn async_main() {
         )
         .await;
 
-        Arc::new(engine)
+        let watcher_docker = engine.client().clone();
+        (Arc::new(engine) as Arc<dyn DockerEngine>, watcher_docker)
     };
 
     // Connect to MQTT broker
@@ -397,6 +398,10 @@ async fn async_main() {
     let tls_cert = config.tls.cert_path.clone();
 
     // ── CORS ──────────────────────────────────────────────────────────────────
+    let mcp_exposed_headers = [
+        axum::http::header::HeaderName::from_static("mcp-session-id"),
+        axum::http::header::HeaderName::from_static("mcp-protocol-version"),
+    ];
     let cors = {
         let origins = &config.server.cors_allowed_origins;
         if origins.iter().any(|o| o == "*") {
@@ -404,6 +409,7 @@ async fn async_main() {
                 .allow_origin(Any)
                 .allow_methods(Any)
                 .allow_headers(Any)
+                .expose_headers(mcp_exposed_headers.clone())
         } else {
             let parsed: Vec<HeaderValue> = origins
                 .iter()
@@ -413,6 +419,7 @@ async fn async_main() {
                 .allow_origin(AllowOrigin::list(parsed))
                 .allow_methods(Any)
                 .allow_headers(Any)
+                .expose_headers(mcp_exposed_headers)
         }
     };
 
@@ -468,6 +475,33 @@ async fn async_main() {
         tracing::warn!("Shipyard starting in MAINTENANCE_MODE (from system_config)");
     }
 
+    // Start unified Shipyard Event Watcher (platform lifecycle, deployments, Docker events, spikes).
+    let watcher_mqtt = Arc::clone(&mqtt_publisher);
+    let watcher = Arc::new(
+        shipyard_watcher::WatcherBuilder::new()
+            .with_source(shipyard_watcher::PlatformEventsSource::new(pool.clone()))
+            .with_source(shipyard_watcher::DockerEventsSource::new(
+                watcher_docker,
+                config.docker.label_prefix.clone(),
+            ))
+            .with_handler(shipyard_watcher::TracingHandler::new())
+            .with_handler(shipyard_watcher::FnHandler::new(
+                "mqtt_bridge",
+                shipyard_watcher::EventFilter::all(),
+                move |ev| {
+                    let mqtt = Arc::clone(&watcher_mqtt);
+                    let payload = shipyard_common::types::MqttPayload::new(&ev.event_type)
+                        .with_meta(serde_json::to_value(ev).unwrap_or_default());
+                    async move {
+                        let _ = mqtt.publish_status("platform/watcher/events", &payload).await;
+                        Ok(())
+                    }
+                },
+            ))
+            .build(),
+    );
+    watcher.start().await;
+
     let state = AppState {
         config: Arc::new(config),
         db: pool,
@@ -481,6 +515,7 @@ async fn async_main() {
         registry_storage,
         node_metrics: node_metrics::new_store(),
         maintenance_mode: Arc::new(std::sync::atomic::AtomicBool::new(maintenance_initial)),
+        watcher,
     };
 
     // ── Swarm node metrics agent reconciliation ───────────────────────────────
@@ -867,6 +902,10 @@ async fn async_main() {
                 middleware::maintenance::maintenance_gate_middleware,
             )),
         )
+        // Model Context Protocol (MCP) Streamable HTTP server for agents & Nomi
+        .nest("/mcp", mcp::routes())
+        .nest("/api/mcp", mcp::routes())
+        .nest("/openapi/v1/mcp", mcp::routes())
         // Public Open API — mounted separately so it can use its own state/auth.
         .nest_service("/openapi/v1", openapi)
         .layer(axum_middleware::from_fn(middleware::rate_limit::rate_limit))
@@ -1104,7 +1143,7 @@ async fn write_shipyard_traefik_config(
         certResolver: {cert_resolver}
 
     shipyard-openapi:
-      rule: "Host(`{domain}`) && (PathPrefix(`/openapi`) || PathPrefix(`/integration`) || PathPrefix(`/integrations`) || (PathPrefix(`/orgs`) && PathRegexp(`/orgs/[^/]+/apps`)) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_int_`))"
+      rule: "Host(`{domain}`) && (PathPrefix(`/mcp`) || PathPrefix(`/openapi`) || PathPrefix(`/integration`) || PathPrefix(`/integrations`) || (PathPrefix(`/orgs`) && PathRegexp(`/orgs/[^/]+/apps`)) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_int_`))"
       entryPoints: [{entrypoint_https}]
       service: shipyard-backend
       tls:

@@ -129,7 +129,7 @@
 </div>
 
 <style>
-	.browser { padding: 20px 32px 40px; display: flex; flex-direction: column; gap: 16px; max-width: 1000px; }
+	.browser { padding: 20px 32px 40px; display: flex; flex-direction: column; gap: 16px; width: 100%; box-sizing: border-box; }
 	.topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 	.breadcrumb { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 	.bc-item { display: flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 500; color: var(--text-muted); padding: 3px 5px; border-radius: var(--radius-sm); text-decoration: none; transition: color var(--transition-fast), background var(--transition-fast); }

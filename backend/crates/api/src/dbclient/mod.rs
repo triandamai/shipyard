@@ -306,7 +306,7 @@ async fn run_postgres_query(
     Ok(DbQueryResponse { columns, rows: result_rows, row_count: take, truncated, execution_time_ms: elapsed })
 }
 
-fn pg_value_to_json(row: &sqlx::postgres::PgRow, idx: usize, type_name: &str) -> serde_json::Value {
+pub(crate) fn pg_value_to_json(row: &sqlx::postgres::PgRow, idx: usize, type_name: &str) -> serde_json::Value {
     use sqlx::{Row, ValueRef};
     use sqlx::types::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
     let null = serde_json::Value::Null;

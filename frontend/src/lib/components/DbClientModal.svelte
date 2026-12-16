@@ -1,67 +1,133 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { X, Database, Play, AlertTriangle, Info, RefreshCw } from '@lucide/svelte';
-	import { Button, Badge, Select, TextField, FormField, InlineAlert, Spinner, ConfirmDialog } from '$lib/components/ui';
+	import {
+		X,
+		Database,
+		Play,
+		AlertTriangle,
+		Info,
+		RefreshCw,
+		Table2,
+		Users,
+		Terminal,
+		Shield
+	} from '@lucide/svelte';
+	import {
+		Button,
+		Badge,
+		Select,
+		TextField,
+		FormField,
+		InlineAlert,
+		Spinner,
+		ConfirmDialog,
+		Tabs,
+		SearchInput,
+		EmptyState
+	} from '$lib/components/ui';
 	import { api } from '$lib/api/client';
 	import type { DbEngine, DbMeta, DbQueryResult } from '$lib/api/types';
 	import CodeEditor from '$lib/components/CodeEditor.svelte';
 	import type { EditorLanguage } from '$lib/components/CodeEditor.svelte';
+	import DbQueryResults from '$lib/components/DbQueryResults.svelte';
 
 	interface Props {
 		serviceId: string;
 		onClose: () => void;
 	}
 
+	interface BrowserEntry {
+		name: string;
+		rowCount?: number;
+	}
+
+	type StudioTab = 'data' | 'schema' | 'query' | 'users';
+
 	let { serviceId, onClose }: Props = $props();
 
-	// ── Connection form state ─────────────────────────────────────────────────
-	let meta        = $state<DbMeta | null>(null);
-	let metaLoading = $state(true);
-	let metaError   = $state('');
+	let dialogEl: HTMLDialogElement | undefined = $state();
+	let pressedOutside = false;
 
-	let engine   = $state<DbEngine>('postgres');
-	let host     = $state('');
-	let port     = $state(5432);
+	// Connection form state
+	let meta = $state<DbMeta | null>(null);
+	let metaLoading = $state(true);
+	let metaError = $state('');
+
+	let engine = $state<DbEngine>('postgres');
+	let host = $state('');
+	let port = $state(5432);
 	let database = $state('');
 	let username = $state('');
 	let password = $state('');
 
-	// ── Query state ───────────────────────────────────────────────────────────
-	let connected    = $state(false);
-	let connecting   = $state(false);
+	let connected = $state(false);
+	let connecting = $state(false);
 	let connectError = $state('');
 
-	let sql          = $state('');
-	let running      = $state(false);
-	let result       = $state<DbQueryResult | null>(null);
-	let queryError   = $state('');
+	// Studio navigation state
+	let studioTab = $state<StudioTab>('data');
+	let sidebarSearch = $state('');
 
-	// ── Schema browser ────────────────────────────────────────────────────────
-	let browserItems   = $state<string[]>([]);
+	// Schema browser
+	let browserItems = $state<BrowserEntry[]>([]);
 	let browserLoading = $state(false);
-	let browserError   = $state('');
-	let selectedItem   = $state<string | null>(null);
+	let browserError = $state('');
+	let selectedItem = $state<string | null>(null);
+
+	// Data tab state
+	let rowLimit = $state('100');
+	let tableDataLoading = $state(false);
+	let tableDataResult = $state<DbQueryResult | null>(null);
+	let tableDataError = $state('');
+
+	// Schema tab state
+	let schemaLoading = $state(false);
+	let schemaResult = $state<DbQueryResult | null>(null);
+	let schemaError = $state('');
+	let columnMap = $state<Record<string, string[]>>({});
+
+	// Users tab state
+	let usersLoading = $state(false);
+	let usersResult = $state<DbQueryResult | null>(null);
+	let usersError = $state('');
+
+	// SQL / Query editor state
+	let sql = $state('');
+	let running = $state(false);
+	let result = $state<DbQueryResult | null>(null);
+	let queryError = $state('');
+	let queryHistory = $state<string[]>([]);
+
+	// Close confirmation
+	let showCloseConfirm = $state(false);
 
 	const ENGINE_OPTIONS: { value: DbEngine; label: string; defaultPort: number }[] = [
 		{ value: 'postgres', label: 'PostgreSQL', defaultPort: 5432 },
-		{ value: 'mysql',    label: 'MySQL',      defaultPort: 3306 },
-		{ value: 'mariadb',  label: 'MariaDB',    defaultPort: 3306 },
-		{ value: 'redis',    label: 'Redis',      defaultPort: 6379 },
-		{ value: 'mongodb',  label: 'MongoDB',    defaultPort: 27017 },
+		{ value: 'mysql', label: 'MySQL', defaultPort: 3306 },
+		{ value: 'mariadb', label: 'MariaDB', defaultPort: 3306 },
+		{ value: 'redis', label: 'Redis', defaultPort: 6379 },
+		{ value: 'mongodb', label: 'MongoDB', defaultPort: 27017 }
 	];
 
 	const ENGINE_PLACEHOLDER: Record<DbEngine, string> = {
-		postgres: 'SELECT * FROM users LIMIT 10;',
-		mysql:    'SELECT * FROM users LIMIT 10;',
-		mariadb:  'SELECT * FROM users LIMIT 10;',
-		redis:    'KEYS *',
-		mongodb:  '{\n  "collection": "users",\n  "filter": {},\n  "sort": { "_id": -1 },\n  "limit": 100\n}',
+		postgres: 'SELECT * FROM users LIMIT 100;',
+		mysql: 'SELECT * FROM users LIMIT 100;',
+		mariadb: 'SELECT * FROM users LIMIT 100;',
+		redis: 'KEYS *',
+		mongodb: '{\n  "collection": "users",\n  "filter": {},\n  "sort": { "_id": -1 },\n  "limit": 100\n}'
 	};
 
-	// Which engines use the SQL-style form (database + username required)
+	const ENGINE_TONE: Record<DbEngine, 'blue' | 'yellow' | 'neutral' | 'red' | 'green'> = {
+		postgres: 'blue',
+		mysql: 'yellow',
+		mariadb: 'neutral',
+		redis: 'red',
+		mongodb: 'green'
+	};
+
 	const isSqlEngine = $derived(engine === 'postgres' || engine === 'mysql' || engine === 'mariadb');
-	const isRedis    = $derived(engine === 'redis');
-	const isMongo    = $derived(engine === 'mongodb');
+	const isRedis = $derived(engine === 'redis');
+	const isMongo = $derived(engine === 'mongodb');
 
 	const editorLanguage = $derived<EditorLanguage>(
 		engine === 'postgres'
@@ -75,20 +141,81 @@
 						: 'plain'
 	);
 
-	// Label overrides per engine
-	const dbFieldLabel  = $derived(isRedis ? 'DB Index (0–15)' : 'Database');
-	const queryLabel    = $derived(isRedis ? 'Redis Command' : isMongo ? 'Query (JSON)' : 'SQL Query');
-	const queryHint     = $derived(isRedis ? 'Enter to run' : isMongo ? 'Ctrl+Enter to run' : 'Ctrl+Enter to run');
-	const browserLabel  = $derived(isMongo ? 'Collections' : isRedis ? 'Keys' : 'Tables');
+	const dbFieldLabel = $derived(isRedis ? 'DB Index (0–15)' : 'Database');
+	const queryLabel = $derived(isRedis ? 'Redis Command' : isMongo ? 'MongoDB Query (JSON)' : 'SQL Query');
+	const queryHint = $derived(isRedis ? 'Enter to run' : 'Cmd/Ctrl+Enter to run');
+	const browserLabel = $derived(isMongo ? 'Collections' : isRedis ? 'Keys' : 'Tables');
 
-	// True when the auto-detected host is a Docker-internal name (not an IP).
-	// In dev the backend runs on the host so Docker DNS won't resolve — the user
-	// must publish the port or connect to the container's IP manually.
+	let filteredItems = $derived(
+		sidebarSearch.trim()
+			? browserItems.filter((item) =>
+					item.name.toLowerCase().includes(sidebarSearch.trim().toLowerCase())
+				)
+			: browserItems
+	);
+
+	let userNames = $derived.by(() => {
+		if (!usersResult || usersResult.rows.length === 0) return [];
+		return usersResult.rows
+			.map((row) => {
+				const u = String(row[0] ?? '');
+				const h = engine !== 'postgres' && row[1] ? `@${row[1]}` : '';
+				return u + h;
+			})
+			.filter(Boolean);
+	});
+
+	let sqlSchema = $derived.by(() => {
+		const map: Record<string, string[]> = {};
+		for (const item of browserItems) {
+			map[item.name] = columnMap[item.name] ?? [];
+		}
+		return map;
+	});
+
+	let studioTabs = $derived(
+		isSqlEngine
+			? [
+					{ id: 'data', label: 'Data' },
+					{ id: 'schema', label: 'Schema' },
+					{ id: 'query', label: 'SQL Editor' },
+					{ id: 'users', label: 'Users' }
+				]
+			: [
+					{ id: 'data', label: 'Data' },
+					{ id: 'query', label: 'Query Editor' }
+				]
+	);
+
 	let isDockerInternalHost = $derived(
 		!!host && !host.match(/^\d+\.\d+\.\d+\.\d+$/) && host !== 'localhost'
 	);
 
+	function quoteIdent(name: string): string {
+		if (engine === 'postgres') return `"${name.replace(/"/g, '""')}"`;
+		return `\`${name.replace(/`/g, '``')}\``;
+	}
+
+	function escapeSqlLiteral(val: string): string {
+		return val.replace(/'/g, "''");
+	}
+
+	function buildSelectQuery(name: string, limitNum: string): string {
+		if (isSqlEngine) return `SELECT * FROM ${quoteIdent(name)} LIMIT ${limitNum};`;
+		if (isMongo) {
+			return JSON.stringify(
+				{ collection: name, filter: {}, sort: { _id: -1 }, limit: Number(limitNum) || 100 },
+				null,
+				2
+			);
+		}
+		return `GET ${name}`;
+	}
+
 	onMount(async () => {
+		if (dialogEl && !dialogEl.open) {
+			dialogEl.showModal();
+		}
 		const res = await api.getDbMeta(serviceId);
 		metaLoading = false;
 		if (res.error) {
@@ -97,9 +224,9 @@
 		}
 		meta = res.data;
 		if (meta) {
-			if (meta.engine)   engine   = meta.engine;
-			if (meta.host)     host     = meta.host;
-			if (meta.port)     port     = meta.port;
+			if (meta.engine) engine = meta.engine;
+			if (meta.host) host = meta.host;
+			if (meta.port) port = meta.port;
 			if (meta.username) username = meta.username;
 			if (meta.password) password = meta.password;
 			if (meta.database) database = meta.database;
@@ -107,48 +234,190 @@
 	});
 
 	function onEngineChange() {
-		const opt = ENGINE_OPTIONS.find(o => o.value === engine);
+		const opt = ENGINE_OPTIONS.find((o) => o.value === engine);
 		if (opt) port = opt.defaultPort;
 	}
 
-	async function connect() {
-		if (!host.trim()) { connectError = 'Host is required.'; return; }
-		if (isSqlEngine && !database.trim()) { connectError = 'Database name is required.'; return; }
-		if (isSqlEngine && !username.trim()) { connectError = 'Username is required.'; return; }
-		if (isMongo && !database.trim())     { connectError = 'Database name is required.'; return; }
-
-		connecting   = true;
-		connectError = '';
-
-		const testSql =
-			isRedis ? 'PING' :
-			isMongo ? JSON.stringify({ $ping: true }) :
-			'SELECT 1';
-
-		const res = await api.runDbQuery(serviceId, {
-			engine, host: host.trim(), port,
+	function execServiceQuery(queryStr: string) {
+		return api.runDbQuery(serviceId, {
+			engine,
+			host: host.trim(),
+			port,
 			database: database.trim(),
 			username: username.trim(),
 			password,
-			sql: testSql,
+			sql: queryStr
 		});
+	}
+
+	async function connect() {
+		if (!host.trim()) {
+			connectError = 'Host is required.';
+			return;
+		}
+		if (isSqlEngine && !database.trim()) {
+			connectError = 'Database name is required.';
+			return;
+		}
+		if (isSqlEngine && !username.trim()) {
+			connectError = 'Username is required.';
+			return;
+		}
+		if (isMongo && !database.trim()) {
+			connectError = 'Database name is required.';
+			return;
+		}
+
+		connecting = true;
+		connectError = '';
+
+		const testSql = isRedis
+			? 'PING'
+			: isMongo
+				? JSON.stringify({ $ping: true })
+				: 'SELECT 1';
+
+		const res = await execServiceQuery(testSql);
 		connecting = false;
-		if (res.error) { connectError = res.error.message; return; }
+		if (res.error) {
+			connectError = res.error.message;
+			return;
+		}
 		connected = true;
+		studioTab = 'data';
 		sql = ENGINE_PLACEHOLDER[engine];
-		loadBrowser();
+		void loadBrowser();
+		if (isSqlEngine) void loadUsers();
+	}
+
+	async function loadBrowser() {
+		browserLoading = true;
+		browserError = '';
+		browserItems = [];
+		selectedItem = null;
+
+		if (engine === 'postgres') {
+			const res = await execServiceQuery(
+				"SELECT t.table_name, COALESCE(s.n_live_tup, 0)::bigint AS row_count FROM information_schema.tables t LEFT JOIN pg_stat_user_tables s ON s.relname = t.table_name WHERE t.table_schema = 'public' AND t.table_type = 'BASE TABLE' ORDER BY t.table_name"
+			);
+			browserLoading = false;
+			if (res.error) {
+				browserError = res.error.message;
+				return;
+			}
+			browserItems = (res.data?.rows ?? [])
+				.map((row) => ({
+					name: String(row[0] ?? ''),
+					rowCount: row[1] !== null && row[1] !== undefined ? Number(row[1]) : undefined
+				}))
+				.filter((item) => !!item.name)
+				.slice(0, 300);
+		} else {
+			const listSql =
+				engine === 'mysql' || engine === 'mariadb'
+					? 'SHOW TABLES'
+					: engine === 'mongodb'
+						? JSON.stringify({ $listCollections: true })
+						: 'KEYS *';
+
+			const res = await execServiceQuery(listSql);
+			browserLoading = false;
+			if (res.error) {
+				browserError = res.error.message;
+				return;
+			}
+			browserItems = (res.data?.rows ?? [])
+				.map((row) => ({ name: String(row[0] ?? '') }))
+				.filter((item) => !!item.name)
+				.slice(0, 300);
+		}
+
+		if (browserItems.length > 0) {
+			await selectObject(browserItems[0].name);
+		}
+	}
+
+	async function loadUsers() {
+		if (!isSqlEngine) return;
+		usersLoading = true;
+		usersError = '';
+		const usersSql =
+			engine === 'postgres'
+				? "SELECT rolname AS role, rolsuper AS superuser, rolcanlogin AS can_login, rolcreatedb AS create_db, rolcreaterole AS create_role, rolconnlimit AS conn_limit, rolvaliduntil::text AS valid_until FROM pg_roles WHERE rolname NOT LIKE 'pg_%' ORDER BY rolsuper DESC, rolname"
+				: 'SELECT User AS user, Host AS host, account_locked FROM mysql.user ORDER BY User, Host';
+
+		const res = await execServiceQuery(usersSql);
+		usersLoading = false;
+		if (res.error) {
+			usersError = res.error.message;
+			usersResult = null;
+			return;
+		}
+		usersResult = res.data;
+	}
+
+	async function selectObject(name: string) {
+		selectedItem = name;
+		if (studioTab !== 'data' && studioTab !== 'schema') {
+			studioTab = 'data';
+		}
+		if (studioTab === 'schema' && isSqlEngine) {
+			await Promise.all([loadTableData(name), loadTableSchema(name)]);
+		} else {
+			await loadTableData(name);
+			if (isSqlEngine && !columnMap[name]) {
+				void loadTableSchema(name);
+			}
+		}
+	}
+
+	async function loadTableData(name: string) {
+		tableDataLoading = true;
+		tableDataError = '';
+		const res = await execServiceQuery(buildSelectQuery(name, rowLimit));
+		tableDataLoading = false;
+		if (res.error) {
+			tableDataError = res.error.message;
+			tableDataResult = null;
+			return;
+		}
+		tableDataResult = res.data;
+	}
+
+	async function loadTableSchema(name: string) {
+		if (!isSqlEngine) return;
+		schemaLoading = true;
+		schemaError = '';
+		const escName = escapeSqlLiteral(name);
+		const schemaSql =
+			engine === 'postgres'
+				? `SELECT column_name, data_type, udt_name, is_nullable, column_default FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '${escName}' ORDER BY ordinal_position`
+				: `SELECT column_name, data_type, column_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = '${escapeSqlLiteral(database.trim())}' AND table_name = '${escName}' ORDER BY ordinal_position`;
+
+		const res = await execServiceQuery(schemaSql);
+		schemaLoading = false;
+		if (res.error) {
+			schemaError = res.error.message;
+			schemaResult = null;
+			return;
+		}
+		schemaResult = res.data;
+		if (res.data) {
+			columnMap = {
+				...columnMap,
+				[name]: res.data.rows.map((r) => String(r[0] ?? '')).filter(Boolean)
+			};
+		}
 	}
 
 	async function runQuery() {
 		if (!sql.trim() || running) return;
-		running    = true;
+		const trimmed = sql.trim();
+		running = true;
 		queryError = '';
-		result     = null;
+		result = null;
 
-		const res = await api.runDbQuery(serviceId, {
-			engine, host: host.trim(), port, database: database.trim(),
-			username: username.trim(), password, sql: sql.trim(),
-		});
+		const res = await execServiceQuery(trimmed);
 		running = false;
 
 		if (res.error) {
@@ -156,16 +425,46 @@
 			return;
 		}
 		result = res.data;
+		queryHistory = [trimmed, ...queryHistory.filter((q) => q !== trimmed)].slice(0, 10);
+	}
+
+	function openInSqlEditor(name?: string) {
+		const target = name ?? selectedItem ?? browserItems[0]?.name;
+		if (target) {
+			sql = buildSelectQuery(target, rowLimit);
+		}
+		studioTab = 'query';
+		void runQuery();
+	}
+
+	function applySnippet(kind: 'select' | 'count' | 'tables') {
+		const target = selectedItem ?? browserItems[0]?.name ?? 'users';
+		if (isMongo) {
+			sql = buildSelectQuery(target, '100');
+			return;
+		}
+		if (isRedis) {
+			sql = kind === 'tables' ? 'KEYS *' : `GET ${target}`;
+			return;
+		}
+		if (kind === 'select') {
+			sql = `SELECT * FROM ${quoteIdent(target)} LIMIT 100;`;
+		} else if (kind === 'count') {
+			sql = `SELECT COUNT(*) AS total_rows FROM ${quoteIdent(target)};`;
+		} else {
+			sql =
+				engine === 'postgres'
+					? "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;"
+					: 'SHOW TABLES;';
+		}
 	}
 
 	function handleKeydown(e: KeyboardEvent) {
-		// Redis: Enter runs (it's a single-line command)
 		if (isRedis && e.key === 'Enter' && !e.shiftKey) {
 			e.preventDefault();
 			runQuery();
 			return;
 		}
-		// SQL / MongoDB: Ctrl+Enter or Cmd+Enter runs
 		if (!isRedis && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
 			e.preventDefault();
 			runQuery();
@@ -173,99 +472,84 @@
 	}
 
 	function disconnect() {
-		connected      = false;
-		result         = null;
-		queryError     = '';
-		connectError   = '';
-		browserItems   = [];
-		browserError   = '';
+		connected = false;
+		result = null;
+		queryError = '';
+		connectError = '';
+		browserItems = [];
+		browserError = '';
 		browserLoading = false;
-		selectedItem   = null;
+		selectedItem = null;
+		tableDataResult = null;
+		tableDataError = '';
+		schemaResult = null;
+		schemaError = '';
+		usersResult = null;
+		usersError = '';
 	}
-
-	async function loadBrowser() {
-		browserLoading = true;
-		browserError   = '';
-		browserItems   = [];
-		selectedItem   = null;
-
-		const listSql =
-			engine === 'postgres'
-				? "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name"
-				: engine === 'mysql' || engine === 'mariadb'
-					? 'SHOW TABLES'
-					: engine === 'mongodb'
-						? JSON.stringify({ '$listCollections': true })
-						: 'KEYS *';
-
-		const res = await api.runDbQuery(serviceId, {
-			engine, host: host.trim(), port, database: database.trim(),
-			username: username.trim(), password, sql: listSql,
-		});
-		browserLoading = false;
-		if (res.error) { browserError = res.error.message; return; }
-		browserItems = (res.data?.rows ?? [])
-			.map(row => String(row[0] ?? ''))
-			.filter(Boolean)
-			.slice(0, 300);
-	}
-
-	function fillQuery(name: string) {
-		selectedItem = name;
-		if (isSqlEngine) {
-			const quoted = engine === 'postgres' ? `"${name}"` : `\`${name}\``;
-			sql = `SELECT * FROM ${quoted} LIMIT 100;`;
-		} else if (isMongo) {
-			sql = `{\n  "collection": "${name}",\n  "filter": {},\n  "sort": { "_id": -1 },\n  "limit": 100\n}`;
-		} else {
-			sql = `GET ${name}`;
-		}
-	}
-
-	// ── Close confirmation ────────────────────────────────────────────────────
-	let showCloseConfirm = $state(false);
 
 	function requestClose() {
 		showCloseConfirm = true;
 	}
 
 	function confirmClose() {
+		dialogEl?.close();
 		onClose();
 	}
 
-	const ENGINE_TONE: Record<DbEngine, 'blue' | 'yellow' | 'neutral' | 'red' | 'green'> = {
-		postgres: 'blue',
-		mysql:    'yellow',
-		mariadb:  'neutral',
-		redis:    'red',
-		mongodb:  'green',
-	};
-
-	function formatCell(val: unknown): string {
-		if (val === null || val === undefined) return 'NULL';
-		if (typeof val === 'object') return JSON.stringify(val);
-		return String(val);
+	function isOutsideDialog(e: PointerEvent): boolean {
+		if (!dialogEl) return false;
+		const r = dialogEl.getBoundingClientRect();
+		return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
 	}
 
-	function isCellNull(val: unknown) {
-		return val === null || val === undefined;
+	function onDialogPointerDown(e: PointerEvent) {
+		if (showCloseConfirm) return;
+		pressedOutside = isOutsideDialog(e);
+	}
+
+	function onDialogPointerUp(e: PointerEvent) {
+		if (showCloseConfirm) return;
+		if (pressedOutside && isOutsideDialog(e)) {
+			requestClose();
+		}
+		pressedOutside = false;
+	}
+
+	function onTabChange(nextId: string) {
+		const next = nextId as StudioTab;
+		studioTab = next;
+		if (next === 'schema' && selectedItem && isSqlEngine) {
+			void loadTableSchema(selectedItem);
+		}
 	}
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="backdrop" onclick={requestClose} onkeydown={() => {}}></div>
-
-<div class="modal" role="dialog" aria-modal="true" aria-label="Database Client">
+<dialog
+	bind:this={dialogEl}
+	class="studio-dialog"
+	class:connected
+	aria-labelledby="db-studio-title"
+	oncancel={(e) => {
+		e.preventDefault();
+		requestClose();
+	}}
+	onpointerdown={onDialogPointerDown}
+	onpointerup={onDialogPointerUp}
+>
 	<!-- Header -->
 	<div class="modal-header">
 		<div class="modal-title">
-			<Database size={15} />
-			<span>Database Client</span>
+			<Database size={16} />
+			<span id="db-studio-title">Database Studio</span>
 			{#if connected}
 				<Badge tone="green">Connected</Badge>
+				<Badge tone={ENGINE_TONE[engine]}>{engine}</Badge>
 			{/if}
 		</div>
-		<Button variant="ghost" size="icon" onclick={requestClose} aria-label="Close"><X size={15} /></Button>
+		<Button variant="ghost" size="icon" onclick={requestClose} aria-label="Close Database Studio">
+			<X size={15} />
+		</Button>
 	</div>
 
 	{#if metaLoading}
@@ -279,194 +563,330 @@
 				<span class="alert-row"><AlertTriangle size={16} /><span>{metaError}</span></span>
 			</InlineAlert>
 		</div>
-	{:else}
+	{:else if !connected}
 		<div class="modal-body">
-			<!-- Connection panel -->
-			{#if !connected}
-				<section class="conn-section">
-					{#if isDockerInternalHost}
-						<InlineAlert tone="warning">
-							<span class="alert-row">
-								<AlertTriangle size={13} />
-								<span>
-									This service has no published port. The host <code>{host}</code> is a Docker-internal name — it only resolves when Shipyard itself runs inside Docker (production).
-									To connect in dev, publish the port in the service settings first.
-								</span>
+			<section class="conn-section">
+				{#if isDockerInternalHost}
+					<InlineAlert tone="warning">
+						<span class="alert-row">
+							<AlertTriangle size={13} />
+							<span>
+								This service has no published port. The host <code>{host}</code> is a Docker-internal name — it resolves when Shipyard runs inside Docker. To connect in local dev, publish the port in service settings first.
 							</span>
-						</InlineAlert>
-					{:else if meta?.detected}
-						<InlineAlert tone="info">
-							<span class="alert-row">
-								<Info size={13} />
-								<span>
-									Auto-detected <strong>{meta.engine}</strong> at <code>{meta.host}:{meta.port}</code>.
-									{#if meta.password}Credentials prefilled from the service — just click Connect.{:else}Enter credentials to connect.{/if}
-								</span>
+						</span>
+					</InlineAlert>
+				{:else if meta?.detected}
+					<InlineAlert tone="info">
+						<span class="alert-row">
+							<Info size={13} />
+							<span>
+								Auto-detected <strong>{meta.engine}</strong> at <code>{meta.host}:{meta.port}</code>.
+								{#if meta.password}Credentials prefilled from the service — click Connect to open Database Studio.{:else}Enter credentials to connect.{/if}
 							</span>
-						</InlineAlert>
-					{/if}
+						</span>
+					</InlineAlert>
+				{/if}
 
-					<div class="form-grid">
-						<!-- Engine selector -->
+				<div class="form-grid">
+					<div class="field">
+						<FormField label="Engine" for="db-engine">
+							<Select
+								id="db-engine"
+								bind:value={() => engine, (v) => { engine = v as DbEngine; onEngineChange(); }}
+								options={ENGINE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+							/>
+						</FormField>
+					</div>
+
+					<div class="field field-wide">
+						<FormField label="Host" for="db-host">
+							<TextField id="db-host" type="text" bind:value={host} placeholder="platform-uuid" spellcheck="false" />
+						</FormField>
+					</div>
+
+					<div class="field field-narrow">
+						<FormField label="Port" for="db-port">
+							<TextField
+								id="db-port"
+								type="number"
+								bind:value={() => port as unknown as string, (v) => { port = Number(v) || 0; }}
+								min="1"
+								max="65535"
+							/>
+						</FormField>
+					</div>
+
+					<div class="field {isSqlEngine || isMongo ? 'field-wide' : ''}">
+						<FormField label={dbFieldLabel} for="db-database">
+							<TextField
+								id="db-database"
+								type="text"
+								bind:value={database}
+								placeholder={isRedis ? '0' : 'mydb'}
+								spellcheck="false"
+							/>
+						</FormField>
+					</div>
+
+					{#if !isRedis}
 						<div class="field">
-							<FormField label="Engine" for="db-engine">
-								<Select
-									id="db-engine"
-									bind:value={() => engine, (v) => { engine = v as DbEngine; onEngineChange(); }}
-									options={ENGINE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+							<FormField label="Username" for="db-user">
+								<TextField
+									id="db-user"
+									type="text"
+									bind:value={username}
+									placeholder={isMongo ? 'admin' : 'postgres'}
+									autocomplete="off"
+									spellcheck="false"
 								/>
 							</FormField>
 						</div>
-
-						<!-- Host + Port (all engines) -->
-						<div class="field field-wide">
-							<FormField label="Host" for="db-host">
-								<TextField id="db-host" type="text" bind:value={host} placeholder="platform-uuid" spellcheck="false" />
-							</FormField>
-						</div>
-
-						<div class="field field-narrow">
-							<FormField label="Port" for="db-port">
-								<!-- port stays a number (native number-input binding); TextField types its value as string -->
-								<TextField id="db-port" type="number" bind:value={() => port as unknown as string, (v) => { port = v as unknown as number; }} min="1" max="65535" />
-							</FormField>
-						</div>
-
-						<!-- Database / DB index (hide for Redis when not needed, relabel) -->
-						{#if !isRedis || true}
-							<div class="field {isSqlEngine || isMongo ? 'field-wide' : ''}">
-								<FormField label={dbFieldLabel} for="db-database">
-									<TextField
-										id="db-database"
-										type="text"
-										bind:value={database}
-										placeholder={isRedis ? '0' : 'mydb'}
-										spellcheck="false"
-									/>
-								</FormField>
-							</div>
-						{/if}
-
-						<!-- Username — hidden for Redis (no username concept in basic Redis) -->
-						{#if !isRedis}
-							<div class="field">
-								<FormField label="Username" for="db-user">
-									<TextField id="db-user" type="text" bind:value={username}
-										placeholder={isMongo ? 'admin' : 'postgres'}
-										autocomplete="off" spellcheck="false" />
-								</FormField>
-							</div>
-						{/if}
-
-						<!-- Password (all engines) -->
-						<div class="field">
-							<FormField label="Password{isRedis ? ' (optional)' : ''}" for="db-pass">
-								<TextField id="db-pass" type="password" bind:value={password} autocomplete="new-password" />
-							</FormField>
-						</div>
-					</div>
-
-					{#if connectError}
-						<div role="alert">
-							<InlineAlert tone="error">
-								<span class="alert-row"><AlertTriangle size={13} /><span>{connectError}</span></span>
-							</InlineAlert>
-						</div>
 					{/if}
 
-					<div class="conn-footer">
-						<Button variant="primary" onclick={connect} disabled={connecting}>
-							{#if connecting}
-								<Spinner size={13} tone="current" />
-								Connecting…
-							{:else}
-								<Play size={13} />
-								Connect
-							{/if}
-						</Button>
+					<div class="field">
+						<FormField label="Password{isRedis ? ' (optional)' : ''}" for="db-pass">
+							<TextField id="db-pass" type="password" bind:value={password} autocomplete="new-password" />
+						</FormField>
 					</div>
-				</section>
-			{:else}
-				<!-- Connected — show schema browser + query editor -->
-				<div class="editor-section">
-					<!-- Connection status bar (full width) -->
-					<div class="conn-bar">
-						<span class="conn-detail">
-							<Badge tone={ENGINE_TONE[engine]}><span class="engine-label">{engine}</span></Badge>
-							<code>{host}:{port}</code>
-							<span class="sep">·</span>
-							<code>{database}</code>
-							{#if username}
-								<span class="sep">·</span>
-								<span>{username}</span>
-							{/if}
-						</span>
-						<Button variant="ghost" size="sm" onclick={disconnect}>Disconnect</Button>
+				</div>
+
+				{#if connectError}
+					<div role="alert">
+						<InlineAlert tone="error">
+							<span class="alert-row"><AlertTriangle size={13} /><span>{connectError}</span></span>
+						</InlineAlert>
+					</div>
+				{/if}
+
+				<div class="conn-footer">
+					<Button variant="primary" onclick={connect} disabled={connecting}>
+						{#if connecting}
+							<Spinner size={13} tone="current" />
+							Connecting…
+						{:else}
+							<Play size={13} />
+							Connect
+						{/if}
+					</Button>
+				</div>
+			</section>
+		</div>
+	{:else}
+		<div class="modal-body">
+			<!-- Connection & Studio Navigation Bar -->
+			<div class="conn-bar">
+				<span class="conn-detail">
+					<code>{host}:{port}</code>
+					<span class="sep">&middot;</span>
+					<code>{database}</code>
+					{#if username}
+						<span class="sep">&middot;</span>
+						<span>{username}</span>
+					{/if}
+				</span>
+
+				<div class="conn-bar-right">
+					<Tabs
+						variant="pill"
+						tabs={studioTabs}
+						value={studioTab}
+						onChange={onTabChange}
+						ariaLabel="Database Studio view"
+					/>
+					<Button variant="ghost" size="sm" onclick={disconnect}>Disconnect</Button>
+				</div>
+			</div>
+
+			<!-- Studio Split Layout -->
+			<div class="browser-layout">
+				<!-- Left Sidebar: Tables & Users -->
+				<aside class="browser-sidebar">
+					<div class="sidebar-filter">
+						<SearchInput bind:value={sidebarSearch} placeholder="Filter {browserLabel.toLowerCase()}…" />
 					</div>
 
-					<!-- Two-column: schema sidebar + editor/results -->
-					<div class="browser-layout">
-						<!-- Schema browser sidebar -->
-						<div class="browser-sidebar">
-							<div class="browser-header">
-								<span>{browserLabel}</span>
-								<Button variant="ghost" size="icon" onclick={loadBrowser} title="Refresh" aria-label="Refresh {browserLabel}">
-									<RefreshCw size={11} />
-								</Button>
+					<div class="sidebar-scroll">
+						<div class="browser-header">
+							<span>{browserLabel} ({browserItems.length})</span>
+							<Button variant="ghost" size="icon" onclick={loadBrowser} title="Refresh {browserLabel}" aria-label="Refresh {browserLabel}">
+								<RefreshCw size={11} />
+							</Button>
+						</div>
+
+						{#if browserLoading}
+							<div class="browser-state"><Spinner size={14} /></div>
+						{:else if browserError}
+							<div class="browser-state browser-err" title={browserError}>
+								<AlertTriangle size={13} />
+								<span>Failed to load</span>
 							</div>
-							{#if browserLoading}
-								<div class="browser-state">
-									<Spinner size={14} />
-								</div>
-							{:else if browserError}
-								<div class="browser-state browser-err" title={browserError}>
-									<AlertTriangle size={13} />
-									<span>Failed to load</span>
-								</div>
-							{:else if browserItems.length === 0}
-								<div class="browser-state">
-									<span>No {browserLabel.toLowerCase()}</span>
-								</div>
+						{:else if filteredItems.length === 0}
+							<div class="browser-state"><span>No {browserLabel.toLowerCase()}</span></div>
+						{:else}
+							<div class="browser-list">
+								{#each filteredItems as item (item.name)}
+									<button
+										type="button"
+										class="browser-item"
+										class:active={selectedItem === item.name && (studioTab === 'data' || studioTab === 'schema')}
+										onclick={() => selectObject(item.name)}
+										title={item.name}
+									>
+										<Table2 size={12} />
+										<span class="item-name">{item.name}</span>
+										{#if item.rowCount !== undefined}
+											<span class="item-count">{item.rowCount}</span>
+										{/if}
+									</button>
+								{/each}
+							</div>
+						{/if}
+
+						{#if isSqlEngine}
+							<div class="browser-header browser-header-users">
+								<span>Database Users ({userNames.length})</span>
+								<button type="button" class="users-view-btn" onclick={() => (studioTab = 'users')}>
+									View
+								</button>
+							</div>
+							{#if usersLoading}
+								<div class="sidebar-note">Loading roles…</div>
+							{:else if usersError}
+								<button type="button" class="sidebar-note sidebar-note-btn" onclick={() => (studioTab = 'users')}>
+									Restricted (click for details)
+								</button>
+							{:else if userNames.length === 0}
+								<div class="sidebar-note">No roles returned</div>
 							{:else}
 								<div class="browser-list">
-									{#each browserItems as item}
+									{#each userNames as uName (uName)}
 										<button
+											type="button"
 											class="browser-item"
-											class:active={selectedItem === item}
-											onclick={() => fillQuery(item)}
-											title={item}
-										>{item}</button>
+											class:active={studioTab === 'users'}
+											onclick={() => (studioTab = 'users')}
+											title={uName}
+										>
+											<Shield size={12} />
+											<span class="item-name">{uName}</span>
+										</button>
 									{/each}
 								</div>
 							{/if}
-						</div>
+						{/if}
+					</div>
+				</aside>
 
-						<!-- Right: editor + results -->
-						<div class="browser-main">
-							<!-- Query editor -->
-							<div class="editor-wrap">
-								<div class="editor-label">{queryLabel}</div>
-								{#if isRedis}
-									<textarea
-										class="sql-editor redis-editor"
-										bind:value={sql}
-										onkeydown={handleKeydown}
-										placeholder={ENGINE_PLACEHOLDER[engine]}
-										spellcheck="false"
-										autocomplete="off"
-									></textarea>
-								{:else}
-									<div class="cm-wrap">
-										<CodeEditor
-											value={sql}
-											onChange={(val) => { sql = val; }}
-											onRun={runQuery}
-											language={editorLanguage}
-											height="130px"
-										/>
-									</div>
-								{/if}
-								<div class="editor-actions">
+				<!-- Right Studio Workspace -->
+				<main class="browser-main">
+					{#if studioTab === 'data'}
+						{#if !selectedItem}
+							<div class="workspace-empty">
+								<EmptyState message="Select an item" sub="Click any table in the sidebar to view its row data immediately.">
+									{#snippet icon()}<Table2 size={28} />{/snippet}
+								</EmptyState>
+							</div>
+						{:else}
+							<div class="workspace-subhdr">
+								<div class="subhdr-title">
+									<Table2 size={14} />
+									<code>{selectedItem}</code>
+									{#if tableDataResult}
+										<Badge tone="neutral">{tableDataResult.row_count} rows</Badge>
+									{/if}
+								</div>
+								<div class="subhdr-actions">
+									{#if isSqlEngine || isMongo}
+										<label class="limit-wrap">
+											<span>Limit</span>
+											<select
+												class="limit-select"
+												bind:value={rowLimit}
+												onchange={() => { if (selectedItem) void loadTableData(selectedItem); }}
+											>
+												<option value="100">100</option>
+												<option value="250">250</option>
+												<option value="500">500</option>
+												<option value="1000">1000</option>
+											</select>
+										</label>
+									{/if}
+									<Button variant="secondary" size="sm" onclick={() => openInSqlEditor(selectedItem!)}>
+										<Terminal size={12} />
+										Open in SQL Editor
+									</Button>
+									<Button variant="ghost" size="icon" onclick={() => { if (selectedItem) void loadTableData(selectedItem); }} title="Reload rows" aria-label="Reload rows">
+										<RefreshCw size={12} />
+									</Button>
+								</div>
+							</div>
+							<div class="workspace-pad">
+								<DbQueryResults
+									result={tableDataResult}
+									error={tableDataError}
+									loading={tableDataLoading}
+									filterable
+									emptyHint="No rows loaded yet."
+									ariaLabel="Table row data"
+								/>
+							</div>
+						{/if}
+					{:else if studioTab === 'schema'}
+						{#if !selectedItem}
+							<div class="workspace-empty">
+								<EmptyState message="Select a table" sub="Choose a table from the sidebar to inspect its columns and data types.">
+									{#snippet icon()}<Table2 size={28} />{/snippet}
+								</EmptyState>
+							</div>
+						{:else}
+							<div class="workspace-subhdr">
+								<div class="subhdr-title">
+									<Table2 size={14} />
+									<code>{selectedItem}</code>
+									<Badge tone="blue">Schema</Badge>
+								</div>
+								<Button variant="ghost" size="icon" onclick={() => { if (selectedItem) void loadTableSchema(selectedItem); }} title="Reload schema" aria-label="Reload schema">
+									<RefreshCw size={12} />
+								</Button>
+							</div>
+							<div class="workspace-pad">
+								<DbQueryResults
+									result={schemaResult}
+									error={schemaError}
+									loading={schemaLoading}
+									emptyHint="Loading table columns…"
+									ariaLabel="Table schema columns"
+								/>
+							</div>
+						{/if}
+					{:else if studioTab === 'query'}
+						<div class="editor-wrap">
+							<div class="editor-toolbar">
+								<div class="snippet-row">
+									<span class="editor-label">{queryLabel}</span>
+									<Button variant="ghost" size="sm" onclick={() => applySnippet('select')}>SELECT *</Button>
+									{#if isSqlEngine}
+										<Button variant="ghost" size="sm" onclick={() => applySnippet('count')}>COUNT(*)</Button>
+										<Button variant="ghost" size="sm" onclick={() => applySnippet('tables')}>Tables</Button>
+									{/if}
+								</div>
+								<div class="run-row">
+									{#if queryHistory.length > 0}
+										<select
+											class="limit-select history-select"
+											aria-label="Recent queries"
+											onchange={(e) => {
+												const v = e.currentTarget.value;
+												if (v) sql = v;
+												e.currentTarget.value = '';
+											}}
+										>
+											<option value="">Recent ({queryHistory.length})</option>
+											{#each queryHistory as h}
+												<option value={h}>{h.replace(/\s+/g, ' ').slice(0, 56)}</option>
+											{/each}
+										</select>
+									{/if}
 									<span class="editor-hint">{queryHint}</span>
 									<Button variant="primary" size="sm" onclick={runQuery} disabled={running || !sql.trim()}>
 										{#if running}
@@ -474,96 +894,125 @@
 											Running…
 										{:else}
 											<Play size={12} />
-											Run
+											Run Query
 										{/if}
 									</Button>
 								</div>
 							</div>
 
-							<!-- Results -->
-							{#if queryError}
-								<div class="result-error" role="alert">
-									<InlineAlert tone="error">
-										<span class="alert-row"><AlertTriangle size={13} /><pre class="error-pre">{queryError}</pre></span>
-									</InlineAlert>
-								</div>
-							{:else if result}
-								<div class="results-section">
-									<div class="results-meta">
-										<span>{result.row_count} row{result.row_count !== 1 ? 's' : ''}</span>
-										{#if result.truncated}
-											<Badge tone="yellow">Limited to 1 000 rows</Badge>
-										{/if}
-										<span class="exec-time">{result.execution_time_ms}ms</span>
-									</div>
-
-									{#if result.columns.length === 0}
-										<div class="empty-result">Query executed successfully — no rows returned.</div>
-									{:else}
-										<div class="table-scroll">
-											<table class="results-table">
-												<thead>
-													<tr>
-														{#each result.columns as col}
-															<th>{col}</th>
-														{/each}
-													</tr>
-												</thead>
-												<tbody>
-													{#each result.rows as row}
-														<tr>
-															{#each row as cell}
-																<td class:null-cell={isCellNull(cell)}>{formatCell(cell)}</td>
-															{/each}
-														</tr>
-													{/each}
-												</tbody>
-											</table>
-										</div>
-									{/if}
+							{#if isRedis}
+								<textarea
+									class="sql-editor redis-editor"
+									bind:value={sql}
+									onkeydown={handleKeydown}
+									placeholder={ENGINE_PLACEHOLDER[engine]}
+									spellcheck="false"
+									autocomplete="off"
+								></textarea>
+							{:else}
+								<div class="cm-wrap">
+									<CodeEditor
+										value={sql}
+										onChange={(val) => { sql = val; }}
+										onRun={runQuery}
+										language={editorLanguage}
+										schema={sqlSchema}
+										height="200px"
+									/>
 								</div>
 							{/if}
 						</div>
-					</div>
-				</div>
-			{/if}
+
+						<div class="workspace-pad">
+							<DbQueryResults
+								{result}
+								error={queryError}
+								loading={running}
+								filterable
+								emptyHint="Run a query to inspect results."
+								ariaLabel="Query execution results"
+							/>
+						</div>
+					{:else if studioTab === 'users'}
+						<div class="workspace-subhdr">
+							<div class="subhdr-title">
+								<Users size={14} />
+								<span>Database Users &amp; Roles</span>
+							</div>
+							<Button variant="ghost" size="sm" onclick={loadUsers}>
+								<RefreshCw size={12} />
+								Refresh
+							</Button>
+						</div>
+						<div class="workspace-pad">
+							{#if usersError}
+								<InlineAlert tone="warning">
+									Could not list database users with current credentials: {usersError}
+								</InlineAlert>
+							{:else}
+								<DbQueryResults
+									result={usersResult}
+									loading={usersLoading}
+									filterable
+									emptyHint="No database roles returned."
+									ariaLabel="Database users and roles"
+								/>
+							{/if}
+						</div>
+					{/if}
+				</main>
+			</div>
 		</div>
 	{/if}
-</div>
 
-<!-- Sibling of .modal (not a child): .modal's transform would otherwise contain the dialog's fixed positioning. -->
-<ConfirmDialog
-	bind:open={showCloseConfirm}
-	title="Close database client?"
-	message="Your connection and any unsaved query results will be lost."
-	confirmLabel="Close"
-	onConfirm={confirmClose}
-/>
+	<!-- Confirm close inside dialog so it sits in the top layer -->
+	<ConfirmDialog
+		bind:open={showCloseConfirm}
+		title="Close Database Studio?"
+		message="Your connection and any unsaved query editor state will be closed."
+		confirmLabel="Close"
+		onConfirm={confirmClose}
+	/>
+</dialog>
 
 <style>
-	.backdrop {
-		position: fixed;
-		inset: 0;
-		background: rgba(0, 0, 0, 0.5);
-		z-index: 300;
+	dialog.studio-dialog {
+		margin: auto;
+		padding: 0;
+		width: min(600px, calc(100vw - 32px));
+		max-width: calc(100vw - 32px);
+		max-height: calc(100vh - 36px);
+		max-height: calc(100dvh - 36px);
+		background: var(--bg-surface);
+		color: var(--text-primary);
+		border: 1px solid var(--border);
+		border-radius: var(--radius-xl);
+		box-shadow: var(--shadow-lg);
+		overflow: hidden;
+		transition: width var(--transition-base), height var(--transition-base);
 	}
 
-	.modal {
-		position: fixed;
-		top: 50%;
-		left: 50%;
-		transform: translate(-50%, -50%);
-		width: min(880px, calc(100vw - 32px));
-		max-height: calc(100vh - 48px);
-		background: var(--bg-surface);
-		border: 1px solid var(--border);
-		border-radius: var(--radius-lg);
-		box-shadow: var(--shadow-lg);
-		z-index: 301;
+	dialog.studio-dialog[open] {
 		display: flex;
 		flex-direction: column;
+	}
+
+	dialog.studio-dialog.connected {
+		width: min(1280px, calc(100vw - 32px));
+		height: min(820px, calc(100vh - 36px));
+		height: min(820px, calc(100dvh - 36px));
+	}
+
+	dialog.studio-dialog:modal {
+		overscroll-behavior: contain;
+	}
+
+	dialog.studio-dialog::backdrop {
 		overflow: hidden;
-		isolation: isolate;
+		overscroll-behavior: contain;
+		background: rgba(13, 17, 24, 0.54);
+		backdrop-filter: blur(4px);
+		-webkit-backdrop-filter: blur(4px);
 	}
 
 	.modal-header {
@@ -589,23 +1038,23 @@
 		display: flex;
 		flex-direction: column;
 		overflow: hidden;
+		min-height: 0;
 	}
 
-	/* Loading / error */
 	.state-center {
 		display: flex;
 		flex-direction: column;
 		align-items: center;
 		justify-content: center;
 		gap: 10px;
-		height: 200px;
+		height: 220px;
 		color: var(--text-muted);
 		font-size: 13px;
 	}
 	.state-pad { padding: 20px; }
 
 	.alert-row { display: flex; align-items: flex-start; gap: 8px; }
-	.alert-row :global(svg) { flex-shrink: 0; margin-top: 1px; }
+	.alert-row :global(svg) { flex-shrink: 0; margin-top: 2px; }
 	.alert-row code { font-family: var(--font-mono); font-size: 12px; }
 
 	/* Connection form */
@@ -620,37 +1069,27 @@
 
 	.form-grid {
 		display: grid;
-		grid-template-columns: 1fr 1fr 80px;
+		grid-template-columns: 1fr 1fr 90px;
 		gap: 12px;
 	}
 
 	.field { min-width: 0; }
 	.field-wide { grid-column: span 2; }
 	.field-narrow { grid-column: span 1; }
-
-	.error-pre { margin: 0; font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; word-break: break-all; }
-
 	.conn-footer { display: flex; justify-content: flex-end; }
 
-	/* Connected editor section */
-	.editor-section {
-		flex: 1;
-		display: flex;
-		flex-direction: column;
-		overflow: hidden;
-		min-height: 0;
-	}
-
+	/* Connected studio bar */
 	.conn-bar {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		padding: 6px 18px;
+		padding: 8px 16px;
 		background: var(--bg-elevated);
 		border-bottom: 1px solid var(--border);
 		font-size: 12px;
 		flex-shrink: 0;
-		gap: 8px;
+		gap: 10px;
+		flex-wrap: wrap;
 	}
 
 	.conn-detail {
@@ -661,137 +1100,11 @@
 		min-width: 0;
 		flex-wrap: wrap;
 	}
-	.conn-detail code { font-family: var(--font-mono); }
+	.conn-detail code { font-family: var(--font-mono); color: var(--text-primary); }
 	.sep { color: var(--border-hover); }
-	.engine-label { font-size: 10px; }
+	.conn-bar-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
-	.editor-wrap {
-		display: flex;
-		flex-direction: column;
-		border-bottom: 1px solid var(--border);
-		flex-shrink: 0;
-	}
-
-	.editor-label {
-		padding: 6px 18px 4px;
-		font-size: 11px;
-		font-weight: 600;
-		color: var(--text-muted);
-	}
-
-	.cm-wrap {
-		padding: 0 14px 8px;
-	}
-
-	.cm-wrap :global(.editor-wrap) {
-		border-radius: var(--radius-sm);
-	}
-
-	.sql-editor {
-		width: 100%;
-		min-height: 100px;
-		max-height: 220px;
-		padding: 12px 18px;
-		background: var(--bg-base);
-		border: none;
-		outline: none;
-		resize: vertical;
-		font-family: var(--font-mono);
-		font-size: 13px;
-		color: var(--text-primary);
-		line-height: 1.6;
-		box-sizing: border-box;
-	}
-	.sql-editor:focus-visible { box-shadow: inset 0 0 0 2px var(--accent-muted), inset 0 2px 0 var(--accent); }
-
-	.editor-actions {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		padding: 8px 14px;
-		background: var(--bg-elevated);
-	}
-	.editor-hint { font-size: 11px; color: var(--text-dim); }
-
-	/* Redis command: single-line style */
-	.redis-editor {
-		min-height: 44px;
-		max-height: 44px;
-		resize: none;
-		font-size: 14px;
-	}
-
-	/* Results */
-	.result-error { padding: 12px 18px; }
-
-	.results-section {
-		display: flex;
-		flex-direction: column;
-		flex: 1;
-		overflow: hidden;
-		min-height: 0;
-	}
-
-	.results-meta {
-		display: flex;
-		align-items: center;
-		gap: 10px;
-		padding: 8px 18px;
-		font-size: 12px;
-		color: var(--text-muted);
-		border-bottom: 1px solid var(--border);
-		flex-shrink: 0;
-	}
-
-	.exec-time { margin-left: auto; color: var(--text-dim); }
-
-	.empty-result {
-		padding: 24px 18px;
-		color: var(--text-muted);
-		font-size: 13px;
-	}
-
-	.table-scroll {
-		overflow: auto;
-		flex: 1;
-		min-height: 0;
-	}
-
-	.results-table {
-		width: 100%;
-		border-collapse: collapse;
-		font-size: 12px;
-		font-family: var(--font-mono);
-	}
-
-	.results-table th {
-		position: sticky;
-		top: 0;
-		background: var(--bg-elevated);
-		padding: 6px 14px;
-		text-align: left;
-		font-size: 11px;
-		font-weight: 600;
-		color: var(--text-muted);
-		white-space: nowrap;
-		border-bottom: 1px solid var(--border);
-	}
-
-	.results-table td {
-		padding: 5px 14px;
-		border-bottom: 1px solid var(--border);
-		color: var(--text-primary);
-		white-space: nowrap;
-		max-width: 320px;
-		overflow: hidden;
-		text-overflow: ellipsis;
-	}
-
-	.results-table tr:hover td { background: var(--bg-hover); }
-
-	.null-cell { color: var(--text-dim) !important; font-style: italic; }
-
-	/* ── Schema browser ── */
+	/* Split Studio Layout */
 	.browser-layout {
 		flex: 1;
 		display: flex;
@@ -800,7 +1113,7 @@
 	}
 
 	.browser-sidebar {
-		width: 180px;
+		width: 248px;
 		flex-shrink: 0;
 		border-right: 1px solid var(--border);
 		display: flex;
@@ -809,17 +1122,47 @@
 		background: var(--bg-elevated);
 	}
 
+	.sidebar-filter {
+		padding: 8px;
+		border-bottom: 1px solid var(--border);
+	}
+
+	.sidebar-scroll {
+		flex: 1;
+		overflow-y: auto;
+	}
+
 	.browser-header {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		padding: 2px 4px 2px 12px;
+		padding: 6px 8px 6px 12px;
 		border-bottom: 1px solid var(--border);
-		font-size: 10px;
+		font-size: 10.5px;
 		font-weight: 700;
-		color: var(--text-muted);
-		flex-shrink: 0;
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
+		color: var(--text-dim);
+		background: var(--md-sys-color-surface-container-low, var(--bg-elevated));
 	}
+
+	.browser-header-users {
+		margin-top: 6px;
+		border-top: 1px solid var(--border);
+	}
+
+	.users-view-btn {
+		background: none;
+		border: none;
+		padding: 2px 4px;
+		font-size: 10.5px;
+		font-weight: 600;
+		color: var(--accent);
+		cursor: pointer;
+		text-transform: none;
+		letter-spacing: normal;
+	}
+	.users-view-btn:hover { text-decoration: underline; }
 
 	.browser-state {
 		display: flex;
@@ -827,24 +1170,43 @@
 		align-items: center;
 		justify-content: center;
 		gap: 6px;
-		flex: 1;
-		padding: 16px;
+		padding: 18px 12px;
 		color: var(--text-muted);
-		font-size: 11px;
+		font-size: 12px;
 		text-align: center;
 	}
 	.browser-state.browser-err { color: var(--accent-red); }
 
+	.sidebar-note {
+		padding: 10px 12px;
+		font-size: 11.5px;
+		color: var(--text-dim);
+	}
+	.sidebar-note-btn {
+		display: block;
+		width: 100%;
+		text-align: left;
+		background: none;
+		border: none;
+		cursor: pointer;
+		color: var(--accent-yellow);
+	}
+	.sidebar-note-btn:hover { text-decoration: underline; }
+
 	.browser-list {
-		flex: 1;
-		overflow-y: auto;
-		padding: 4px 0;
+		padding: 4px 6px;
+		display: flex;
+		flex-direction: column;
+		gap: 2px;
 	}
 
 	.browser-item {
-		display: block;
+		display: flex;
+		align-items: center;
+		gap: 7px;
 		width: 100%;
-		padding: 5px 12px;
+		padding: 6px 8px;
+		border-radius: var(--radius-sm);
 		font-size: 12px;
 		font-family: var(--font-mono);
 		color: var(--text-primary);
@@ -852,47 +1214,175 @@
 		border: none;
 		text-align: left;
 		cursor: pointer;
-		white-space: nowrap;
-		overflow: hidden;
-		text-overflow: ellipsis;
 		transition: background var(--transition-fast);
 	}
 	.browser-item:hover { background: var(--bg-hover); }
-	.browser-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 	.browser-item.active {
 		background: var(--accent-muted);
 		color: var(--accent);
 	}
 
+	.item-name {
+		flex: 1;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.item-count {
+		font-size: 11px;
+		color: var(--text-dim);
+		font-variant-numeric: tabular-nums;
+	}
+
+	/* Main Workspace */
 	.browser-main {
 		flex: 1;
 		display: flex;
 		flex-direction: column;
 		overflow: hidden;
 		min-width: 0;
+		background: var(--bg-base);
 	}
 
-	@media (max-width: 639px) {
+	.workspace-empty {
+		flex: 1;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		padding: 24px;
+	}
+
+	.workspace-subhdr {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 10px;
+		flex-wrap: wrap;
+		padding: 10px 14px;
+		background: var(--bg-surface);
+		border-bottom: 1px solid var(--border);
+		flex-shrink: 0;
+	}
+
+	.subhdr-title,
+	.subhdr-actions {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+
+	.subhdr-title code {
+		font-family: var(--font-mono);
+		font-size: 13px;
+		font-weight: 600;
+		color: var(--text-primary);
+	}
+
+	.limit-wrap {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		font-size: 11.5px;
+		color: var(--text-muted);
+	}
+
+	.limit-select {
+		height: 28px;
+		padding: 0 8px;
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border);
+		background: var(--bg-elevated);
+		color: var(--text-primary);
+		font-size: 12px;
+	}
+
+	.history-select {
+		max-width: 190px;
+	}
+
+	.workspace-pad {
+		flex: 1;
+		min-height: 0;
+		padding: 12px 14px;
+		display: flex;
+		flex-direction: column;
+	}
+
+	/* SQL Editor */
+	.editor-wrap {
+		display: flex;
+		flex-direction: column;
+		border-bottom: 1px solid var(--border);
+		background: var(--bg-surface);
+		flex-shrink: 0;
+	}
+
+	.editor-toolbar {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 8px;
+		flex-wrap: wrap;
+		padding: 8px 14px;
+		background: var(--bg-elevated);
+		border-bottom: 1px solid var(--border);
+	}
+
+	.snippet-row,
+	.run-row {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		flex-wrap: wrap;
+	}
+
+	.editor-label {
+		font-size: 11.5px;
+		font-weight: 600;
+		color: var(--text-secondary);
+		margin-right: 4px;
+	}
+
+	.editor-hint {
+		font-size: 11px;
+		color: var(--text-dim);
+	}
+
+	.cm-wrap {
+		padding: 10px 14px;
+	}
+
+	.sql-editor {
+		width: 100%;
+		padding: 12px 14px;
+		background: var(--bg-base);
+		border: none;
+		outline: none;
+		font-family: var(--font-mono);
+		font-size: 13px;
+		color: var(--text-primary);
+		line-height: 1.6;
+		box-sizing: border-box;
+	}
+
+	.redis-editor {
+		min-height: 48px;
+		max-height: 48px;
+		resize: none;
+		font-size: 14px;
+	}
+
+	@media (max-width: 760px) {
 		.form-grid { grid-template-columns: 1fr; }
 		.field-wide, .field-narrow { grid-column: span 1; }
 		.browser-layout { flex-direction: column; }
 		.browser-sidebar {
 			width: 100%;
-			max-height: 120px;
+			max-height: 190px;
 			border-right: none;
 			border-bottom: 1px solid var(--border);
-		}
-		.browser-list {
-			display: flex;
-			flex-wrap: wrap;
-			gap: 4px;
-			padding: 6px 8px;
-		}
-		.browser-item {
-			width: auto;
-			border-radius: var(--radius-sm);
-			padding: 4px 8px;
-			border: 1px solid var(--border);
 		}
 	}
 </style>

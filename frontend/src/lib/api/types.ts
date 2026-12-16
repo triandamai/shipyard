@@ -878,6 +878,18 @@ export interface DbQueryResult {
 	execution_time_ms: number;
 }
 
+export interface DbRoleInfo {
+	name: string;
+	is_superuser: boolean;
+	can_login: boolean;
+	can_create_db: boolean;
+	can_create_role: boolean;
+	bypass_rls: boolean;
+	conn_limit: number;
+	valid_until: string | null;
+	member_of: string[];
+}
+
 // Static site hosting
 export interface StaticSiteConfig {
 	service_id:      string;

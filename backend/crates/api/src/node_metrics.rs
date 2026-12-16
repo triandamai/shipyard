@@ -204,6 +204,22 @@ pub async fn ingest_node_metrics(
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
+    let max_disk_pct = report
+        .disks
+        .iter()
+        .map(|d| d.used_pct)
+        .reduce(f64::max);
+    state.watcher.evaluate_metrics(&shipyard_watcher::MetricSample {
+        target_id: format!("node:{node_id}"),
+        node_id: Some(node_id.clone()),
+        hostname: Some(report.hostname.clone()),
+        container_id: None,
+        service_id: None,
+        cpu_pct: Some(report.cpu_usage_pct),
+        memory_pct: Some(report.memory_used_pct),
+        disk_pct: max_disk_pct,
+    });
+
     state.node_metrics.insert(
         node_id,
         StoredNodeMetrics {

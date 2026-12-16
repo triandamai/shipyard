@@ -2566,6 +2566,7 @@ mod multi_env_tests {
             )),
             node_metrics: crate::node_metrics::new_store(),
             maintenance_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            watcher: Arc::new(shipyard_watcher::Watcher::noop()),
         }
     }
 

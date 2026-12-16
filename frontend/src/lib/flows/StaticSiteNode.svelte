@@ -82,19 +82,20 @@
 	.static-node {
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		padding: 10px 14px;
-		min-width: 190px;
-		max-width: 250px;
+		border-radius: var(--radius-lg);
+		padding: 13px 16px;
+		min-width: 206px;
+		max-width: 266px;
 		box-shadow: var(--shadow-sm);
 		cursor: pointer;
-		transition: all var(--transition-fast);
+		transition: all var(--spring-fast);
 		font-family: var(--font-sans);
 	}
 
 	.static-node:hover {
-		border-color: var(--border-hover);
+		border-color: var(--accent);
 		box-shadow: var(--shadow-md);
+		transform: translateY(-2px);
 	}
 
 	.static-node.selected {

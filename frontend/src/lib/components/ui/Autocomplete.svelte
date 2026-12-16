@@ -134,53 +134,54 @@
 	.ui-ac-input {
 		width: 100%;
 		box-sizing: border-box;
-		height: 36px;
-		padding: 0 32px 0 11px;
-		background: var(--bg-elevated);
-		border: 1px solid var(--border);
+		height: 40px;
+		padding: 0 34px 0 14px;
+		background: var(--bg-surface);
+		border: 1.5px solid var(--border);
 		border-radius: var(--radius-sm);
 		color: var(--text-primary);
-		font-size: 13px;
+		font-size: 13.5px;
 		font-family: var(--font-sans);
 		outline: none;
 		transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
 	}
 	.ui-ac-input::placeholder { color: var(--text-dim); }
+	.ui-ac-input:hover:not(:disabled):not(:focus) { border-color: var(--border-control); }
 	.ui-ac-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-muted); }
 	.ui-ac-input:disabled { opacity: 0.5; cursor: not-allowed; }
-	.ui-ac-spinner { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); display: flex; }
+	.ui-ac-spinner { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); display: flex; }
 	.ui-ac-list {
 		position: absolute;
-		top: calc(100% + 4px);
+		top: calc(100% + 6px);
 		left: 0;
 		right: 0;
 		margin: 0;
-		padding: 4px;
+		padding: 6px;
 		list-style: none;
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
 		border-radius: var(--radius-md);
-		box-shadow: var(--shadow-md);
+		box-shadow: var(--shadow-lg);
 		max-height: 220px;
 		overflow-y: auto;
-		z-index: 10;
+		z-index: 20;
 	}
 	.ui-ac-option {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
 		gap: 10px;
-		padding: 7px 10px;
+		padding: 8px 12px;
 		border-radius: var(--radius-sm);
-		font-size: 12.5px;
+		font-size: 13px;
 		color: var(--text-primary);
 		cursor: pointer;
 	}
 	.ui-ac-option--active { background: var(--bg-hover); }
 	.ui-ac-option--disabled { cursor: not-allowed; color: var(--text-dim); }
 	.ui-ac-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-	.ui-ac-meta { font-size: 10.5px; color: var(--text-dim); flex-shrink: 0; }
-	.ui-ac-empty { padding: 8px 10px; font-size: 12px; color: var(--text-dim); }
+	.ui-ac-meta { font-size: 11px; color: var(--text-dim); flex-shrink: 0; }
+	.ui-ac-empty { padding: 8px 12px; font-size: 12.5px; color: var(--text-dim); }
 	@media (max-width: 639px), (hover: none) and (pointer: coarse) {
 		.ui-ac-input { font-size: 16px; }
 	}

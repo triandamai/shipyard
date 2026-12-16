@@ -94,19 +94,22 @@
 	.ui-modal-scrim {
 		position: fixed;
 		inset: 0;
-		background: rgba(0, 0, 0, 0.55);
+		background: rgba(13, 17, 24, 0.52);
+		backdrop-filter: blur(4px);
+		-webkit-backdrop-filter: blur(4px);
 		display: flex;
 		align-items: center;
 		justify-content: center;
 		z-index: 500;
 		padding: 16px;
+		animation: ui-scrim-in var(--transition-fast);
 	}
 	.ui-modal {
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
+		border-radius: var(--radius-xl);
 		width: 100%;
-		max-width: 420px;
+		max-width: 460px;
 		box-shadow: var(--shadow-lg);
 		outline: none;
 		max-height: calc(100vh - 32px);
@@ -114,20 +117,29 @@
 		display: flex;
 		flex-direction: column;
 		overflow: hidden;
+		animation: ui-modal-in var(--spring-spatial);
+	}
+	@keyframes ui-scrim-in {
+		from { opacity: 0; }
+		to   { opacity: 1; }
+	}
+	@keyframes ui-modal-in {
+		from { opacity: 0; transform: scale(0.94) translateY(8px); }
+		to   { opacity: 1; transform: scale(1) translateY(0); }
 	}
 	.ui-modal-header {
-		padding: 14px 16px;
-		border-bottom: 1px solid var(--border);
-		font-size: 13px;
+		padding: 20px 24px 12px;
+		font-size: 18px;
 		font-weight: 700;
+		letter-spacing: -0.02em;
 		color: var(--text-primary);
 		flex-shrink: 0;
 	}
 	.ui-modal-body {
-		padding: 16px;
+		padding: 4px 24px 20px;
 		display: flex;
 		flex-direction: column;
-		gap: 10px;
+		gap: 14px;
 		overflow-y: auto;
 		flex: 1;
 		min-height: 0;
@@ -135,8 +147,10 @@
 	.ui-modal-footer {
 		display: flex;
 		justify-content: flex-end;
-		gap: 8px;
-		padding: 12px 16px;
+		align-items: center;
+		gap: 10px;
+		padding: 14px 24px 20px;
 		border-top: 1px solid var(--border);
+		background: var(--md-sys-color-surface-container-low);
 	}
 </style>

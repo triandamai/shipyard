@@ -29,6 +29,7 @@
 		height?: string;
 		readonly?: boolean;
 		language?: EditorLanguage;
+		schema?: Record<string, string[]>;
 	}
 
 	let {
@@ -38,6 +39,7 @@
 		height = '280px',
 		readonly = false,
 		language = 'yaml',
+		schema,
 	}: Props = $props();
 
 	let container: HTMLDivElement | undefined = $state();
@@ -45,15 +47,15 @@
 
 	const languageCompartment = new Compartment();
 
-	function languageExtension(lang: string) {
+	function languageExtension(lang: string, sqlSchema?: Record<string, string[]>) {
 		switch (lang) {
 			case 'javascript': return javascript();
 			case 'json': return json();
 			case 'yaml': return yaml();
-			case 'postgres': return sql({ dialect: PostgreSQL });
-			case 'mysql': return sql({ dialect: MySQL });
-			case 'mariadb': return sql({ dialect: MariaSQL });
-			case 'sql': return sql({ dialect: StandardSQL });
+			case 'postgres': return sql({ dialect: PostgreSQL, schema: sqlSchema, upperCaseKeywords: true });
+			case 'mysql': return sql({ dialect: MySQL, schema: sqlSchema, upperCaseKeywords: true });
+			case 'mariadb': return sql({ dialect: MariaSQL, schema: sqlSchema, upperCaseKeywords: true });
+			case 'sql': return sql({ dialect: StandardSQL, schema: sqlSchema, upperCaseKeywords: true });
 			case 'nginx': return StreamLanguage.define(nginx);
 			default: return [];
 		}
@@ -64,17 +66,18 @@
 	// CodeMirror palette — and follows the same light/dark theme switch
 	// automatically, since these resolve as real CSS custom properties.
 	const syntaxTheme = HighlightStyle.define([
-		{ tag: [t.keyword, t.controlKeyword, t.operatorKeyword, t.definitionKeyword, t.moduleKeyword], color: 'var(--accent)', fontWeight: 600 },
+		{ tag: [t.keyword, t.controlKeyword, t.operatorKeyword, t.definitionKeyword, t.moduleKeyword], color: 'var(--accent)', fontWeight: '600' },
 		{ tag: [t.string, t.special(t.string), t.docString, t.regexp], color: 'var(--accent-green)' },
-		{ tag: [t.number, t.integer, t.float, t.bool, t.null, t.atom, t.escape], color: 'var(--accent-yellow)' },
+		{ tag: [t.number, t.integer, t.float, t.bool, t.null, t.atom, t.escape], color: 'var(--accent-yellow)', fontWeight: '500' },
 		{ tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: 'var(--text-dim)', fontStyle: 'italic' },
 		{ tag: t.function(t.variableName), color: 'var(--accent-blue)' },
+		{ tag: [t.standard(t.name), t.special(t.variableName)], color: 'var(--accent-blue)' },
 		{ tag: t.definition(t.variableName), color: 'var(--text-primary)' },
-		{ tag: t.variableName, color: 'var(--text-secondary)' },
+		{ tag: t.variableName, color: 'var(--text-primary)' },
 		{ tag: [t.propertyName, t.attributeName], color: 'var(--text-primary)' },
 		{ tag: [t.typeName, t.className, t.namespace], color: 'var(--accent-yellow)' },
 		{ tag: t.tagName, color: 'var(--accent)' },
-		{ tag: [t.operator, t.derefOperator, t.arithmeticOperator, t.logicOperator, t.bitwiseOperator, t.compareOperator, t.updateOperator, t.definitionOperator], color: 'var(--text-secondary)' },
+		{ tag: [t.operator, t.derefOperator, t.arithmeticOperator, t.logicOperator, t.bitwiseOperator, t.compareOperator, t.updateOperator, t.definitionOperator], color: 'var(--text-secondary)', fontWeight: '500' },
 		{ tag: [t.punctuation, t.bracket, t.squareBracket, t.paren, t.brace], color: 'var(--text-muted)' },
 		{ tag: t.invalid, color: 'var(--accent-red)' },
 	]);
@@ -87,10 +90,10 @@
 		});
 	}
 
-	export function setLanguage(lang: string) {
+	export function setLanguage(lang: string, sqlSchema?: Record<string, string[]>) {
 		if (!view) return;
 		view.dispatch({
-			effects: languageCompartment.reconfigure(languageExtension(lang)),
+			effects: languageCompartment.reconfigure(languageExtension(lang, sqlSchema)),
 		});
 	}
 
@@ -98,7 +101,7 @@
 		if (!container) return;
 
 		const theme = EditorView.theme({
-			'&': { height, display: 'flex', flexDirection: 'column' },
+			'&': { height, display: 'flex', flexDirection: 'column', backgroundColor: 'var(--bg-base)' },
 			'&.cm-focused': { outline: 'none' },
 			'.cm-scroller': {
 				overflow: 'auto',
@@ -107,7 +110,7 @@
 				lineHeight: '1.65',
 				flex: '1',
 			},
-			'.cm-content': { padding: '12px 14px', minHeight: '100px', color: 'var(--text-secondary)' },
+			'.cm-content': { padding: '12px 14px', minHeight: '100px', color: 'var(--text-primary)' },
 			'.cm-editor': { backgroundColor: 'var(--bg-base)' },
 			'.cm-gutters': {
 				backgroundColor: 'var(--bg-elevated)',
@@ -115,20 +118,40 @@
 				color: 'var(--text-dim)',
 				paddingRight: '8px',
 				paddingLeft: '6px',
-				minWidth: '32px',
+				minWidth: '34px',
 			},
-			'.cm-activeLineGutter': { backgroundColor: 'transparent' },
-			'.cm-activeLine': { backgroundColor: 'rgba(255,255,255,0.025)' },
+			'.cm-activeLineGutter': { backgroundColor: 'transparent', color: 'var(--text-secondary)' },
+			'.cm-activeLine': { backgroundColor: 'color-mix(in srgb, var(--accent) 5%, transparent)' },
 			'.cm-selectionBackground, ::selection': {
-				backgroundColor: 'rgba(242,107,29,0.22) !important',
+				backgroundColor: 'color-mix(in srgb, var(--accent) 22%, transparent) !important',
 			},
 			'.cm-cursor': { borderLeftColor: 'var(--accent)', borderLeftWidth: '2px' },
 			'.cm-matchingBracket': { outline: '1px solid var(--accent)', borderRadius: '2px' },
+			'.cm-tooltip.cm-tooltip-autocomplete': {
+				backgroundColor: 'var(--bg-elevated)',
+				border: '1px solid var(--border)',
+				borderRadius: 'var(--radius-md)',
+				boxShadow: 'var(--shadow-lg)',
+				overflow: 'hidden',
+				fontFamily: 'var(--font-mono)',
+				fontSize: '12px',
+				color: 'var(--text-primary)',
+			},
+			'.cm-tooltip-autocomplete ul li': {
+				padding: '5px 10px',
+				color: 'var(--text-primary)',
+			},
+			'.cm-tooltip-autocomplete ul li[aria-selected]': {
+				backgroundColor: 'var(--accent-muted)',
+				color: 'var(--accent)',
+			},
+			'.cm-completionLabel': { fontFamily: 'var(--font-mono)' },
+			'.cm-completionDetail': { color: 'var(--text-muted)', fontStyle: 'normal', marginLeft: '8px' },
 		});
 
 		const extensions = [
 			basicSetup,
-			languageCompartment.of(languageExtension(language)),
+			languageCompartment.of(languageExtension(language, schema)),
 			theme,
 			syntaxHighlighting(syntaxTheme),
 			EditorView.lineWrapping,
@@ -168,9 +191,12 @@
 		}
 	});
 
+	let schemaKey = $derived(schema ? JSON.stringify(schema) : '');
+
 	$effect(() => {
+		void schemaKey;
 		if (view && language) {
-			setLanguage(language);
+			setLanguage(language, schema);
 		}
 	});
 </script>

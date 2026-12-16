@@ -4,104 +4,54 @@
 	import { api } from '$lib/api/client';
 	import { authStore } from '$lib/stores/auth.store';
 	import { orgStore } from '$lib/stores/org.store';
+	import { clearAuthCookies } from '$lib/auth/cookies';
 	import { get } from 'svelte/store';
-	import { Check, ArrowRight } from '@lucide/svelte';
-	import { Card, Button, FormField, TextField, Checkbox, InlineAlert, Spinner } from '$lib/components/ui';
+	import type { Plan } from '$lib/api/types';
+	import { Anchor, Check, ArrowRight, ArrowLeft, Sun, Moon, LogOut } from '@lucide/svelte';
+	import { Card, Button, FormField, TextField, InlineAlert, Spinner } from '$lib/components/ui';
 
-	// ── Steps ──────────────────────────────────────────────────────────────────
-	let step = $state<1 | 2 | 3>(1);
+	let step = $state<1 | 2>(1);
 
-	// ── Plan selection (step 1) ────────────────────────────────────────────────
-	interface Plan {
-		id: 'free' | 'pro' | 'max';
-		name: string;
-		price: string;
-		desc: string;
-		features: string[];
-		highlight?: boolean;
+	let isDark = $state(
+		typeof document !== 'undefined'
+			? document.documentElement.getAttribute('data-theme') === 'dark'
+			: false
+	);
+	function toggleTheme() {
+		isDark = !isDark;
+		try { localStorage.setItem('shipyard_theme', isDark ? 'dark' : 'light'); } catch { /* */ }
+		document.documentElement.setAttribute('data-theme', isDark ? 'dark' : '');
 	}
 
-	const PLANS: Plan[] = [
-		{
-			id: 'free',
-			name: 'Free',
-			price: '$0 / mo',
-			desc: 'Perfect for side projects and experiments.',
-			features: ['1 organization', '3 projects', 'Community support'],
-		},
-		{
-			id: 'pro',
-			name: 'Pro',
-			price: '$29 / mo',
-			desc: 'For teams shipping production workloads.',
-			features: ['Unlimited projects', 'Custom domains', 'Priority support', 'Advanced monitoring'],
-			highlight: true,
-		},
-		{
-			id: 'max',
-			name: 'Max',
-			price: '$99 / mo',
-			desc: 'Full power for high-traffic applications.',
-			features: ['Everything in Pro', 'SLA guarantee', 'Dedicated support', 'White-glove onboarding'],
-		},
-	];
+	async function logout() {
+		await api.logout();
+		clearAuthCookies();
+		authStore.logout();
+		api.setToken(null);
+		window.location.href = '/login';
+	}
 
-	let selectedPlan = $state<'free' | 'pro' | 'max'>('free');
-
-	// ── Org creation (step 2) ─────────────────────────────────────────────────
-	let orgName    = $state('');
-	let orgSlug    = $state('');
-	let creating   = $state(false);
-	let createErr  = $state('');
-	let createdOrg = $state<{ id: string; slug: string; name: string } | null>(null);
+	// Step 1 — Organization details
+	let orgName = $state('');
+	let orgSlug = $state('');
+	let createErr = $state('');
 
 	$effect(() => {
 		orgSlug = orgName
 			.toLowerCase()
 			.replace(/\s+/g, '-')
-			.replace(/[^a-z0-9-]/g, '');
+			.replace(/[^a-z0-9-]/g, '')
+			.replace(/-+/g, '-')
+			.replace(/^-|-$/g, '');
 	});
 
-	// ── Region / VM selection (step 3) ────────────────────────────────────────
-	interface Provider { id: string; name: string; color: string; }
-	interface Region   { id: string; label: string; provider: string; flag: string; }
-	interface VMSize   { id: string; label: string; vcpu: number; ram: number; price: string; }
+	// Step 2 — Real plans from API
+	let plans = $state<Plan[]>([]);
+	let plansLoading = $state(false);
+	let plansError = $state('');
+	let selectedPlanId = $state<string | null>(null);
+	let creating = $state(false);
 
-	const PROVIDERS: Provider[] = [
-		{ id: 'hetzner',      name: 'Hetzner',         color: '#e53e3e' },
-		{ id: 'digitalocean', name: 'DigitalOcean',    color: '#1a81c2' },
-		{ id: 'aws',          name: 'AWS EC2',          color: '#f59e0b' },
-		{ id: 'vultr',        name: 'Vultr',            color: '#007bfc' },
-	];
-
-	const REGIONS: Region[] = [
-		{ id: 'eu-central',   label: 'EU Central (Frankfurt)',    provider: 'hetzner',      flag: '🇩🇪' },
-		{ id: 'eu-west',      label: 'EU West (Helsinki)',        provider: 'hetzner',      flag: '🇫🇮' },
-		{ id: 'us-east-1',    label: 'US East (New York)',        provider: 'digitalocean', flag: '🇺🇸' },
-		{ id: 'us-west-1',    label: 'US West (San Francisco)',   provider: 'digitalocean', flag: '🇺🇸' },
-		{ id: 'ap-sgp',       label: 'Asia (Singapore)',          provider: 'vultr',        flag: '🇸🇬' },
-		{ id: 'ap-syd',       label: 'Asia Pacific (Sydney)',     provider: 'aws',          flag: '🇦🇺' },
-	];
-
-	const VM_SIZES: VMSize[] = [
-		{ id: 'cx11',   label: 'Starter',    vcpu: 1, ram: 2,   price: '$4 / mo' },
-		{ id: 'cx21',   label: 'Basic',      vcpu: 2, ram: 4,   price: '$8 / mo' },
-		{ id: 'cx31',   label: 'Standard',   vcpu: 2, ram: 8,   price: '$16 / mo' },
-		{ id: 'cx41',   label: 'Performance', vcpu: 4, ram: 16, price: '$32 / mo' },
-	];
-
-	let selectedProvider = $state('hetzner');
-	let selectedRegion   = $state('eu-central');
-	let selectedVM       = $state('cx21');
-	let skipVM           = $state(false);
-
-	let filteredRegions = $derived(REGIONS.filter(r => r.provider === selectedProvider));
-	$effect(() => {
-		const first = filteredRegions[0];
-		if (first) selectedRegion = first.id;
-	});
-
-	// ── Navigation ────────────────────────────────────────────────────────────
 	onMount(async () => {
 		const auth = get(authStore);
 		if (!auth.token) { goto('/login'); return; }
@@ -110,108 +60,110 @@
 			const first = res.data[0];
 			orgStore.setOrganizations(res.data);
 			orgStore.setActiveOrg(first);
-			goto(`/orgs/${first.slug}/projects`);
+			goto(`/orgs/${first.slug}`);
 		}
 	});
 
-	async function submitOrg(e: SubmitEvent) {
+	async function goToStep2(e: SubmitEvent) {
 		e.preventDefault();
+		if (!orgName.trim() || !orgSlug.trim()) return;
 		createErr = '';
-		creating  = true;
+		plansError = '';
+		plansLoading = true;
+		step = 2;
+		const res = await api.getPlans();
+		if (res.data) {
+			plans = res.data;
+			const free = plans.find((p) => p.price_monthly === 0);
+			selectedPlanId = free?.id ?? plans[0]?.id ?? null;
+		} else {
+			plansError = res.error?.message ?? 'Failed to load plans.';
+		}
+		plansLoading = false;
+	}
+
+	async function submitOnboarding() {
+		if (!orgName.trim() || !orgSlug.trim()) return;
+		createErr = '';
+		creating = true;
 		try {
-			const res = await api.createOrg(orgName, orgSlug);
-			if (res.error || !res.data) { createErr = res.error?.message ?? 'Failed to create organization.'; return; }
-			createdOrg = { id: res.data.id, slug: res.data.slug, name: res.data.name };
-			orgStore.setOrganizations([res.data]);
-			orgStore.setActiveOrg(res.data);
-			step = 3;
+			const res = await api.createOrg(orgName.trim(), orgSlug.trim(), selectedPlanId ?? undefined);
+			if (res.error || !res.data) {
+				createErr = res.error?.message ?? 'Failed to create organization.';
+				step = 1;
+				return;
+			}
+			const created = res.data;
+			orgStore.setOrganizations([created]);
+			orgStore.setActiveOrg(created);
+
+			const selectedPlan = plans.find((p) => p.id === selectedPlanId);
+			if (selectedPlan && selectedPlan.price_monthly > 0) {
+				goto(`/orgs/${created.slug}/billing`);
+			} else {
+				goto(`/orgs/${created.slug}`);
+			}
 		} finally {
 			creating = false;
 		}
 	}
 
-	function finish() {
-		if (!createdOrg) { goto('/orgs'); return; }
-		goto(`/orgs/${createdOrg.slug}/projects`);
+	function formatLimit(val: number): string {
+		return val === -1 ? 'Unlimited' : String(val);
 	}
 
-	let providerColor = $derived(PROVIDERS.find(p => p.id === selectedProvider)?.color ?? '#6b7280');
+	function fmtMem(mb: number): string {
+		if (mb < 1024) return `${mb} MB`;
+		const gb = mb / 1024;
+		return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`;
+	}
 </script>
 
-<div class="root">
-	<!-- Stepper -->
-	<div class="stepper">
-		<div class="stepper-inner">
-			{#each [{ n:1, label:'Plan' }, { n:2, label:'Organization' }, { n:3, label:'Setup' }] as s}
-				<div class="step" class:done={step > s.n} class:active={step === s.n}>
-					<div class="step-dot">
-						{#if step > s.n}
-							<Check size={12} strokeWidth={3} />
-						{:else}
-							{s.n}
-						{/if}
-					</div>
-					<span class="step-label">{s.label}</span>
-				</div>
-				{#if s.n < 3}
-					<div class="step-line" class:done={step > s.n}></div>
-				{/if}
-			{/each}
+<div class="onb-root">
+	<header class="onb-topbar">
+		<div class="onb-brand">
+			<span class="onb-logo"><Anchor size={18} strokeWidth={2.4} /></span>
+			<span class="onb-brand-name">Shipyard</span>
 		</div>
+		<div class="onb-topbar-actions">
+			<Button variant="tonal" size="icon" aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onclick={toggleTheme}>
+				{#if isDark}<Sun size={16} />{:else}<Moon size={16} />{/if}
+			</Button>
+			<Button variant="ghost" size="sm" onclick={logout}>
+				<LogOut size={14} /> Sign out
+			</Button>
+		</div>
+	</header>
+
+	<div class="onb-header">
+		<span class="onb-eyebrow">Welcome aboard</span>
+		<h1 class="onb-title">Create your first workspace</h1>
+		<p class="onb-sub">Set up an organization to group your projects, services, team members, and registries.</p>
 	</div>
 
-	<!-- Step 1: Plan -->
+	<div class="stepper">
+		{#each [{ n: 1, label: 'Organization' }, { n: 2, label: 'Select Plan' }] as s}
+			<div class="step" class:done={step > s.n} class:active={step === s.n}>
+				<div class="step-dot">
+					{#if step > s.n}
+						<Check size={13} strokeWidth={3} />
+					{:else}
+						{s.n}
+					{/if}
+				</div>
+				<span class="step-label">{s.label}</span>
+			</div>
+			{#if s.n < 2}
+				<div class="step-line" class:done={step > s.n}></div>
+			{/if}
+		{/each}
+	</div>
+
 	{#if step === 1}
 		<div class="panel">
-			<Card padding="clamp(18px, 5vw, 32px)">
-				<h2 class="panel-title">Choose your plan</h2>
-				<p class="panel-sub">You can upgrade or downgrade at any time.</p>
-
-				<div class="plans">
-					{#each PLANS as plan}
-						<button
-							class="plan-card"
-							class:selected={selectedPlan === plan.id}
-							class:highlight={plan.highlight}
-							onclick={() => selectedPlan = plan.id}
-						>
-							{#if plan.highlight}
-								<span class="plan-badge">Most popular</span>
-							{/if}
-							<div class="plan-name">{plan.name}</div>
-							<div class="plan-price">{plan.price}</div>
-							<div class="plan-desc">{plan.desc}</div>
-							<ul class="plan-features">
-								{#each plan.features as f}
-									<li>
-										<span class="check-icon"><Check size={12} strokeWidth={3} /></span>
-										{f}
-									</li>
-								{/each}
-							</ul>
-							{#if selectedPlan === plan.id}
-								<div class="plan-selected-indicator">Selected</div>
-							{/if}
-						</button>
-					{/each}
-				</div>
-
-				<div class="actions">
-					<Button onclick={() => step = 2}>
-						Continue with {PLANS.find(p => p.id === selectedPlan)?.name}
-						<ArrowRight size={14} />
-					</Button>
-				</div>
-			</Card>
-		</div>
-	{/if}
-
-	<!-- Step 2: Create org -->
-	{#if step === 2}
-		<div class="panel">
-			<Card padding="clamp(18px, 5vw, 32px)">
+			<Card padding="clamp(22px, 5vw, 34px)">
 				<h2 class="panel-title">Name your organization</h2>
-				<p class="panel-sub">This is your workspace where you'll manage projects and deployments.</p>
+				<p class="panel-sub">This workspace holds your projects, environments, and team permissions.</p>
 
 				{#if createErr}
 					<div role="alert" class="err-wrap">
@@ -219,12 +171,12 @@
 					</div>
 				{/if}
 
-				<form onsubmit={submitOrg} class="form">
+				<form onsubmit={goToStep2} class="form">
 					<FormField label="Organization name" for="org-name">
 						<TextField
 							id="org-name"
 							type="text"
-							placeholder="Acme Inc"
+							placeholder="Acme Cloud"
 							bind:value={orgName}
 							required
 							maxlength={80}
@@ -233,11 +185,11 @@
 
 					<FormField label="URL slug" for="org-slug" hint="Lowercase letters, numbers, and hyphens only.">
 						<div class="slug-wrap">
-							<span class="slug-prefix">shipyard.app/orgs/</span>
+							<span class="slug-prefix">/orgs/</span>
 							<TextField
 								id="org-slug"
 								type="text"
-								placeholder="acme-inc"
+								placeholder="acme-cloud"
 								bind:value={orgSlug}
 								required
 								pattern="[a-z0-9-]+"
@@ -246,96 +198,70 @@
 						</div>
 					</FormField>
 
-					<div class="actions">
-						<Button variant="secondary" onclick={() => step = 1}>Back</Button>
-						<Button type="submit" disabled={creating || !orgName.trim() || !orgSlug.trim()}>
-							{#if creating}
-								<Spinner size={14} tone="current" /> Creating…
-							{:else}
-								Create organization
-							{/if}
+					<div class="actions actions--end">
+						<Button type="submit" size="md" disabled={!orgName.trim() || !orgSlug.trim()}>
+							Next: Choose Plan <ArrowRight size={15} />
 						</Button>
 					</div>
 				</form>
 			</Card>
 		</div>
-	{/if}
+	{:else}
+		<div class="panel panel--wide">
+			<Card padding="clamp(22px, 5vw, 34px)">
+				<h2 class="panel-title">Choose your plan</h2>
+				<p class="panel-sub">Select a resource tier for <strong>{orgName}</strong>. You can upgrade or manage billing anytime.</p>
 
-	<!-- Step 3: Region / VM -->
-	{#if step === 3}
-		<div class="panel">
-			<Card padding="clamp(18px, 5vw, 32px)">
-				<h2 class="panel-title">Select your region</h2>
-				<p class="panel-sub">Choose where you want to run your workloads. You can add more regions later.</p>
+				{#if plansError}
+					<div class="err-wrap"><InlineAlert tone="error">{plansError}</InlineAlert></div>
+				{/if}
 
-				<div class="setup-grid">
-					<!-- Provider -->
-					<div class="setup-section">
-						<div class="setup-label">Cloud provider</div>
-						<div class="provider-row">
-							{#each PROVIDERS as pv}
-								<button
-									class="pv-btn"
-									class:active={selectedProvider === pv.id}
-									onclick={() => selectedProvider = pv.id}
-									style:--pv-color={pv.color}
-								>
-									{pv.name}
-								</button>
-							{/each}
-						</div>
+				{#if plansLoading}
+					<div class="plans-loading"><Spinner size={18} /> Loading available plans…</div>
+				{:else}
+					<div class="plans-grid">
+						{#each plans as plan (plan.id)}
+							<button
+								type="button"
+								class="plan-card"
+								class:selected={selectedPlanId === plan.id}
+								onclick={() => (selectedPlanId = plan.id)}
+							>
+								<div class="plan-top">
+									<span class="plan-name">{plan.name}</span>
+									<span class="plan-price">
+										{#if plan.price_monthly === 0}
+											Free
+										{:else}
+											${plan.price_monthly}<span class="plan-period">/mo</span>
+										{/if}
+									</span>
+								</div>
+								<ul class="plan-features">
+									<li><Check size={13} /> {plan.cpu_cores} CPU · {fmtMem(plan.memory_mb)} RAM</li>
+									<li><Check size={13} /> {formatLimit(plan.max_projects)} projects</li>
+									<li><Check size={13} /> {formatLimit(plan.max_members)} members</li>
+									<li><Check size={13} /> {formatLimit(plan.max_replicas)} replicas</li>
+									<li><Check size={13} /> {formatLimit(plan.max_git_providers)} git providers</li>
+								</ul>
+								{#if selectedPlanId === plan.id}
+									<div class="plan-check"><Check size={12} strokeWidth={3} /></div>
+								{/if}
+							</button>
+						{/each}
 					</div>
-
-					<!-- Region -->
-					<div class="setup-section">
-						<div class="setup-label">Region</div>
-						<div class="region-list">
-							{#each filteredRegions as r}
-								<button
-									class="region-item"
-									class:active={selectedRegion === r.id}
-									onclick={() => selectedRegion = r.id}
-								>
-									<span class="flag">{r.flag}</span>
-									{r.label}
-									{#if selectedRegion === r.id}
-										<span class="region-check"><Check size={12} strokeWidth={3} /></span>
-									{/if}
-								</button>
-							{/each}
-						</div>
-					</div>
-
-					<!-- VM size -->
-					<div class="setup-section">
-						<div class="setup-label">VM size</div>
-						<div class="vm-list">
-							{#each VM_SIZES as vm}
-								<button
-									class="vm-item"
-									class:active={selectedVM === vm.id}
-									onclick={() => selectedVM = vm.id}
-								>
-									<div class="vm-info">
-										<span class="vm-name">{vm.label}</span>
-										<span class="vm-spec">{vm.vcpu} vCPU · {vm.ram} GB RAM</span>
-									</div>
-									<span class="vm-price">{vm.price}</span>
-								</button>
-							{/each}
-						</div>
-					</div>
-				</div>
-
-				<div class="skip-row">
-					<Checkbox bind:checked={skipVM} label="Skip for now — I'll set up compute nodes later" />
-				</div>
+				{/if}
 
 				<div class="actions">
-					<Button variant="secondary" onclick={() => step = 2}>Back</Button>
-					<Button onclick={finish}>
-						{skipVM ? 'Go to dashboard' : 'Finish setup'}
-						<ArrowRight size={14} />
+					<Button variant="ghost" onclick={() => (step = 1)} disabled={creating}>
+						<ArrowLeft size={14} /> Back
+					</Button>
+					<Button onclick={submitOnboarding} disabled={creating || plansLoading || (!selectedPlanId && plans.length > 0)}>
+						{#if creating}
+							<Spinner size={14} tone="current" /> Creating workspace…
+						{:else}
+							Create Organization <ArrowRight size={15} />
+						{/if}
 					</Button>
 				</div>
 			</Card>
@@ -344,154 +270,135 @@
 </div>
 
 <style>
-	:global(body) { margin: 0; }
-
-	.root {
+	.onb-root {
 		min-height: 100vh;
-		background: var(--bg-base);
+		background:
+			radial-gradient(circle at 12% 8%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 45%),
+			radial-gradient(circle at 90% 90%, color-mix(in srgb, var(--md-sys-color-tertiary) 9%, transparent), transparent 45%),
+			var(--bg-base);
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		padding: 48px 20px 80px;
-		font-family: var(--font-sans);
-		-webkit-font-smoothing: antialiased;
+		padding: 20px 24px 72px;
 	}
+	.onb-topbar {
+		width: 100%;
+		max-width: 960px;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		margin-bottom: 24px;
+	}
+	.onb-brand { display: flex; align-items: center; gap: 10px; }
+	.onb-logo {
+		width: 36px; height: 36px; border-radius: var(--radius-md);
+		background: var(--accent); color: var(--accent-fg);
+		display: inline-flex; align-items: center; justify-content: center;
+	}
+	.onb-brand-name { font-size: 16px; font-weight: 700; color: var(--text-primary); }
+	.onb-topbar-actions { display: flex; align-items: center; gap: 8px; }
 
-	/* ── Stepper ── */
-	.stepper { width: 100%; max-width: 480px; margin-bottom: 36px; }
-	.stepper-inner { display: flex; align-items: center; gap: 0; }
+	.onb-header {
+		text-align: center;
+		display: flex;
+		flex-direction: column;
+		align-items: center;
+		gap: 8px;
+		margin-bottom: 24px;
+	}
+	.onb-eyebrow {
+		padding: 4px 12px;
+		border-radius: var(--radius-sm);
+		background: var(--md-sys-color-primary-container);
+		color: var(--md-sys-color-on-primary-container);
+		font-size: 11px;
+		font-weight: 700;
+	}
+	.onb-title { font-size: 28px; font-weight: 700; letter-spacing: -0.025em; color: var(--text-primary); margin: 0; }
+	.onb-sub { font-size: 14px; color: var(--text-muted); max-width: 48ch; line-height: 1.5; margin: 0; }
+
+	.stepper {
+		display: flex;
+		align-items: center;
+		width: 100%;
+		max-width: 340px;
+		margin-bottom: 26px;
+	}
 	.step { display: flex; flex-direction: column; align-items: center; gap: 6px; }
 	.step-dot {
-		width: 28px; height: 28px; border-radius: 50%;
+		width: 32px; height: 32px; border-radius: var(--radius-md);
 		display: flex; align-items: center; justify-content: center;
-		font-size: 12px; font-weight: 700;
-		background: var(--bg-hover); color: var(--text-muted);
-		transition: background var(--transition-normal), color var(--transition-normal);
+		font-size: 13px; font-weight: 700;
+		background: var(--md-sys-color-surface-container);
+		border: 1.5px solid var(--border);
+		color: var(--text-muted);
 		flex-shrink: 0;
 	}
-	.step.active .step-dot { background: var(--accent); color: var(--accent-fg); }
-	.step.done .step-dot { background: var(--accent-green); color: #fff; }
-	.step-label { font-size: 11px; font-weight: 600; color: var(--text-dim); white-space: nowrap; }
-	.step.active .step-label { color: var(--accent); }
+	.step.active .step-dot { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); box-shadow: 0 0 0 4px var(--accent-muted); }
+	.step.done .step-dot { background: var(--accent-green); border-color: var(--accent-green); color: #fff; }
+	.step-label { font-size: 11.5px; font-weight: 600; color: var(--text-dim); white-space: nowrap; }
+	.step.active .step-label { color: var(--text-primary); }
 	.step.done .step-label { color: var(--accent-green); }
-	.step-line {
-		flex: 1; height: 2px; background: var(--border);
-		margin: 0 6px 18px;
-		transition: background var(--transition-normal);
-	}
+	.step-line { flex: 1; height: 2px; background: var(--border); margin: 0 10px 20px; }
 	.step-line.done { background: var(--accent-green); }
 
-	/* ── Panel ── */
-	.panel { width: 100%; max-width: 680px; }
-	.panel-title { font-size: 20px; font-weight: 700; color: var(--text-primary); margin: 0 0 6px; letter-spacing: -0.02em; }
-	.panel-sub { font-size: 13.5px; color: var(--text-muted); margin: 0 0 28px; }
+	.panel { width: 100%; max-width: 540px; transition: max-width var(--spring-spatial); }
+	.panel--wide { max-width: 820px; }
+	.panel-title { font-size: 20px; font-weight: 700; color: var(--text-primary); margin: 0 0 6px; }
+	.panel-sub { font-size: 13.5px; color: var(--text-muted); margin: 0 0 24px; line-height: 1.5; }
 
-	/* ── Plans ── */
-	.plans { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 28px; }
-	.plan-card {
-		position: relative;
-		display: flex; flex-direction: column;
-		background: var(--bg-elevated); border: 2px solid var(--border);
-		border-radius: var(--radius-lg); padding: 18px 16px;
-		cursor: pointer; text-align: left;
-		transition: border-color var(--transition-fast), background var(--transition-fast);
-		font-family: inherit;
-	}
-	.plan-card:hover { border-color: var(--border-hover); background: var(--bg-hover); }
-	.plan-card.selected { border-color: var(--accent); background: var(--accent-muted); }
-	.plan-card.highlight:not(.selected) { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); }
-	.plan-badge {
-		position: absolute; top: -1px; left: 50%; transform: translateX(-50%);
-		font-size: 10px; font-weight: 700; color: var(--accent-fg);
-		background: var(--accent); border-radius: 0 0 6px 6px;
-		padding: 2px 10px; white-space: nowrap;
-	}
-	.plan-name { font-size: 15px; font-weight: 700; color: var(--text-primary); margin-bottom: 2px; }
-	.plan-price { font-size: 18px; font-weight: 700; color: var(--accent); margin-bottom: 6px; }
-	.plan-desc { font-size: 12px; color: var(--text-muted); margin-bottom: 12px; line-height: 1.4; }
-	.plan-features { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 5px; flex: 1; }
-	.plan-features li { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; color: var(--text-secondary); }
-	.check-icon { display: flex; flex-shrink: 0; margin-top: 1px; color: var(--accent-green); }
-	.plan-selected-indicator {
-		margin-top: 12px; padding: 5px 0;
-		border-top: 1px solid var(--border);
-		font-size: 11px; font-weight: 700; color: var(--accent); text-align: center;
-	}
-
-	/* ── Form ── */
 	.form { display: flex; flex-direction: column; gap: 18px; }
-	.err-wrap { margin-bottom: 14px; }
+	.err-wrap { margin-bottom: 16px; }
 
 	.slug-wrap {
 		display: flex; align-items: center;
-		border: 1px solid var(--border); border-radius: var(--radius-sm);
-		background: var(--bg-elevated);
+		border: 1.5px solid var(--border); border-radius: var(--radius-sm);
+		background: var(--bg-surface);
 		overflow: hidden;
 		transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
 	}
 	.slug-prefix {
-		padding: 0 10px 0 12px; background: var(--bg-hover); color: var(--text-dim);
-		font-size: 12px; white-space: nowrap; line-height: 34px;
+		padding: 0 12px;
+		background: var(--md-sys-color-surface-container-low);
+		color: var(--text-muted);
+		font-family: var(--font-mono);
+		font-size: 12.5px;
+		white-space: nowrap;
+		line-height: 40px;
 		border-right: 1px solid var(--border);
 	}
 	.slug-wrap :global(.ui-textfield) { border: none; border-radius: 0; box-shadow: none; flex: 1; min-width: 0; }
 	.slug-wrap:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-muted); }
 
-	/* ── Setup grid ── */
-	.setup-grid { display: flex; flex-direction: column; gap: 20px; margin-bottom: 16px; }
-	.setup-section { display: flex; flex-direction: column; gap: 8px; }
-	.setup-label { font-size: 11.5px; font-weight: 700; color: var(--text-muted); }
-
-	.provider-row { display: flex; gap: 8px; flex-wrap: wrap; }
-	.pv-btn {
-		padding: 6px 14px; border-radius: var(--radius-md);
-		border: 1.5px solid var(--border); background: var(--bg-elevated);
-		font-size: 12.5px; font-weight: 600; cursor: pointer; font-family: inherit;
-		color: var(--text-muted); transition: all var(--transition-fast);
+	.plans-loading { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 36px; color: var(--text-muted); font-size: 13.5px; }
+	.plans-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; margin-bottom: 24px; }
+	.plan-card {
+		position: relative; text-align: left; font-family: inherit;
+		padding: 20px; border: 2px solid var(--border); border-radius: var(--radius-lg);
+		cursor: pointer;
+		background: var(--md-sys-color-surface-container-low);
+		transition: border-color var(--transition-fast), background var(--transition-fast), transform var(--spring-fast);
 	}
-	.pv-btn:hover { border-color: var(--pv-color, var(--accent)); color: var(--pv-color, var(--accent)); background: var(--bg-hover); }
-	.pv-btn.active {
-		border-color: var(--pv-color, var(--accent)); color: var(--pv-color, var(--accent));
-		background: color-mix(in srgb, var(--pv-color, var(--accent)) 12%, transparent);
+	.plan-card:hover { border-color: var(--border-hover); transform: translateY(-2px); }
+	.plan-card.selected {
+		border-color: var(--accent);
+		background: color-mix(in srgb, var(--md-sys-color-primary-container) 55%, var(--bg-surface));
+		box-shadow: 0 0 0 3px var(--accent-muted);
+	}
+	.plan-top { display: flex; flex-direction: column; gap: 4px; margin-bottom: 14px; }
+	.plan-name { font-size: 15px; font-weight: 700; color: var(--text-primary); text-transform: capitalize; }
+	.plan-price { font-size: 22px; font-weight: 700; color: var(--accent); }
+	.plan-period { font-size: 12px; font-weight: 500; color: var(--text-muted); }
+	.plan-features { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; }
+	.plan-features li { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--text-secondary); }
+	.plan-features li :global(svg) { color: var(--accent-green); flex-shrink: 0; }
+	.plan-check {
+		position: absolute; top: 14px; right: 14px; width: 22px; height: 22px;
+		border-radius: var(--radius-full);
+		background: var(--accent); color: var(--accent-fg);
+		display: flex; align-items: center; justify-content: center;
 	}
 
-	.region-list { display: flex; flex-direction: column; gap: 4px; }
-	.region-item {
-		display: flex; align-items: center; gap: 9px;
-		padding: 9px 12px; border-radius: var(--radius-md);
-		border: 1.5px solid var(--border); background: var(--bg-elevated);
-		font-size: 13px; color: var(--text-secondary); cursor: pointer; font-family: inherit;
-		text-align: left; transition: all var(--transition-fast);
-	}
-	.region-item:hover { border-color: var(--border-hover); background: var(--bg-hover); }
-	.region-item.active { border-color: var(--accent); background: var(--accent-muted); color: var(--text-primary); }
-	.flag { font-size: 16px; line-height: 1; }
-	.region-check { display: flex; margin-left: auto; color: var(--accent); }
-
-	.vm-list { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
-	.vm-item {
-		display: flex; align-items: center; justify-content: space-between;
-		padding: 10px 12px; border-radius: var(--radius-md);
-		border: 1.5px solid var(--border); background: var(--bg-elevated);
-		cursor: pointer; font-family: inherit; text-align: left;
-		transition: all var(--transition-fast);
-	}
-	.vm-item:hover { border-color: var(--border-hover); background: var(--bg-hover); }
-	.vm-item.active { border-color: var(--accent); background: var(--accent-muted); }
-	.vm-info { display: flex; flex-direction: column; gap: 2px; }
-	.vm-name { font-size: 13px; font-weight: 600; color: var(--text-primary); }
-	.vm-spec { font-size: 11px; color: var(--text-dim); }
-	.vm-price { font-size: 12.5px; font-weight: 700; color: var(--accent); }
-
-	.skip-row { margin-bottom: 24px; }
-
-	/* ── Actions ── */
-	.actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 4px; }
-
-	/* ── Responsive ── */
-	@media (max-width: 600px) {
-		.plans { grid-template-columns: 1fr; }
-		.vm-list { grid-template-columns: 1fr; }
-		.panel-title { font-size: 18px; }
-	}
+	.actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; }
+	.actions--end { justify-content: flex-end; }
 </style>

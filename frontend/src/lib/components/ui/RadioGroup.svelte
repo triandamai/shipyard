@@ -24,13 +24,14 @@
 </div>
 
 <style>
-	.ui-radio-group { display: flex; flex-direction: column; gap: 8px; }
+	.ui-radio-group { display: flex; flex-direction: column; gap: 10px; }
 	.ui-radio {
 		display: inline-flex;
 		align-items: center;
-		gap: 8px;
+		gap: 10px;
 		cursor: pointer;
-		font-size: 13px;
+		font-size: 13.5px;
+		user-select: none;
 	}
 	.ui-radio input {
 		position: absolute;
@@ -39,17 +40,19 @@
 		height: 0;
 	}
 	.ui-radio-dot {
-		width: 16px;
-		height: 16px;
+		width: 18px;
+		height: 18px;
 		border-radius: 50%;
-		border: 1.5px solid var(--border);
-		background: var(--bg-elevated);
+		border: 2px solid var(--border-control);
+		background: var(--bg-surface);
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
 		flex-shrink: 0;
-		transition: border-color var(--transition-fast);
+		transition: border-color var(--transition-fast), border-width var(--spring-fast), box-shadow var(--transition-fast);
 	}
-	.ui-radio input:checked + .ui-radio-dot { border-color: var(--accent); border-width: 5px; }
+	.ui-radio:hover .ui-radio-dot { box-shadow: 0 0 0 6px var(--accent-muted); }
+	.ui-radio input:focus-visible + .ui-radio-dot { outline: 2px solid var(--accent); outline-offset: 2px; }
+	.ui-radio input:checked + .ui-radio-dot { border-color: var(--accent); border-width: 6px; }
 	.ui-radio-label { color: var(--text-secondary); }
 </style>

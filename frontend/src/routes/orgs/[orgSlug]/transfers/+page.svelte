@@ -5,7 +5,7 @@
 	import { orgStore } from '$lib/stores/org.store';
 	import { toastStore } from '$lib/stores/toast.store';
 	import {
-		PageHeader, Card, Button, Badge, InlineAlert, Spinner, EmptyState, ConfirmDialog
+		PageHeader, Card, Button, Badge, InlineAlert, Spinner, ConfirmDialog, SegmentedButtons
 	} from '$lib/components/ui';
 	import {
 		ArrowLeftRight, Download, Upload, FolderSync, RefreshCw, CheckCircle2,
@@ -429,32 +429,17 @@
 					<span class="section-desc">Completed, rejected, and cancelled service and project transfers.</span>
 				</div>
 
-				<div class="filter-tabs">
-					<button
-						type="button"
-						class="filter-tab"
-						class:active={historyFilter === 'all'}
-						onclick={() => (historyFilter = 'all')}
-					>
-						All ({allHistory.length})
-					</button>
-					<button
-						type="button"
-						class="filter-tab"
-						class:active={historyFilter === 'services'}
-						onclick={() => (historyFilter = 'services')}
-					>
-						Services ({serviceHistory.length})
-					</button>
-					<button
-						type="button"
-						class="filter-tab"
-						class:active={historyFilter === 'projects'}
-						onclick={() => (historyFilter = 'projects')}
-					>
-						Projects ({projectHistory.length})
-					</button>
-				</div>
+				<SegmentedButtons
+					size="sm"
+					ariaLabel="Filter transfer history"
+					value={historyFilter}
+					onChange={(id) => (historyFilter = id as 'all' | 'services' | 'projects')}
+					options={[
+						{ id: 'all', label: 'All', badge: allHistory.length },
+						{ id: 'services', label: 'Services', badge: serviceHistory.length },
+						{ id: 'projects', label: 'Projects', badge: projectHistory.length }
+					]}
+				/>
 			</div>
 
 			{#if filteredHistory.length === 0}
@@ -549,7 +534,7 @@
 	}
 
 	.transfers-page {
-		max-width: 860px;
+		max-width: 960px;
 		margin: 0 auto;
 		padding: 32px;
 		display: flex;
@@ -634,40 +619,6 @@
 		color: var(--text-muted);
 	}
 
-	.filter-tabs {
-		display: inline-flex;
-		align-items: center;
-		gap: 4px;
-		background: var(--bg-base);
-		padding: 3px;
-		border-radius: var(--radius-sm);
-		border: 1px solid var(--border);
-	}
-
-	.filter-tab {
-		background: transparent;
-		border: none;
-		border-radius: calc(var(--radius-sm) - 2px);
-		padding: 4px 10px;
-		font-size: 12px;
-		font-weight: 500;
-		color: var(--text-muted);
-		cursor: pointer;
-		transition: all var(--transition-fast);
-		font-family: inherit;
-	}
-
-	.filter-tab:hover {
-		color: var(--text-primary);
-	}
-
-	.filter-tab.active {
-		background: var(--bg-surface);
-		color: var(--text-primary);
-		font-weight: 600;
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-	}
-
 	.empty-state-wrap {
 		padding: 24px;
 		text-align: center;
@@ -691,10 +642,10 @@
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		padding: 14px 16px;
-		background: var(--bg-surface);
+		padding: 16px 18px;
+		background: var(--md-sys-color-surface-container-low);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
+		border-radius: var(--radius-lg);
 		gap: 16px;
 		transition: border-color var(--transition-fast);
 	}
@@ -787,14 +738,6 @@
 		.section-header-row {
 			flex-direction: column;
 			gap: 12px;
-		}
-		.filter-tabs {
-			width: 100%;
-			justify-content: space-between;
-		}
-		.filter-tab {
-			flex: 1;
-			text-align: center;
 		}
 		.transfer-card {
 			flex-direction: column;

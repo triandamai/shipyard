@@ -48,7 +48,7 @@
 		tabindex="-1"
 		bind:this={sheetEl}
 		onkeydown={onKeydown}
-		transition:fly={{ y: 320, duration: 220 }}
+		transition:fly={{ y: 320, duration: 240 }}
 	>
 		<div class="ui-sheet-handle" aria-hidden="true"></div>
 		<div class="ui-sheet-header">
@@ -75,7 +75,8 @@
 	.ui-sheet-scrim {
 		position: fixed;
 		inset: 0;
-		background: rgba(0, 0, 0, 0.45);
+		background: rgba(13, 17, 24, 0.48);
+		backdrop-filter: blur(3px);
 		z-index: 500;
 	}
 	.ui-sheet {
@@ -91,7 +92,7 @@
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
 		border-bottom: none;
-		border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+		border-radius: var(--radius-xl) var(--radius-xl) 0 0;
 		box-shadow: var(--shadow-lg);
 		z-index: 501;
 		outline: none;
@@ -99,9 +100,9 @@
 	.ui-sheet-handle {
 		width: 36px;
 		height: 4px;
-		border-radius: 2px;
+		border-radius: var(--radius-full);
 		background: var(--border-hover);
-		margin: 8px auto 2px;
+		margin: 10px auto 4px;
 		flex-shrink: 0;
 	}
 	.ui-sheet-header {
@@ -109,21 +110,21 @@
 		align-items: flex-start;
 		justify-content: space-between;
 		gap: 12px;
-		padding: 8px 20px 12px;
+		padding: 8px 24px 14px;
 		border-bottom: 1px solid var(--border);
 		flex-shrink: 0;
 	}
-	.ui-sheet-titles { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-	.ui-sheet-title { font-size: 14px; font-weight: 700; color: var(--text-primary); }
-	.ui-sheet-subtitle { font-size: 11.5px; color: var(--text-muted); }
+	.ui-sheet-titles { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+	.ui-sheet-title { font-size: 16px; font-weight: 700; color: var(--text-primary); }
+	.ui-sheet-subtitle { font-size: 12.5px; color: var(--text-muted); }
 	.ui-sheet-close {
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		width: 28px;
-		height: 28px;
+		width: 32px;
+		height: 32px;
 		border: none;
-		border-radius: var(--radius-md);
+		border-radius: var(--radius-sm);
 		background: none;
 		color: var(--text-muted);
 		cursor: pointer;
@@ -132,7 +133,7 @@
 	}
 	.ui-sheet-close:hover { background: var(--bg-hover); color: var(--text-primary); }
 	.ui-sheet-body {
-		padding: 16px 20px;
+		padding: 18px 24px;
 		display: flex;
 		flex-direction: column;
 		gap: 14px;
@@ -143,9 +144,10 @@
 		display: flex;
 		justify-content: flex-end;
 		align-items: center;
-		gap: 8px;
-		padding: 12px 20px;
+		gap: 10px;
+		padding: 14px 24px;
 		border-top: 1px solid var(--border);
+		background: var(--md-sys-color-surface-container-low);
 		flex-shrink: 0;
 	}
 </style>

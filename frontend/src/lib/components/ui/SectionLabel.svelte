@@ -12,9 +12,13 @@
 
 <style>
 	.ui-section-label {
-		font-size: 11px;
+		font-size: 12px;
 		font-weight: 700;
-		color: var(--text-muted);
+		letter-spacing: 0.02em;
+		color: var(--text-secondary);
 		margin-bottom: 12px;
+		display: flex;
+		align-items: center;
+		gap: 6px;
 	}
 </style>

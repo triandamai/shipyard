@@ -121,6 +121,6 @@
 		flex-direction: column;
 	}
 	@media (max-width: 639px) {
-		.main-content { padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px)); }
+		.main-content { padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px)); }
 	}
 </style>

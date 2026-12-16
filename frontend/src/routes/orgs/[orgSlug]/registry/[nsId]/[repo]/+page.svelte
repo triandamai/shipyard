@@ -214,7 +214,7 @@
 />
 
 <style>
-	.browser { padding: 20px 32px 40px; display: flex; flex-direction: column; gap: 16px; max-width: 1000px; }
+	.browser { padding: 20px 32px 40px; display: flex; flex-direction: column; gap: 16px; width: 100%; box-sizing: border-box; }
 	.topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 	.topbar-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 	.breadcrumb { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }

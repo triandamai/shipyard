@@ -9,6 +9,8 @@
 	import { Tabs, Button, Spinner, EmptyState, Badge, InlineAlert } from '$lib/components/ui';
 	import type { SandboxFileEntry, SandboxInstance } from '$lib/api/types';
 
+	let orgSlug = $derived(page.params.orgSlug ?? '');
+	let projectSlug = $derived(page.params.projectSlug ?? '');
 	let serviceId = $derived(page.params.serviceId ?? '');
 
 	let instance = $state<SandboxInstance | null>(null);
@@ -348,20 +350,26 @@
 		</div>
 	{:else}
 		<div class="panel-tabs">
-			{#if activeTab === 'editor'}
-				<div class="mobile-tree-btn">
-					<Button
-						variant={mobileSidebarOpen ? 'secondary' : 'ghost'}
-						size="sm"
-						aria-label={mobileSidebarOpen ? 'Hide files sidebar' : 'Show files sidebar'}
-						onclick={() => (mobileSidebarOpen = !mobileSidebarOpen)}
-					>
-						{#if mobileSidebarOpen}<PanelLeftClose size={14} />{:else}<PanelLeftOpen size={14} />{/if}
-						Files
-					</Button>
-				</div>
-			{/if}
+			<div class="panel-tabs-left">
+				<Button variant="ghost" size="sm" href="/orgs/{orgSlug}/projects/{projectSlug}" title="Back to project canvas">
+					<ArrowLeft size={14} /> Canvas
+				</Button>
+				{#if activeTab === 'editor'}
+					<div class="mobile-tree-btn">
+						<Button
+							variant={mobileSidebarOpen ? 'secondary' : 'ghost'}
+							size="sm"
+							aria-label={mobileSidebarOpen ? 'Hide files sidebar' : 'Show files sidebar'}
+							onclick={() => (mobileSidebarOpen = !mobileSidebarOpen)}
+						>
+							{#if mobileSidebarOpen}<PanelLeftClose size={14} />{:else}<PanelLeftOpen size={14} />{/if}
+							Files
+						</Button>
+					</div>
+				{/if}
+			</div>
 			<Tabs
+				variant="pill"
 				ariaLabel="Editor panels"
 				tabs={[
 					{ id: 'editor', label: 'Editor', icon: Code2 },
@@ -369,6 +377,11 @@
 				]}
 				bind:value={activeTab}
 			/>
+			<div class="panel-tabs-right">
+				{#if instance?.status}
+					<Badge tone={instance.status === 'running' ? 'green' : 'neutral'}>{instance.status}</Badge>
+				{/if}
+			</div>
 		</div>
 
 		<div class="editor-view-wrap" class:hidden={activeTab !== 'editor'}>
@@ -540,11 +553,22 @@
 	.panel-tabs {
 		grid-row: 1;
 		display: flex;
-		padding: 0 8px;
-		background: var(--bg-elevated);
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		padding: 8px 14px;
+		background: var(--bg-surface);
 		border-bottom: 1px solid var(--border);
 		flex-shrink: 0;
 	}
+	.panel-tabs-left,
+	.panel-tabs-right {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		min-width: 90px;
+	}
+	.panel-tabs-right { justify-content: flex-end; }
 	/* Sidebar + editor travel together, like VS Code — only shown as a pair
 	   on the Editor tab; the Preview tab gets the full width to itself. */
 	.editor-view-wrap {
@@ -688,10 +712,10 @@
 	.preview-toolbar {
 		display: flex;
 		align-items: center;
-		gap: 4px;
-		padding: 5px 8px;
+		gap: 6px;
+		padding: 8px 12px;
 		border-bottom: 1px solid var(--border);
-		background: var(--bg-elevated);
+		background: var(--md-sys-color-surface-container-low);
 		flex-shrink: 0;
 	}
 	.preview-url-form {
@@ -701,13 +725,14 @@
 	.preview-url-input {
 		width: 100%;
 		box-sizing: border-box;
-		font-size: 11px;
+		height: 34px;
+		font-size: 12px;
 		font-family: var(--font-mono);
 		color: var(--text-secondary);
-		background: var(--bg-base, var(--bg-elevated));
-		border: 1px solid var(--border);
-		border-radius: 99px;
-		padding: 3px 10px;
+		background: var(--bg-surface);
+		border: 1.5px solid var(--border);
+		border-radius: var(--radius-md);
+		padding: 0 14px;
 		outline: none;
 	}
 	.preview-url-input:focus {

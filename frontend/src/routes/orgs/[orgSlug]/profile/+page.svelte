@@ -192,10 +192,11 @@
 	}
 
 	.profile-page {
-		max-width: 560px;
+		max-width: 660px;
+		margin: 0 auto;
 		display: flex;
 		flex-direction: column;
-		gap: 20px;
+		gap: 22px;
 	}
 
 	.sl { display: inline-flex; align-items: center; gap: 6px; }

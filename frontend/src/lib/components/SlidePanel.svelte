@@ -22,7 +22,7 @@
 	<div class="panel-header">
 		<h2 class="panel-title">{title}</h2>
 		<Button variant="ghost" size="icon" aria-label="Close panel" onclick={onClose}>
-			<X size={16} />
+			<X size={17} />
 		</Button>
 	</div>
 
@@ -43,26 +43,37 @@
 		height: 100dvh;
 		background: var(--bg-surface);
 		border-left: 1px solid var(--border);
+		border-radius: 0;
 		display: flex;
 		flex-direction: column;
 		box-shadow: var(--shadow-lg);
 		overflow: hidden;
+		animation: panel-slide-in var(--spring-spatial);
+	}
+	@keyframes panel-slide-in {
+		from { transform: translateX(36px); opacity: 0.7; }
+		to   { transform: translateX(0); opacity: 1; }
 	}
 
 	.panel-header {
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
-		padding: 0 16px;
-		height: 48px;
+		padding: 0 18px 0 22px;
+		height: 58px;
+		background: var(--md-sys-color-surface-container-low);
 		border-bottom: 1px solid var(--border);
 		flex-shrink: 0;
 	}
 
 	.panel-title {
-		font-size: 14px;
-		font-weight: 600;
+		font-size: 16px;
+		font-weight: 700;
+		letter-spacing: -0.015em;
 		color: var(--text-primary);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 
 	.panel-body {
@@ -77,6 +88,7 @@
 			max-width: 100%;
 			left: 0;
 			border-left: none;
+			border-radius: 0;
 		}
 	}
 </style>

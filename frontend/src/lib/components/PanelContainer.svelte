@@ -4,8 +4,6 @@
 
 	let panelStack = $derived($uiStore.panelStack);
 
-	// Panels spaced by 2 so the scrim can sit in the gap just below the top panel.
-	// i=0 → zIndex 60, i=1 → 62, i=2 → 64 …
 	let topPanelZIndex = $derived(60 + (panelStack.length - 1) * 2);
 	let scrimZIndex    = $derived(topPanelZIndex - 1);
 
@@ -43,7 +41,8 @@
 	.panel-scrim {
 		position: fixed;
 		inset: 0;
-		background: rgba(0, 0, 0, 0.5);
+		background: rgba(13, 17, 24, 0.45);
+		backdrop-filter: blur(3px);
 		cursor: pointer;
 	}
 </style>

@@ -31,7 +31,7 @@
 			title="Registry"
 			subtitle="Artifact storage for images, static bundles, and edge functions"
 		/>
-		<Tabs {tabs} value={activeTab} ariaLabel="Registry sections" />
+		<Tabs {tabs} value={activeTab} ariaLabel="Registry sections" variant="pill" />
 	</div>
 
 	<div class="registry-content">

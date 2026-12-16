@@ -19,6 +19,7 @@
 	import { can, perm } from '$lib/auth/permissions';
 	import PermissionDeniedDialog from '$lib/components/PermissionDeniedDialog.svelte';
 	import PermissionField from '$lib/components/PermissionField.svelte';
+	import McpConnectCard from '$lib/components/McpConnectCard.svelte';
 	import { apiKeyScopeCatalog } from '$lib/auth/permissionCatalog';
 
 	const scopeCatalog = apiKeyScopeCatalog();
@@ -352,6 +353,8 @@
 			{/each}
 		</div>
 	{/if}
+
+	<McpConnectCard mode="org" token={createdKey?.key ?? null} />
 </div>
 {/if}
 

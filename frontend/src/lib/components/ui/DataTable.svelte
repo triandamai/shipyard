@@ -32,6 +32,7 @@
 		searchFields?: (keyof T)[];
 		pageSize?: number;
 		emptyMessage?: string;
+		toolbar?: Snippet;
 		row: Snippet<[T]>;
 	}
 
@@ -44,6 +45,7 @@
 		searchFields,
 		pageSize = 25,
 		emptyMessage = 'No results.',
+		toolbar,
 		row
 	}: Props = $props();
 
@@ -60,14 +62,11 @@
 	let page = $state(0);
 	let currentPageSize = $state(pageSize);
 
-	// Server-mode state
 	let serverRows = $state<T[]>([]);
 	let serverTotal = $state(0);
 	let loading = $state(false);
 	let error = $state('');
-	// Server mode fetches with the debounced search term, not the raw input value.
 	let appliedSearch = $state('');
-	// Monotonic id so a superseded (slower, older) response never overwrites a newer one.
 	let requestId = 0;
 
 	async function loadServerPage() {
@@ -80,8 +79,6 @@
 			if (id !== requestId) return;
 			serverRows = result.rows;
 			serverTotal = result.total;
-			// Rows vanished from under us (e.g. the last row of the last page was deleted):
-			// step back to the last real page; the page change triggers the next fetch.
 			if (result.rows.length === 0 && result.total > 0 && page > 0) {
 				const last = Math.max(0, Math.ceil(result.total / currentPageSize) - 1);
 				if (last < page) {
@@ -97,12 +94,10 @@
 	}
 
 	$effect(() => {
-		// Re-fetch whenever page, page size, or (debounced) search changes.
 		page; currentPageSize; appliedSearch;
 		if (fetchPage) loadServerPage();
 	});
 
-	// Client-mode derived state
 	let clientFiltered = $derived.by(() => {
 		if (!items) return [];
 		if (!search || !searchFields) return items;
@@ -116,9 +111,6 @@
 		items ? clientFiltered.slice(page * currentPageSize, (page + 1) * currentPageSize) : []
 	);
 
-	// Client mode: reset to page 0 whenever the search term changes.
-	// Server mode: debounce 300ms, then reset the page and apply the term in one
-	// batched update so exactly one fetch fires.
 	$effect(() => {
 		const s = search;
 		if (!fetchPage) {
@@ -134,7 +126,6 @@
 		return () => clearTimeout(t);
 	});
 
-	// Client mode: never leave the user on a page past the end (items shrank or were replaced).
 	$effect(() => {
 		if (!items) return;
 		const last = Math.max(0, Math.ceil(clientTotal / currentPageSize) - 1);
@@ -147,9 +138,16 @@
 </script>
 
 <div class="ui-data-table">
-	{#if searchable}
+	{#if searchable || toolbar}
 		<div class="ui-data-table-toolbar">
-			<SearchInput bind:value={search} />
+			{#if toolbar}
+				<div class="ui-data-table-toolbar-left">{@render toolbar()}</div>
+			{/if}
+			{#if searchable}
+				<div class="ui-data-table-search">
+					<SearchInput bind:value={search} />
+				</div>
+			{/if}
 		</div>
 	{/if}
 
@@ -160,7 +158,7 @@
 			{/each}
 		</div>
 	{:else if error}
-		<InlineAlert tone="error">{error}</InlineAlert>
+		<div class="ui-data-table-alert"><InlineAlert tone="error">{error}</InlineAlert></div>
 	{:else if isEmpty}
 		<EmptyState message={emptyMessage} />
 	{:else}
@@ -199,19 +197,36 @@
 		width: 100%;
 		max-width: 100%;
 		min-width: 0;
+		box-shadow: var(--shadow-sm);
 	}
 	.ui-data-table-toolbar {
 		display: flex;
-		justify-content: flex-end;
-		padding: 14px 16px 6px;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
+		flex-wrap: wrap;
+		padding: 14px 18px;
+		border-bottom: 1px solid var(--border);
+		background: var(--bg-surface);
 	}
-	.ui-data-table-toolbar :global(.ui-search) { max-width: 220px; }
+	.ui-data-table-toolbar-left {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		flex-wrap: wrap;
+	}
+	.ui-data-table-search {
+		margin-left: auto;
+		width: 260px;
+		max-width: 100%;
+	}
 	.ui-data-table-skeleton {
 		display: flex;
 		flex-direction: column;
 		gap: 8px;
-		padding: 12px 16px;
+		padding: 16px 18px;
 	}
+	.ui-data-table-alert { padding: 16px 18px; }
 	.ui-data-table-scroll {
 		overflow-x: auto;
 		max-width: 100%;
@@ -220,40 +235,43 @@
 	.ui-data-table-el {
 		width: 100%;
 		border-collapse: collapse;
-		font-size: 12.5px;
+		font-size: 13px;
 	}
 	.ui-data-table-el thead th {
 		text-align: left;
-		padding: 9px 16px;
-		background: var(--bg-elevated);
+		padding: 12px 18px;
+		background: var(--md-sys-color-surface-container-low);
 		border-bottom: 1px solid var(--border);
-		font-size: 10.5px;
+		font-size: 11.5px;
 		font-weight: 700;
-		color: var(--text-dim);
+		letter-spacing: 0.015em;
+		color: var(--text-muted);
 		white-space: nowrap;
 	}
 	.ui-data-table-el :global(tbody tr) {
 		border-bottom: 1px solid var(--border);
+		transition: background var(--transition-fast);
 	}
 	.ui-data-table-el :global(tbody tr:last-child) {
 		border-bottom: none;
 	}
 	.ui-data-table-el :global(tbody tr:hover) {
-		background: var(--bg-hover);
+		background: var(--md-sys-color-surface-container-low);
 	}
 	.ui-data-table-el :global(td) {
-		padding: 10px 16px;
+		padding: 13px 18px;
 		color: var(--text-secondary);
 	}
-	/* Expanded detail rows (a full-width colspan cell) must never resize the
-	   table: zero their intrinsic width so only the header columns size the
-	   table, and wrap long unbroken values inside the available width. */
 	.ui-data-table-el :global(td[colspan] > *) {
 		contain: inline-size;
 		overflow-wrap: anywhere;
 	}
 	:global(.ui-data-table) :global(.ui-pagination) {
-		padding: 10px 16px;
+		padding: 10px 18px;
 		border-top: 1px solid var(--border);
+		background: var(--md-sys-color-surface-container-low);
+	}
+	@media (max-width: 639px) {
+		.ui-data-table-search { width: 100%; margin-left: 0; }
 	}
 </style>

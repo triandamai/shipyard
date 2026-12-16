@@ -9,12 +9,14 @@ members = [
     "crates/docker_worker",
     "crates/engine",
     "crates/git",
+    "crates/mcp",
     "crates/mqtt_broker",
     "crates/node_agent",
     "crates/observability",
     "crates/openapi",
     "crates/registry",
     "crates/traefik",
+    "crates/watcher",
 ]
 resolver = "2"
 

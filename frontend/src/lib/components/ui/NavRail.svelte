@@ -54,14 +54,14 @@
 
 <aside class={phoneBar ? 'ui-nav-rail ui-nav-rail--phone-bar' : 'ui-nav-rail'}>
 	<div class="ui-nav-rail-logo" aria-hidden="true">
-		<Anchor size={15} strokeWidth={2.5} />
+		<Anchor size={19} strokeWidth={2.4} />
 	</div>
 	<nav class="ui-nav-rail-items">
 		{#each groups as g (g.key)}
 			{@const Icon = g.icon}
 			{#if g.href}
 				<a href={g.href} class={itemClass(g)} aria-current={g.active ? 'page' : undefined} title={labelOverflow === 'ellipsis' ? g.label : undefined} onclick={() => onNavigate?.()}>
-					<span class="ui-nav-rail-icon"><Icon size={18} strokeWidth={isHighlighted(g) ? 2.25 : 1.75} /></span>
+					<span class="ui-nav-rail-icon"><Icon size={19} strokeWidth={isHighlighted(g) ? 2.35 : 1.85} /></span>
 					<span class="ui-nav-rail-label ui-nav-rail-label--{labelOverflow}">{g.label}</span>
 				</a>
 			{:else}
@@ -72,7 +72,7 @@
 					aria-expanded={activeGroup === g.key}
 					title={labelOverflow === 'ellipsis' ? g.label : undefined}
 				>
-					<span class="ui-nav-rail-icon"><Icon size={18} strokeWidth={isHighlighted(g) ? 2.25 : 1.75} /></span>
+					<span class="ui-nav-rail-icon"><Icon size={19} strokeWidth={isHighlighted(g) ? 2.35 : 1.85} /></span>
 					<span class="ui-nav-rail-label ui-nav-rail-label--{labelOverflow}">{g.label}</span>
 				</button>
 			{/if}
@@ -91,16 +91,16 @@
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		padding: 12px 0;
+		padding: 14px 0;
 		height: 100vh;
 		height: 100dvh;
 		position: relative;
 		z-index: 5;
-		border-right: 1px solid var(--rail-hover-bg);
+		border-right: 1px solid var(--border);
 	}
 	.ui-nav-rail-logo {
-		width: 32px;
-		height: 32px;
+		width: 42px;
+		height: 42px;
 		border-radius: var(--radius-md);
 		background: var(--accent);
 		color: var(--accent-fg);
@@ -108,24 +108,29 @@
 		align-items: center;
 		justify-content: center;
 		flex-shrink: 0;
+		box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 28%, transparent);
+		transition: border-radius var(--spring-fast), transform var(--spring-fast);
+	}
+	.ui-nav-rail-logo:hover {
+		border-radius: var(--radius-md);
+		transform: scale(1.04);
 	}
 	.ui-nav-rail-items {
 		display: flex;
 		flex-direction: column;
-		gap: 2px;
+		gap: 6px;
 		width: 100%;
 		flex: 1;
 		min-height: 0;
 		overflow-y: auto;
 		overflow-x: hidden;
 		scrollbar-width: none;
-		margin-top: 12px;
-		padding-top: 12px;
-		border-top: 1px solid var(--rail-hover-bg);
+		margin-top: 14px;
+		padding-top: 14px;
+		border-top: 1px solid var(--border);
 	}
 	.ui-nav-rail-items::-webkit-scrollbar { display: none; }
 
-	/* One target per destination: icon and label are both inside it. */
 	.ui-nav-rail-item {
 		position: relative;
 		display: flex;
@@ -133,7 +138,7 @@
 		align-items: center;
 		gap: 4px;
 		width: 100%;
-		padding: 6px 4px;
+		padding: 4px 6px;
 		background: none;
 		border: none;
 		color: var(--rail-fg);
@@ -141,17 +146,36 @@
 		text-decoration: none;
 		cursor: pointer;
 	}
+
+	/* M3 Expressive pill active indicator */
 	.ui-nav-rail-icon {
-		width: 40px;
-		height: 30px;
+		position: relative;
+		width: 52px;
+		height: 32px;
 		border-radius: var(--radius-md);
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		transition: background var(--transition-fast), color var(--transition-fast);
+		z-index: 1;
+		transition: color var(--transition-fast);
 	}
+	.ui-nav-rail-icon::before {
+		content: '';
+		position: absolute;
+		inset: 0;
+		border-radius: inherit;
+		background: var(--rail-active-bg);
+		opacity: 0;
+		transform: scaleX(0.55);
+		z-index: -1;
+		transition:
+			transform var(--spring-fast),
+			opacity var(--transition-fast),
+			background var(--transition-fast);
+	}
+
 	.ui-nav-rail-label {
-		font-size: 10px;
+		font-size: 11px;
 		font-weight: 500;
 		line-height: 1.2;
 		max-width: 100%;
@@ -161,51 +185,43 @@
 	.ui-nav-rail-label--ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 	.ui-nav-rail-label--wrap { white-space: normal; overflow-wrap: anywhere; }
 
-	/* Indicator: a signal bar flush with the rail's leading edge, outside the
-	   rounded icon tile so its corners never clip it. Grows in on activation;
-	   hover previews it as a short tick. */
-	.ui-nav-rail-item::before {
-		content: '';
-		position: absolute;
-		left: 0;
-		top: 21px;
-		width: 3px;
-		height: 0;
-		border-radius: 0 3px 3px 0;
-		background: var(--accent);
-		transform: translateY(-50%);
-		transition: height var(--transition-normal), background var(--transition-fast);
+	.ui-nav-rail-item:hover { color: var(--text-primary); }
+	.ui-nav-rail-item:hover .ui-nav-rail-icon::before {
+		background: var(--rail-hover-bg);
+		opacity: 1;
+		transform: scaleX(0.92);
 	}
-	.ui-nav-rail-item:hover { color: var(--rail-fg-active); }
-	.ui-nav-rail-item:hover .ui-nav-rail-icon { background: var(--rail-hover-bg); }
-	.ui-nav-rail-item:hover::before { height: 8px; background: var(--rail-fg); }
 	.ui-nav-rail-item:focus-visible { outline: none; }
-	.ui-nav-rail-item:focus-visible .ui-nav-rail-icon { outline: 2px solid var(--accent); outline-offset: 1px; }
+	.ui-nav-rail-item:focus-visible .ui-nav-rail-icon { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 	.ui-nav-rail-item--active,
 	.ui-nav-rail-item--active:hover { color: var(--rail-fg-active); }
-	.ui-nav-rail-item--active .ui-nav-rail-icon,
-	.ui-nav-rail-item--active:hover .ui-nav-rail-icon { background: var(--rail-active-bg); }
-	.ui-nav-rail-item--active::before,
-	.ui-nav-rail-item--active:hover::before { height: 22px; background: var(--accent); }
-	.ui-nav-rail-item--active .ui-nav-rail-label { font-weight: 600; }
+	.ui-nav-rail-item--active .ui-nav-rail-icon::before,
+	.ui-nav-rail-item--active:hover .ui-nav-rail-icon::before {
+		background: var(--rail-active-bg);
+		opacity: 1;
+		transform: scaleX(1);
+	}
+	.ui-nav-rail-item--active .ui-nav-rail-label {
+		font-weight: 700;
+		color: var(--text-primary);
+	}
 
 	.ui-nav-rail-footer {
 		margin-top: auto;
-		padding-top: 10px;
-		border-top: 1px solid var(--rail-hover-bg);
+		padding-top: 12px;
+		border-top: 1px solid var(--border);
 		display: flex;
 		flex-direction: column;
 		align-items: center;
-		gap: 4px;
+		gap: 6px;
 		width: 100%;
 		flex-shrink: 0;
 	}
-	/* Footer controls sit on graphite, not on a surface. */
 	.ui-nav-rail-footer :global(.ui-btn--ghost) { color: var(--rail-fg); }
 	.ui-nav-rail-footer :global(.ui-btn--ghost:hover:not(:disabled)) {
 		background: var(--rail-hover-bg);
-		color: var(--rail-fg-active);
+		color: var(--text-primary);
 	}
 
 	@media (max-width: 639px) {
@@ -216,11 +232,11 @@
 			bottom: 0;
 			width: 100%;
 			max-width: 100%;
-			height: calc(56px + env(safe-area-inset-bottom, 0px));
+			height: calc(64px + env(safe-area-inset-bottom, 0px));
 			flex-direction: row;
-			padding: 0 4px env(safe-area-inset-bottom, 0px);
+			padding: 0 6px env(safe-area-inset-bottom, 0px);
 			border-right: none;
-			border-top: 1px solid var(--rail-hover-bg);
+			border-top: 1px solid var(--border);
 			z-index: 60;
 			box-sizing: border-box;
 		}
@@ -245,43 +261,30 @@
 			justify-content: center;
 			height: 100%;
 			gap: 3px;
-			padding: 5px 4px;
+			padding: 4px;
 			-webkit-tap-highlight-color: transparent;
 		}
 		.ui-nav-rail--phone-bar .ui-nav-rail-item--phone-hidden { display: none; }
-		.ui-nav-rail--phone-bar .ui-nav-rail-icon { width: 36px; height: 26px; }
+		.ui-nav-rail--phone-bar .ui-nav-rail-icon { width: 52px; height: 28px; }
 		.ui-nav-rail--phone-bar .ui-nav-rail-label {
-			font-size: 10px;
+			font-size: 10.5px;
 			line-height: 1.15;
 			max-width: 100%;
 			overflow: hidden;
 			text-overflow: ellipsis;
 			white-space: nowrap;
 		}
-		/* Indicator moves to the top edge of the bar. */
-		.ui-nav-rail--phone-bar .ui-nav-rail-item::before {
-			left: 50%;
-			top: 0;
-			width: 0;
-			height: 3px;
-			border-radius: 0 0 3px 3px;
-			transform: translateX(-50%);
-			transition: width var(--transition-normal), background var(--transition-fast);
-		}
-		.ui-nav-rail--phone-bar .ui-nav-rail-item:hover::before { width: 0; height: 3px; }
-		.ui-nav-rail--phone-bar .ui-nav-rail-item--active::before,
-		.ui-nav-rail--phone-bar .ui-nav-rail-item--active:hover::before { width: 24px; height: 3px; }
 		.ui-nav-rail--phone-bar .ui-nav-rail-footer {
 			flex-direction: row;
 			align-items: center;
 			align-self: center;
 			margin-top: 0;
 			margin-left: 2px;
-			padding: 0 4px 0 6px;
+			padding: 0 4px 0 8px;
 			border-top: none;
-			border-left: 1px solid var(--rail-hover-bg);
+			border-left: 1px solid var(--border);
 			width: auto;
-			height: 36px;
+			height: 40px;
 			gap: 4px;
 			flex-shrink: 0;
 		}

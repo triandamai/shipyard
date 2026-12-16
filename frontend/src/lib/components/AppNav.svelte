@@ -56,12 +56,10 @@
 	};
 
 	async function logout() {
-		// Invalidate the HttpOnly refresh token on the server first.
 		await api.logout();
 		clearAuthCookies();
 		authStore.logout();
 		api.setToken(null);
-		// Hard navigation so the root layout re-reads cookies from scratch.
 		window.location.href = '/login';
 	}
 
@@ -88,7 +86,6 @@
 			toastStore.add({ type: 'error', title: 'Update failed', message: res.error.message });
 		} else {
 			versionStore.clearUpdate();
-			// Invalidate local version info so next check reflects new version.
 			versionStore.setInfo(null);
 			toastStore.add({ type: 'success', title: 'Update complete', message: res.data?.message ?? 'Restart services to apply.' });
 		}
@@ -104,17 +101,17 @@
 >
 	{#snippet footer()}
 		<span class="app-nav-hide-phone">
-			<Button variant="ghost" size="icon" aria-label="Open command palette" onclick={() => uiStore.openCommandPalette()}>
+			<Button variant="ghost" size="icon" aria-label="Open command palette" title="Command palette (⌘K)" onclick={() => uiStore.openCommandPalette()}>
 				<Command size={16} />
 			</Button>
 		</span>
 		<span class="app-nav-hide-phone">
-			<Button variant="ghost" size="icon" aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'} onclick={toggleTheme}>
+			<Button variant="ghost" size="icon" aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'} title={isDark ? 'Light mode' : 'Dark mode'} onclick={toggleTheme}>
 				{#if isDark}<Sun size={16} />{:else}<Moon size={16} />{/if}
 			</Button>
 		</span>
 		<span class="app-nav-drawer-toggle" class:app-nav-drawer-toggle--active={!collapsed || secondaryActive}>
-			<Button variant="ghost" size="icon" aria-label={collapsed ? 'Show sidebar' : 'Hide sidebar'} onclick={() => uiStore.toggleSidebar()}>
+			<Button variant="ghost" size="icon" aria-label={collapsed ? 'Show projects drawer' : 'Hide projects drawer'} title={collapsed ? 'Show projects drawer' : 'Hide projects drawer'} onclick={() => uiStore.toggleSidebar()}>
 				{#if collapsed}<PanelLeftOpen size={18} />{:else}<PanelLeftClose size={18} />{/if}
 			</Button>
 			{#if secondaryActive && collapsed}
@@ -152,38 +149,38 @@
 								rel="noopener noreferrer"
 								onclick={close}
 							>
-								<ExternalLink size={13} /> Release notes
+								<ExternalLink size={14} /> Release notes
 							</a>
 						{/if}
 						<button class="ui-dropdown-item" role="menuitem" disabled={updating} onclick={() => { close(); runUpdate(); }}>
-							<RefreshCw size={13} /> {updating ? 'Updating…' : 'Update now'}
+							<RefreshCw size={14} /> {updating ? 'Updating…' : 'Update now'}
 						</button>
 						<div class="ui-dropdown-sep"></div>
 					{/if}
 					<button class="ui-dropdown-item" role="menuitem" onclick={() => { close(); goto(`/orgs/${orgSlug}/profile`); }}>
-						<User size={13} /> Profile settings
+						<User size={14} /> Profile settings
 					</button>
 					<button class="ui-dropdown-item" role="menuitem" onclick={() => { close(); goto(`/orgs/${orgSlug}/billing`); }}>
-						<CreditCard size={13} /> Billing & Plan
+						<CreditCard size={14} /> Billing & Plan
+					</button>
+					<button class="ui-dropdown-item" role="menuitem" onclick={() => { close(); goto('/orgs'); }}>
+						<ArrowLeftRight size={14} /> Switch organization
 					</button>
 					<button class="ui-dropdown-item app-nav-phone-only" role="menuitem" onclick={() => { close(); uiStore.openCommandPalette(); }}>
-						<Command size={13} /> Command palette
-					</button>
-					<button class="ui-dropdown-item app-nav-phone-only" role="menuitem" onclick={() => { close(); goto('/orgs'); }}>
-						<ArrowLeftRight size={13} /> Switch organization
+						<Command size={14} /> Command palette
 					</button>
 					<button class="ui-dropdown-item app-nav-phone-only" role="menuitem" onclick={() => { close(); toggleTheme(); }}>
-						{#if isDark}<Sun size={13} /> Light mode{:else}<Moon size={13} /> Dark mode{/if}
+						{#if isDark}<Sun size={14} /> Light mode{:else}<Moon size={14} /> Dark mode{/if}
 					</button>
 					<div class="ui-dropdown-sep"></div>
 					{#if isSuperadmin}
 						<a class="ui-dropdown-item" role="menuitem" href="/admin" onclick={close}>
-							<ShieldAlert size={13} /> Admin Panel
+							<ShieldAlert size={14} /> Admin Panel
 						</a>
 						<div class="ui-dropdown-sep"></div>
 					{/if}
 					<button class="ui-dropdown-item ui-dropdown-item--danger" role="menuitem" onclick={() => { close(); logout(); }}>
-						<LogOut size={13} /> Sign out
+						<LogOut size={14} /> Sign out
 					</button>
 				{/snippet}
 			</Dropdown>
@@ -192,41 +189,43 @@
 </NavRail>
 
 <style>
-	.app-nav-account { margin-top: 6px; }
+	.app-nav-account { margin-top: 4px; }
 	.app-nav-phone-only { display: none; }
 	.app-nav-drawer-toggle { position: relative; display: inline-flex; }
 	.app-nav-drawer-dot { display: none; }
 	.app-nav-avatar {
 		position: relative;
-		width: 32px;
-		height: 32px;
-		border-radius: 50%;
-		background: var(--rail-active-bg);
-		color: var(--rail-fg-active);
-		font-size: 12px;
+		width: 36px;
+		height: 36px;
+		border-radius: var(--radius-md);
+		background: var(--md-sys-color-primary-container);
+		color: var(--md-sys-color-on-primary-container);
+		font-size: 13px;
 		font-weight: 700;
 		display: flex;
 		align-items: center;
 		justify-content: center;
 		flex-shrink: 0;
+		transition: border-radius var(--spring-fast), transform var(--spring-fast);
 	}
-	.app-nav-avatar--lg { width: 34px; height: 34px; background: var(--bg-hover); color: var(--text-primary); }
+	.app-nav-avatar:hover { transform: scale(1.04); }
+	.app-nav-avatar--lg { width: 38px; height: 38px; }
 	.app-nav-update-dot {
 		position: absolute;
-		top: 0;
-		right: 0;
-		width: 8px;
-		height: 8px;
+		top: -2px;
+		right: -2px;
+		width: 10px;
+		height: 10px;
 		border-radius: 50%;
 		background: var(--accent-yellow);
 		border: 2px solid var(--rail-bg);
 	}
-	.app-nav-menu-header { display: flex; align-items: center; gap: 10px; min-width: 220px; }
+	.app-nav-menu-header { display: flex; align-items: center; gap: 10px; min-width: 224px; }
 	.app-nav-menu-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-	.app-nav-menu-email { font-size: 12.5px; font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px; }
-	.app-nav-menu-role { font-size: 11px; color: var(--text-muted); }
+	.app-nav-menu-email { font-size: 13px; font-weight: 600; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px; }
+	.app-nav-menu-role { font-size: 11.5px; color: var(--text-muted); }
 	.app-nav-update { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-	.app-nav-update-label { font-size: 12px; font-weight: 600; color: var(--accent-yellow); }
+	.app-nav-update-label { font-size: 12px; font-weight: 700; color: var(--accent-yellow); }
 	.app-nav-update-version { font-size: 11px; font-family: var(--font-mono); color: var(--text-muted); }
 
 	@media (max-width: 639px) {

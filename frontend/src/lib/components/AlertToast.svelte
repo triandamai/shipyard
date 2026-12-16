@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Cpu, MemoryStick, HardDrive, Wifi, X } from '@lucide/svelte';
-	import { Button } from '$lib/components/ui';
+	import { Button, IconBadge } from '$lib/components/ui';
 	import { alertsStore, type SpikeAlert } from '$lib/stores/alerts.store.svelte';
 
 	const ICONS = {
@@ -9,6 +9,13 @@
 		mem:  MemoryStick,
 		disk: HardDrive,
 		net:  Wifi,
+	} as const;
+
+	const TONES = {
+		cpu:  'yellow',
+		mem:  'blue',
+		disk: 'red',
+		net:  'green',
 	} as const;
 
 	const LABELS = {
@@ -25,7 +32,6 @@
 		net:  ' Mbps',
 	} as const;
 
-	// Auto-dismiss timers keyed by alert id
 	let timers: Record<string, ReturnType<typeof setTimeout>> = {};
 
 	function schedule(alert: SpikeAlert) {
@@ -46,8 +52,9 @@
 <div class="alert-stack" aria-live="polite">
 	{#each alertsStore.alerts.slice(0, 3) as alert (alert.id)}
 		{@const Icon = ICONS[alert.metric] ?? Cpu}
-		<div class="alert-toast alert-{alert.metric}" role="alert">
-			<div class="alert-icon"><Icon size={14} /></div>
+		{@const tone = TONES[alert.metric] ?? 'blue'}
+		<div class="alert-toast" role="alert">
+			<IconBadge {tone} size={32}><Icon size={15} /></IconBadge>
 			<div class="alert-body">
 				<span class="alert-title">{LABELS[alert.metric] ?? alert.metric}</span>
 				<span class="alert-detail">
@@ -56,7 +63,7 @@
 				</span>
 			</div>
 			<Button variant="ghost" size="icon" onclick={() => alertsStore.dismiss(alert.id)} aria-label="Dismiss">
-				<X size={12} />
+				<X size={13} />
 			</Button>
 		</div>
 	{/each}
@@ -76,38 +83,23 @@
 
 	.alert-toast {
 		display: flex;
-		align-items: flex-start;
-		gap: 10px;
-		padding: 8px 6px 8px 12px;
-		border-radius: var(--radius-md);
+		align-items: center;
+		gap: 12px;
+		padding: 10px 10px 10px 14px;
+		border-radius: var(--radius-lg);
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
 		box-shadow: var(--shadow-lg);
-		min-width: 260px;
-		max-width: 340px;
+		min-width: 270px;
+		max-width: 360px;
 		pointer-events: all;
-		animation: slide-in 0.2s ease;
+		animation: slide-in var(--spring-spatial);
 	}
 
 	@keyframes slide-in {
-		from { transform: translateX(20px); opacity: 0; }
+		from { transform: translateX(24px); opacity: 0; }
 		to   { transform: translateX(0);    opacity: 1; }
 	}
-
-	.alert-cpu  { border-left: 3px solid var(--accent-yellow); }
-	.alert-mem  { border-left: 3px solid var(--accent); }
-	.alert-disk { border-left: 3px solid var(--accent-red); }
-	.alert-net  { border-left: 3px solid var(--accent-green); }
-
-	.alert-icon {
-		flex-shrink: 0;
-		margin-top: 1px;
-		color: var(--text-muted);
-	}
-	.alert-cpu  .alert-icon { color: var(--accent-yellow); }
-	.alert-mem  .alert-icon { color: var(--accent); }
-	.alert-disk .alert-icon { color: var(--accent-red); }
-	.alert-net  .alert-icon { color: var(--accent-green); }
 
 	.alert-body {
 		flex: 1;
@@ -123,7 +115,7 @@
 	}
 
 	.alert-detail {
-		font-size: 11px;
+		font-size: 11.5px;
 		color: var(--text-muted);
 		line-height: 1.4;
 	}
@@ -132,7 +124,7 @@
 		.alert-stack {
 			right: 14px;
 			left: 14px;
-			bottom: calc(56px + env(safe-area-inset-bottom, 0px) + 12px);
+			bottom: calc(64px + env(safe-area-inset-bottom, 0px) + 12px);
 		}
 		.alert-toast {
 			max-width: 100%;

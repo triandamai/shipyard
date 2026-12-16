@@ -58,13 +58,13 @@
 				fetchPage={fetchNamespaces}
 				rowKey={(ns: Namespace) => ns.id}
 				searchable={false}
-				pageSize={20}
+				pageSize={25}
 				columns={[
-					{ key: 'slug', label: 'Namespace' },
-					{ key: 'artifact_count', label: 'Artifacts' },
-					{ key: 'total_size', label: 'Size' },
-					{ key: 'last_pushed', label: 'Last pushed' },
-					{ key: 'go', label: '', width: '32px' }
+					{ key: 'slug', label: 'Namespace', width: '42%' },
+					{ key: 'artifact_count', label: 'Artifacts', width: '18%' },
+					{ key: 'total_size', label: 'Size', width: '18%' },
+					{ key: 'last_pushed', label: 'Last pushed', width: '18%' },
+					{ key: 'go', label: '', width: '44px' }
 				]}
 				emptyMessage="No namespaces yet. Deploy a project or push an image to create your first namespace."
 			>
@@ -90,7 +90,7 @@
 </div>
 
 <style>
-	.browser { padding: 20px 32px 40px; display: flex; flex-direction: column; gap: 16px; max-width: 1000px; }
+	.browser { padding: 20px 32px 40px; display: flex; flex-direction: column; gap: 16px; width: 100%; box-sizing: border-box; }
 	.topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 	.breadcrumb { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 	.bc-item { display: flex; align-items: center; gap: 5px; font-size: 13px; font-weight: 500; color: var(--text-muted); padding: 3px 5px; border-radius: var(--radius-sm); }

@@ -3848,11 +3848,13 @@ dependencies = [
  "shipyard-docker-worker",
  "shipyard-engine",
  "shipyard-git",
+ "shipyard-mcp",
  "shipyard-mqtt",
  "shipyard-observability",
  "shipyard-openapi",
  "shipyard-registry",
  "shipyard-traefik",
+ "shipyard-watcher",
  "sqlx",
  "sysinfo 0.32.1",
  "tempfile",
@@ -4032,6 +4034,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "shipyard-mcp"
+version = "0.0.43"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "axum",
+ "chrono",
+ "dashmap",
+ "futures",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "shipyard-mqtt"
 version = "0.0.43"
 dependencies = [
@@ -4152,6 +4172,26 @@ dependencies = [
  "serde_yaml",
  "shipyard-common",
  "thiserror 1.0.69",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "shipyard-watcher"
+version = "0.0.43"
+dependencies = [
+ "async-trait",
+ "bollard",
+ "chrono",
+ "dashmap",
+ "futures",
+ "serde",
+ "serde_json",
+ "shipyard-common",
+ "shipyard-db",
+ "sqlx",
+ "thiserror 1.0.69",
+ "tokio",
  "tracing",
  "uuid",
 ]

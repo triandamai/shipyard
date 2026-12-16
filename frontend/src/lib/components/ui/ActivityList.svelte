@@ -9,6 +9,6 @@
 	let { children }: Props = $props();
 </script>
 
-<Card padding="6px 16px">
+<Card padding="8px 18px">
 	{@render children()}
 </Card>

@@ -78,19 +78,20 @@
 	.efn-node {
 		background: var(--bg-surface);
 		border: 1px solid var(--border);
-		border-radius: var(--radius-md);
-		padding: 10px 14px;
-		min-width: 190px;
-		max-width: 250px;
+		border-radius: var(--radius-lg);
+		padding: 13px 16px;
+		min-width: 206px;
+		max-width: 266px;
 		box-shadow: var(--shadow-sm);
 		cursor: pointer;
-		transition: all var(--transition-fast);
+		transition: all var(--spring-fast);
 		font-family: var(--font-sans);
 	}
 
 	.efn-node:hover {
-		border-color: var(--border-hover);
+		border-color: var(--accent);
 		box-shadow: var(--shadow-md);
+		transform: translateY(-2px);
 	}
 
 	.efn-node.selected {
@@ -106,7 +107,7 @@
 	}
 
 	.live-badge {
-		font-size: 9px; font-weight: 700; padding: 1px 6px; border-radius: 99px;
+		font-size: 9px; font-weight: 700; padding: 1px 6px; border-radius: var(--radius-xs);
 		background: color-mix(in srgb, var(--accent-green) 15%, transparent);
 		color: var(--accent-green); border: 1px solid color-mix(in srgb, var(--accent-green) 30%, transparent);
 		flex-shrink: 0;
@@ -123,8 +124,8 @@
 	}
 
 	.node-icon {
-		width: 24px;
-		height: 24px;
+		width: 30px;
+		height: 30px;
 		border-radius: var(--radius-sm);
 		background: color-mix(in srgb, var(--accent) 12%, transparent);
 		color: var(--accent);
