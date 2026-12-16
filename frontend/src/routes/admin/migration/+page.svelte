@@ -10,7 +10,7 @@
 		FormField,
 		TextField,
 		Select,
-		Toggle,
+		Checkbox,
 		Badge,
 		InlineAlert,
 		DataTable,
@@ -342,8 +342,12 @@
 		}
 		if (jobsRes.data) {
 			jobs = jobsRes.data;
-			const runningExp = jobs.find((j) => j.direction === 'export' && j.status === 'running');
-			if (runningExp) activeExportJob = runningExp;
+			const latestExp =
+				jobs.find((j) => j.direction === 'export' && j.status === 'running') ??
+				jobs.find((j) => j.direction === 'export' && j.status === 'completed');
+			if (latestExp && (!activeExportJob || activeExportJob.status !== 'running')) {
+				activeExportJob = latestExp;
+			}
 			const runningImp = jobs.find((j) => j.direction === 'import' && j.status === 'running');
 			if (runningImp) activeImportJob = runningImp;
 		}
@@ -882,14 +886,14 @@
 						</div>
 
 						<div class="mig-toggles">
-							<Toggle bind:checked={exportIncludeVolumes} label="Include persistent volumes & managed git sources" />
-							<Toggle bind:checked={exportIncludeDevDb} label="Include tenant dev databases (pg_dumpall)" />
-							<Toggle bind:checked={exportIncludeStatic} label={`Include static sites (${status.data_dir}/static)`} />
-							<Toggle bind:checked={exportIncludeEdge} label={`Include edge function artifacts (${status.data_dir}/edge)`} />
-							<Toggle bind:checked={exportIncludeTraefik} label="Include Traefik dynamic route files" />
-							<Toggle bind:checked={exportIncludeRegistry} label="Include local OCI registry blobs (large)" />
-							<Toggle bind:checked={exportEnableMaint} label="Enable read-only maintenance mode before dump (recommended)" />
-							<Toggle bind:checked={exportUploadS3} label="Also upload bundle to S3 / Cloudflare R2" />
+							<Checkbox bind:checked={exportIncludeVolumes} label="Include persistent volumes & managed git sources" />
+							<Checkbox bind:checked={exportIncludeDevDb} label="Include tenant dev databases (pg_dumpall)" />
+							<Checkbox bind:checked={exportIncludeStatic} label={`Include static sites (${status.data_dir}/static)`} />
+							<Checkbox bind:checked={exportIncludeEdge} label={`Include edge function artifacts (${status.data_dir}/edge)`} />
+							<Checkbox bind:checked={exportIncludeTraefik} label="Include Traefik dynamic route files" />
+							<Checkbox bind:checked={exportIncludeRegistry} label="Include local OCI registry blobs (large)" />
+							<Checkbox bind:checked={exportEnableMaint} label="Enable read-only maintenance mode before dump (recommended)" />
+							<Checkbox bind:checked={exportUploadS3} label="Also upload bundle to S3 / Cloudflare R2" />
 						</div>
 
 						{#if exportUploadS3 && !status.s3_configured}
@@ -982,7 +986,7 @@
 								<TextField id="proj-exp-pass" type="password" bind:value={projExportPassphrase} placeholder="Passphrase for target import" />
 							</FormField>
 						</div>
-						<Toggle bind:checked={projExportIncludeVolumes} label="Include project volume data & static files" />
+						<Checkbox bind:checked={projExportIncludeVolumes} label="Include project volume data & static files" />
 						<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
 							{#if projExportResult}
 								<Button variant="secondary" size="sm" onclick={() => handleDownloadBundle(projExportResult!.id)}>
@@ -1067,17 +1071,17 @@
 									</div>
 								</div>
 							{:else}
-								<Toggle bind:checked={importUseCustomS3} label="Override server S3 credentials" />
+								<Checkbox bind:checked={importUseCustomS3} label="Override server S3 credentials" />
 							{/if}
 						{/if}
 
 						<div class="mig-toggles">
-							<Toggle bind:checked={importRestoreDb} label="Restore PostgreSQL database (replaces existing data)" />
-							<Toggle bind:checked={importRestoreFiles} label="Restore persistent volumes, static sites, edge & Traefik files" />
-							<Toggle bind:checked={importRestoreDevDb} label="Restore tenant dev databases (if present in bundle)" />
-							<Toggle bind:checked={importAutoReconcile} label="Automatically reconcile Docker Swarm services after restore" />
-							<Toggle bind:checked={importRebuildGit} label="Rebuild missing Git images when absent from registry" />
-							<Toggle bind:checked={importAllowKeyMismatch} label="Allow SECRET_KEY mismatch (emergency only; encrypted envs won't decrypt)" />
+							<Checkbox bind:checked={importRestoreDb} label="Restore PostgreSQL database (replaces existing data)" />
+							<Checkbox bind:checked={importRestoreFiles} label="Restore persistent volumes, static sites, edge & Traefik files" />
+							<Checkbox bind:checked={importRestoreDevDb} label="Restore tenant dev databases (if present in bundle)" />
+							<Checkbox bind:checked={importAutoReconcile} label="Automatically reconcile Docker Swarm services after restore" />
+							<Checkbox bind:checked={importRebuildGit} label="Rebuild missing Git images when absent from registry" />
+							<Checkbox bind:checked={importAllowKeyMismatch} label="Allow SECRET_KEY mismatch (emergency only; encrypted envs won't decrypt)" />
 						</div>
 
 						<div style="display:flex;justify-content:flex-end;">
@@ -1119,7 +1123,7 @@
 						<div style="margin-bottom:12px;"><InlineAlert tone="error">{reconcileError}</InlineAlert></div>
 					{/if}
 					<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
-						<Toggle bind:checked={reconcileRebuildGit} label="Rebuild missing git images if absent from registry" />
+						<Checkbox bind:checked={reconcileRebuildGit} label="Rebuild missing git images if absent from registry" />
 						<div style="display:flex;gap:8px;">
 							<Button variant="secondary" onclick={() => runReconcile(true)} disabled={reconcileBusy}>
 								Dry Run Preview
@@ -1214,8 +1218,8 @@
 							</FormField>
 						</div>
 						<div class="mig-toggles">
-							<Toggle bind:checked={projImportIncludeVolumes} label="Restore volume files" />
-							<Toggle bind:checked={projImportReconcile} label="Reconcile Swarm services immediately after import" />
+							<Checkbox bind:checked={projImportIncludeVolumes} label="Restore volume files" />
+							<Checkbox bind:checked={projImportReconcile} label="Reconcile Swarm services immediately after import" />
 						</div>
 						<div style="display:flex;justify-content:flex-end;">
 							<Button onclick={handleImportProject} disabled={projImportBusy || !projImportStorageKey}>
@@ -1326,9 +1330,9 @@
 					{/if}
 
 					<div class="mig-toggles" style="margin-bottom:14px;">
-						<Toggle bind:checked={decommStopWorkloads} label="Scale origin Swarm workloads to 0 and mark stopped (keeps DB/volumes intact)" />
-						<Toggle bind:checked={decommRevokeTokens} label="Revoke all unused one-time migration pull tokens" />
-						<Toggle bind:checked={decommCleanupBundles} label="Remove cached .shpmig archive files in migrations directory" />
+						<Checkbox bind:checked={decommStopWorkloads} label="Scale origin Swarm workloads to 0 and mark stopped (keeps DB/volumes intact)" />
+						<Checkbox bind:checked={decommRevokeTokens} label="Revoke all unused one-time migration pull tokens" />
+						<Checkbox bind:checked={decommCleanupBundles} label="Remove cached .shpmig archive files in migrations directory" />
 					</div>
 
 					<div style="display:flex;justify-content:flex-end;">
@@ -1375,12 +1379,12 @@
 									</Button>
 									{#if (j.direction === 'export' || j.direction === 'project_export') && j.status === 'completed'}
 										<Button variant="ghost" size="sm" onclick={() => handleDownloadBundle(j.id)}>
-											<Download size={13} />
+											<Download size={13} /> Download
 										</Button>
 									{/if}
 									{#if j.direction === 'export' && j.status === 'completed'}
-										<Button variant="ghost" size="sm" onclick={() => openTokenModal(j.id)}>
-											<KeyRound size={13} />
+										<Button variant="secondary" size="sm" onclick={() => openTokenModal(j.id)}>
+											<KeyRound size={13} /> Pull URL
 										</Button>
 									{/if}
 									{#if j.status !== 'running'}
@@ -1500,7 +1504,7 @@
 <style>
 	.mig-stats {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
 		gap: 12px;
 	}
 	.mig-grid {
@@ -1533,12 +1537,12 @@
 	}
 	.mig-two-col {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
 		gap: 12px;
 	}
 	.mig-toggles {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
 		gap: 10px;
 		padding: 12px;
 		border-radius: var(--radius-md);
