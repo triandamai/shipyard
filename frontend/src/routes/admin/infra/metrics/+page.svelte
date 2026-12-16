@@ -564,7 +564,7 @@
 
 	.detail-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+		grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
 		gap: 16px;
 	}
 	.detail-sec {
@@ -616,6 +616,10 @@
 	@media (max-width: 640px) {
 		.metrics-grid { grid-template-columns: 1fr 1fr; }
 		.detail-grid { grid-template-columns: 1fr; }
-		.disk-row { flex-wrap: wrap; gap: 6px; }
+		.disk-row { flex-wrap: wrap; gap: 6px; padding: 10px 14px; }
+		.disk-mount { min-width: 0; max-width: none; flex: 1 1 100%; }
+	}
+	@media (max-width: 480px) {
+		.metrics-grid { grid-template-columns: 1fr; }
 	}
 </style>

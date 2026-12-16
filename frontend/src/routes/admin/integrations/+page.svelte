@@ -1258,6 +1258,8 @@ SHIPYARD_KEY={createdKeyInfo.key}</pre>
 		display: flex;
 		flex-direction: column;
 		gap: 16px;
+		min-width: 0;
+		overflow: hidden;
 	}
 
 	.card-header {
@@ -1392,6 +1394,7 @@ SHIPYARD_KEY={createdKeyInfo.key}</pre>
 		display: flex;
 		flex-direction: column;
 		gap: 10px;
+		min-width: 0;
 	}
 
 	.column-header {
@@ -1400,6 +1403,7 @@ SHIPYARD_KEY={createdKeyInfo.key}</pre>
 		justify-content: space-between;
 		font-size: 11px;
 		gap: 8px;
+		flex-wrap: wrap;
 	}
 
 	.column-title {
@@ -1463,6 +1467,8 @@ SHIPYARD_KEY={createdKeyInfo.key}</pre>
 		border-radius: var(--radius-md);
 		background: var(--bg-elevated);
 		border: 1px solid var(--border);
+		min-width: 0;
+		flex-wrap: wrap;
 	}
 
 	.item-main {
@@ -1490,10 +1496,16 @@ SHIPYARD_KEY={createdKeyInfo.key}</pre>
 	.truncate-url {
 		font-family: var(--font-mono);
 		font-size: 11px;
-		max-width: 220px;
+		max-width: min(220px, 100%);
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
+	}
+
+	@media (max-width: 639px) {
+		.integration-card {
+			padding: 14px;
+		}
 	}
 
 	.org-slug {

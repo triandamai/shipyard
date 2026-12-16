@@ -272,6 +272,10 @@
 		background: var(--md-sys-color-surface-container-low);
 	}
 	@media (max-width: 639px) {
+		.ui-data-table-toolbar { padding: 10px 12px; gap: 8px; }
 		.ui-data-table-search { width: 100%; margin-left: 0; }
+		.ui-data-table-el thead th,
+		.ui-data-table-el :global(td) { padding: 10px 12px; }
+		:global(.ui-data-table) :global(.ui-pagination) { padding: 10px 12px; }
 	}
 </style>

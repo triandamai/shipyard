@@ -127,5 +127,12 @@
 	@media (max-width: 639px) {
 		.ui-hero { padding: 20px; border-radius: var(--radius-lg); }
 		.ui-hero-title { font-size: 20px; }
+		.ui-hero-shape--a {
+			right: 0;
+			top: -36px;
+			width: 130px;
+			height: 130px;
+			transform: none;
+		}
 	}
 </style>

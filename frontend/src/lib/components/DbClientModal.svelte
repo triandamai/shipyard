@@ -1380,9 +1380,28 @@
 		.browser-layout { flex-direction: column; }
 		.browser-sidebar {
 			width: 100%;
-			max-height: 190px;
+			max-height: 170px;
 			border-right: none;
 			border-bottom: 1px solid var(--border);
 		}
+	}
+	@media (max-width: 639px) {
+		dialog.studio-dialog,
+		dialog.studio-dialog.connected {
+			width: 100vw;
+			max-width: 100vw;
+			height: 100dvh;
+			max-height: 100dvh;
+			margin: 0;
+			border-radius: 0;
+			border: none;
+		}
+		.modal-header { padding: 10px 12px; }
+		.conn-bar,
+		.workspace-subhdr,
+		.editor-toolbar { padding: 8px 12px; }
+		.workspace-pad,
+		.cm-wrap { padding: 10px 12px; }
+		.history-select { max-width: 100%; }
 	}
 </style>

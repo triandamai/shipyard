@@ -371,4 +371,13 @@
 		color: var(--text-dim) !important;
 		font-style: italic;
 	}
+
+	@media (max-width: 639px) {
+		.db-res-meta { padding: 8px 10px; gap: 8px; }
+		.db-res-meta-right { width: 100%; justify-content: space-between; }
+		.db-res-filter { flex: 1 1 140px; }
+		.db-res-filter input { width: 100%; min-width: 0; }
+		.db-res-table th,
+		.db-res-table td { padding: 6px 8px; max-width: 220px; }
+	}
 </style>

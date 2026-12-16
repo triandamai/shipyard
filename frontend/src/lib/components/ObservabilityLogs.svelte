@@ -539,15 +539,17 @@
 						<span class="obs-detail-stats">{selectedLines.length} {selectedLines.length === 1 ? 'line' : 'lines'} &middot; {formatBytes(selected.message)}</span>
 					</div>
 					<div class="obs-detail-head-actions">
-						<Button
-							variant="ghost"
-							size="icon"
-							aria-label={detailExpanded ? 'Collapse details' : 'Expand details'}
-							title={detailExpanded ? 'Collapse panel' : 'Expand panel'}
-							onclick={() => (detailExpanded = !detailExpanded)}
-						>
-							{#if detailExpanded}<Minimize2 size={14} />{:else}<Maximize2 size={14} />{/if}
-						</Button>
+						<span class="obs-detail-expand-btn">
+							<Button
+								variant="ghost"
+								size="icon"
+								aria-label={detailExpanded ? 'Collapse details' : 'Expand details'}
+								title={detailExpanded ? 'Collapse panel' : 'Expand panel'}
+								onclick={() => (detailExpanded = !detailExpanded)}
+							>
+								{#if detailExpanded}<Minimize2 size={14} />{:else}<Maximize2 size={14} />{/if}
+							</Button>
+						</span>
 						<Button variant="ghost" size="icon" aria-label="Close details" onclick={() => (selected = null)}><X size={15} /></Button>
 					</div>
 				</div>
@@ -1052,6 +1054,7 @@
 		}
 	}
 	@media (max-width: 639px) {
+		.obs-toolbar { padding: 8px 10px; gap: 6px; }
 		.obs-toolbar-end { margin-left: 0; width: 100%; justify-content: space-between; }
 		.obs-search, .obs-select { max-width: none; flex: 1 1 100%; }
 		.obs-volume { flex-direction: column; }
@@ -1060,7 +1063,21 @@
 		.obs-console-head { display: none; }
 		.obs-row { grid-template-columns: auto auto 1fr; row-gap: 2px; }
 		.obs-cell-msg { grid-column: 1 / -1; }
-		.obs-detail { width: 100%; }
+		.obs-detail,
+		.obs-detail.obs-detail--wide {
+			position: fixed;
+			inset: 0;
+			width: 100%;
+			min-width: 0;
+			max-width: 100%;
+			height: 100dvh;
+			border-radius: 0;
+			border: none;
+			z-index: 90;
+		}
+		.obs-detail-expand-btn { display: none; }
+		.obs-detail-head { padding: 10px 12px; }
+		.obs-detail-body { padding: 12px; }
 		.obs-subbar { overflow-x: auto; flex-wrap: nowrap; }
 	}
 </style>

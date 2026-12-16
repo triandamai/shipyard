@@ -585,7 +585,7 @@
 
 	.pl-grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+		grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
 		gap: 18px;
 	}
 	.pl-sk-gap { height: 10px; }
@@ -603,6 +603,7 @@
 		justify-content: space-between;
 		align-items: flex-start;
 		gap: 12px;
+		flex-wrap: wrap;
 	}
 	.pl-identity {
 		display: flex;
@@ -737,5 +738,7 @@
 	@media (max-width: 480px) {
 		.pl-grid { grid-template-columns: 1fr; }
 		.pl-form-grid { grid-template-columns: 1fr; }
+		.pl-limits-grid { grid-template-columns: 1fr; }
+		.pl-hdr, .pl-body { padding: 14px; }
 	}
 </style>

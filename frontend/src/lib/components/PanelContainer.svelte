@@ -4,7 +4,7 @@
 
 	let panelStack = $derived($uiStore.panelStack);
 
-	let topPanelZIndex = $derived(60 + (panelStack.length - 1) * 2);
+	let topPanelZIndex = $derived(80 + (panelStack.length - 1) * 2);
 	let scrimZIndex    = $derived(topPanelZIndex - 1);
 
 	function handleScrimKey(e: KeyboardEvent) {
@@ -27,7 +27,7 @@
 		<SlidePanel
 			title={entry.title}
 			onClose={() => uiStore.removePanel(entry.id)}
-			zIndex={60 + i * 2}
+			zIndex={80 + i * 2}
 		>
 			{#snippet children()}
 				{@const Comp = entry.component}

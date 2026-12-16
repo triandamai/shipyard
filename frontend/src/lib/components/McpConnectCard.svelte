@@ -32,7 +32,7 @@
 
 	const clientOptions: SegmentedOption[] = [
 		{ id: 'claude', label: 'Claude Code' },
-		{ id: 'cursor', label: 'Cursor / Antigravity' },
+		{ id: 'cursor', label: 'Cursor / IDE' },
 		{ id: 'nomi', label: 'Nomi' }
 	];
 
@@ -232,5 +232,18 @@
 		gap: 7px;
 		font-size: 12px;
 		color: var(--text-muted);
+	}
+	@media (max-width: 639px) {
+		.mcp-url-pill {
+			width: 100%;
+			justify-content: space-between;
+		}
+		.mcp-controls {
+			gap: 8px;
+		}
+		.mcp-code {
+			max-width: 100%;
+			padding: 10px 12px;
+		}
 	}
 </style>

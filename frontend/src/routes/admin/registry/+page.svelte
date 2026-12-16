@@ -528,7 +528,7 @@
 	.reg-config-row { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
 	.reg-config-row:last-child { border-bottom: none; }
 	.reg-config-key { width: 140px; flex-shrink: 0; color: var(--text-secondary); font-weight: 500; }
-	.reg-config-val { font-family: var(--font-mono); font-size: 12px; color: var(--text-primary); background: var(--bg-elevated); padding: 2px 8px; border-radius: var(--radius-sm); }
+	.reg-config-val { font-family: var(--font-mono); font-size: 12px; color: var(--text-primary); background: var(--bg-elevated); padding: 2px 8px; border-radius: var(--radius-sm); max-width: 100%; overflow-wrap: anywhere; }
 
 	/* ── Section ── */
 	.reg-section { display: flex; flex-direction: column; gap: 10px; }
@@ -536,12 +536,12 @@
 	/* ── Settings Card ── */
 	.reg-settings-card { padding: 18px 20px; display: flex; flex-direction: column; gap: 16px; }
 	.reg-settings-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
-	.reg-settings-title-wrap { flex: 1; min-width: 260px; }
+	.reg-settings-title-wrap { flex: 1; min-width: 0; }
 	.reg-settings-title { font-size: 14px; font-weight: 600; color: var(--text-primary); margin: 0 0 4px; }
 	.reg-settings-desc { font-size: 12.5px; color: var(--text-muted); line-height: 1.5; margin: 0; }
 	.reg-settings-toggle-wrap { display: flex; align-items: center; gap: 10px; padding-top: 2px; }
 	.reg-toggle-label { font-size: 12.5px; font-weight: 500; color: var(--text-secondary); white-space: nowrap; }
-	.reg-settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+	.reg-settings-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 16px; }
 	.reg-field-wrap { display: flex; flex-direction: column; }
 	.reg-settings-actions { display: flex; align-items: center; gap: 10px; margin-top: 4px; flex-wrap: wrap; }
 
@@ -570,7 +570,7 @@
 	.reg-repo-sublist { margin: 0 0 0 18px; }
 
 	@media (max-width: 768px) {
-		.page { padding: 16px; }
+		.page { padding: 4px 0 32px; }
 	}
 	@media (max-width: 600px) {
 		.reg-config-row { flex-direction: column; align-items: flex-start; gap: 4px; }

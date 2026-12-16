@@ -764,7 +764,9 @@
 	.dormant-msg { display: inline-flex; align-items: center; gap: 8px; }
 	.canvas-container {
 		width: 100%;
-		height: 100vh;
+		height: 100%;
+		flex: 1;
+		min-height: 0;
 		display: flex;
 		flex-direction: column;
 		overflow: hidden;
@@ -858,6 +860,18 @@
 			display: none;
 		}
 		.appbar-mode-wrap { display: none; }
+		.canvas-appbar {
+			height: 52px;
+			padding: 0 10px;
+			gap: 6px;
+			overflow-x: auto;
+			scrollbar-width: none;
+		}
+		.canvas-appbar::-webkit-scrollbar { display: none; }
+		.breadcrumb-org-link,
+		.breadcrumb-separator { display: none; }
+		.project-btn { padding: 5px 10px; font-size: 12.5px; }
+		.project-name { max-width: 120px; }
 	}
 
 	.canvas-wrapper :global(.svelte-flow__controls) {

@@ -1443,4 +1443,12 @@
 		.studio-sidebar { max-height: 280px; min-height: 0; }
 		.clear-logs-custom-range { grid-template-columns: 1fr; }
 	}
+	@media (max-width: 639px) {
+		.studio-sidebar { max-height: 220px; }
+		.workspace-hdr,
+		.workspace-body { padding: 10px 12px; }
+		.workspace-controls { width: 100%; min-width: 0; }
+		.sql-studio { min-height: 360px; }
+		.history-select { max-width: 100%; flex: 1 1 160px; }
+	}
 </style>

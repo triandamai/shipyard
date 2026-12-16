@@ -153,4 +153,11 @@
 		border-top: 1px solid var(--border);
 		background: var(--md-sys-color-surface-container-low);
 	}
+	@media (max-width: 639px) {
+		.ui-modal-scrim { padding: 10px; }
+		.ui-modal { border-radius: var(--radius-lg); max-height: calc(100dvh - 20px); }
+		.ui-modal-header { padding: 16px 16px 10px; font-size: 16.5px; }
+		.ui-modal-body { padding: 4px 16px 16px; }
+		.ui-modal-footer { padding: 12px 16px 16px; flex-wrap: wrap; }
+	}
 </style>
