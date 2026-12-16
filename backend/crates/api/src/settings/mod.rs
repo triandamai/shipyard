@@ -188,6 +188,8 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/db/tables/:table_name/rows", get(list_table_rows))
         .route("/admin/db/tables/:table_name/rows/:pk_value", axum::routing::patch(update_table_row).delete(delete_table_row))
         .route("/admin/db/logs/clear", post(clear_db_logs))
+        .route("/admin/db/users", get(list_db_users))
+        .route("/admin/db/query", post(run_admin_db_query))
         .route("/admin/sandbox/preview-dns", get(get_sandbox_preview_dns).put(set_sandbox_preview_dns_owner))
         .route("/admin/sandbox/preview-dns/sync", post(sync_sandbox_preview_dns))
 }
@@ -2622,6 +2624,33 @@ struct DbRowUpdateRequest {
     updates: std::collections::HashMap<String, serde_json::Value>,
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+struct DbRoleInfo {
+    name: String,
+    is_superuser: bool,
+    can_login: bool,
+    can_create_db: bool,
+    can_create_role: bool,
+    bypass_rls: bool,
+    conn_limit: i32,
+    valid_until: Option<String>,
+    member_of: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminDbQueryRequest {
+    sql: String,
+}
+
+#[derive(Debug, Serialize)]
+struct AdminDbQueryResponse {
+    columns: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+    row_count: usize,
+    truncated: bool,
+    execution_time_ms: u128,
+}
+
 /// Validate that a table exists in the public schema; return an error if not.
 async fn require_table(db: &sqlx::PgPool, table_name: &str) -> Result<(), ApiAppError> {
     let exists: Option<(bool,)> = sqlx::query_as(
@@ -2996,6 +3025,113 @@ async fn drop_db_table(
     Ok(Json(ApiResponse::ok(serde_json::json!({
         "message": format!("Table '{}' dropped", table_name)
     }))))
+}
+
+/// GET /admin/db/users — list PostgreSQL roles and group memberships.
+async fn list_db_users(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<ApiResponse<Vec<DbRoleInfo>>>, ApiAppError> {
+    require_owner(auth.user_id, &state.db).await?;
+
+    let roles = sqlx::query_as::<_, DbRoleInfo>(
+        r#"
+        SELECT
+            r.rolname::text AS name,
+            r.rolsuper AS is_superuser,
+            r.rolcanlogin AS can_login,
+            r.rolcreatedb AS can_create_db,
+            r.rolcreaterole AS can_create_role,
+            r.rolbypassrls AS bypass_rls,
+            r.rolconnlimit AS conn_limit,
+            r.rolvaliduntil::text AS valid_until,
+            COALESCE(
+                ARRAY(
+                    SELECT g.rolname::text
+                    FROM pg_auth_members m
+                    JOIN pg_roles g ON g.oid = m.roleid
+                    WHERE m.member = r.oid
+                    ORDER BY g.rolname
+                ),
+                ARRAY[]::text[]
+            ) AS member_of
+        FROM pg_roles r
+        WHERE r.rolname NOT LIKE 'pg_%'
+        ORDER BY r.rolsuper DESC, r.rolcanlogin DESC, r.rolname ASC
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    Ok(Json(ApiResponse::ok(roles)))
+}
+
+/// POST /admin/db/query — execute an ad-hoc SQL query against the platform PostgreSQL database.
+async fn run_admin_db_query(
+    auth: AuthUser,
+    State(state): State<AppState>,
+    Json(body): Json<AdminDbQueryRequest>,
+) -> Result<Json<ApiResponse<AdminDbQueryResponse>>, ApiAppError> {
+    use sqlx::{Column, Row, TypeInfo};
+    use std::time::{Duration, Instant};
+
+    require_owner(auth.user_id, &state.db).await?;
+
+    let sql = body.sql.trim();
+    if sql.is_empty() {
+        return Err(ApiAppError(AppError::BadRequest("Query cannot be empty".to_string())));
+    }
+
+    const ADMIN_QUERY_ROW_LIMIT: usize = 1000;
+    let start = Instant::now();
+    let rows = tokio::time::timeout(Duration::from_secs(30), sqlx::query(sql).fetch_all(&state.db))
+        .await
+        .map_err(|_| ApiAppError(AppError::BadRequest("Query timed out after 30 seconds".to_string())))?
+        .map_err(|e| {
+            let msg = e.to_string();
+            let formatted_msg = if msg.contains("does not exist") && msg.contains("column \"") {
+                format!("{msg}\n\nHint: In PostgreSQL, string and UUID values must use single quotes ('...'). Double quotes (\"...\") are reserved for column or table names.")
+            } else {
+                msg
+            };
+            ApiAppError(AppError::BadRequest(formatted_msg))
+        })?;
+    let elapsed_ms = start.elapsed().as_millis();
+
+    let columns: Vec<String> = rows
+        .first()
+        .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
+        .unwrap_or_default();
+
+    let truncated = rows.len() > ADMIN_QUERY_ROW_LIMIT;
+    let take = rows.len().min(ADMIN_QUERY_ROW_LIMIT);
+
+    let result_rows = rows[..take]
+        .iter()
+        .map(|row| {
+            row.columns()
+                .iter()
+                .enumerate()
+                .map(|(i, col)| crate::dbclient::pg_value_to_json(row, i, col.type_info().name()))
+                .collect()
+        })
+        .collect();
+
+    tracing::info!(
+        user_id = %auth.user_id,
+        elapsed_ms,
+        row_count = take,
+        "Admin DB SQL query executed"
+    );
+
+    Ok(Json(ApiResponse::ok(AdminDbQueryResponse {
+        columns,
+        rows: result_rows,
+        row_count: take,
+        truncated,
+        execution_time_ms: elapsed_ms,
+    })))
 }
 
 // ── Log entries range cleanup ─────────────────────────────────────────────────

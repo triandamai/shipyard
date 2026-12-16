@@ -1235,12 +1235,10 @@
 
 <!-- ─── DB Client Modal ───────────────────────────────────────────────── -->
 {#if showDbClient && service}
-	<div use:portal>
-		<DbClientModal
-			serviceId={serviceId}
-			onClose={() => showDbClient = false}
-		/>
-	</div>
+	<DbClientModal
+		serviceId={serviceId}
+		onClose={() => showDbClient = false}
+	/>
 {/if}
 
 <!-- ─── Exec Terminal ─────────────────────────────────────────────────── -->
@@ -1399,9 +1397,9 @@
 							Monitor
 						</Button>
 					{/if}
-					<Button variant="secondary" size="sm" onclick={() => showDbClient = true} title="Open database client">
+					<Button variant="secondary" size="sm" onclick={() => showDbClient = true} title="Open Database Studio">
 						<Database size={12} />
-						DB Client
+						Database Studio
 					</Button>
 					{#if canDuplicate}
 						<Button variant="secondary" size="sm" onclick={() => showDuplicate = true} title="Copy this service's configuration into a new service">

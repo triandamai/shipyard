@@ -797,6 +797,14 @@ class ApiClient {
 		return this.post(`/services/${serviceId}/db/query`, body);
 	}
 
+	async getAdminDbUsers(): Promise<ApiResponse<import('./types').DbRoleInfo[]>> {
+		return this.get('/admin/db/users');
+	}
+
+	async runAdminDbQuery(sql: string): Promise<ApiResponse<import('./types').DbQueryResult>> {
+		return this.post('/admin/db/query', { sql });
+	}
+
 	// ─── Git Providers ──────────────────────────────────────────────────────────
 	async listGitProviders(orgId: string): Promise<ApiResponse<import('./types').GitProvider[]>> {
 		return this.get(`/orgs/${orgId}/git-providers`);
