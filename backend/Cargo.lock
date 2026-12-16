@@ -3848,6 +3848,7 @@ dependencies = [
  "shipyard-docker-worker",
  "shipyard-engine",
  "shipyard-git",
+ "shipyard-mcp",
  "shipyard-mqtt",
  "shipyard-observability",
  "shipyard-openapi",
@@ -4026,6 +4027,24 @@ dependencies = [
  "serde",
  "serde_json",
  "shipyard-common",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "shipyard-mcp"
+version = "0.0.43"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "axum",
+ "chrono",
+ "dashmap",
+ "futures",
+ "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

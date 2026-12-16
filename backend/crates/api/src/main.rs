@@ -38,7 +38,7 @@ use shipyard_api::{
     admin, alerts, auth, cache, compose, email, error, routes, setup, orgs, projects, services,
     resources, containers, deployments, topology, logs, middleware, templates, webhooks, settings,
     shorthand, dbclient, static_site, git_providers, billing, nodes, plans, provisioning, compute,
-    edge_functions, artifactory, artifact_source, sandbox_runtime, dormancy, integration, static_deployments,
+    edge_functions, artifactory, artifact_source, sandbox_runtime, dormancy, integration, mcp, static_deployments,
     node_metrics, AppState, OAuthStates
 };
 
@@ -398,6 +398,10 @@ async fn async_main() {
     let tls_cert = config.tls.cert_path.clone();
 
     // ── CORS ──────────────────────────────────────────────────────────────────
+    let mcp_exposed_headers = [
+        axum::http::header::HeaderName::from_static("mcp-session-id"),
+        axum::http::header::HeaderName::from_static("mcp-protocol-version"),
+    ];
     let cors = {
         let origins = &config.server.cors_allowed_origins;
         if origins.iter().any(|o| o == "*") {
@@ -405,6 +409,7 @@ async fn async_main() {
                 .allow_origin(Any)
                 .allow_methods(Any)
                 .allow_headers(Any)
+                .expose_headers(mcp_exposed_headers.clone())
         } else {
             let parsed: Vec<HeaderValue> = origins
                 .iter()
@@ -414,6 +419,7 @@ async fn async_main() {
                 .allow_origin(AllowOrigin::list(parsed))
                 .allow_methods(Any)
                 .allow_headers(Any)
+                .expose_headers(mcp_exposed_headers)
         }
     };
 
@@ -896,6 +902,10 @@ async fn async_main() {
                 middleware::maintenance::maintenance_gate_middleware,
             )),
         )
+        // Model Context Protocol (MCP) Streamable HTTP server for agents & Nomi
+        .nest("/mcp", mcp::routes())
+        .nest("/api/mcp", mcp::routes())
+        .nest("/openapi/v1/mcp", mcp::routes())
         // Public Open API — mounted separately so it can use its own state/auth.
         .nest_service("/openapi/v1", openapi)
         .layer(axum_middleware::from_fn(middleware::rate_limit::rate_limit))
@@ -1133,7 +1143,7 @@ async fn write_shipyard_traefik_config(
         certResolver: {cert_resolver}
 
     shipyard-openapi:
-      rule: "Host(`{domain}`) && (PathPrefix(`/openapi`) || PathPrefix(`/integration`) || PathPrefix(`/integrations`) || (PathPrefix(`/orgs`) && PathRegexp(`/orgs/[^/]+/apps`)) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_int_`))"
+      rule: "Host(`{domain}`) && (PathPrefix(`/mcp`) || PathPrefix(`/openapi`) || PathPrefix(`/integration`) || PathPrefix(`/integrations`) || (PathPrefix(`/orgs`) && PathRegexp(`/orgs/[^/]+/apps`)) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_int_`))"
       entryPoints: [{entrypoint_https}]
       service: shipyard-backend
       tls:

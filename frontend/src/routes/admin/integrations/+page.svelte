@@ -32,6 +32,7 @@
 		ConfirmDialog
 	} from '$lib/components/ui';
 	import api from '$lib/api/client';
+	import McpConnectCard from '$lib/components/McpConnectCard.svelte';
 	import type {
 		Integration,
 		CreatedIntegrationKey,
@@ -505,6 +506,8 @@
 			{error}
 		</InlineAlert>
 	{/if}
+
+	<McpConnectCard mode="integration" />
 
 	<!-- Main Content Area -->
 	{#if loading && integrations.length === 0}
