@@ -75,6 +75,7 @@ export interface AdminOrg {
 	tier: string | null;
 	sub_status: string | null;
 	member_count: number;
+	project_count?: number;
 	node_count: number;
 	created_at: string;
 }

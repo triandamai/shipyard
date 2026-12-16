@@ -894,6 +894,14 @@ class ApiClient {
 		return this.request('PATCH', `/admin/orgs/${orgId}`, body);
 	}
 
+	deleteAdminOrg(orgId: string): Promise<ApiResponse<{ deleted: boolean; report?: unknown }>> {
+		return this.request('DELETE', `/admin/orgs/${orgId}`);
+	}
+
+	deleteAdminProject(projectId: string): Promise<ApiResponse<{ deleted: boolean; report?: unknown }>> {
+		return this.request('DELETE', `/admin/projects/${projectId}`);
+	}
+
 	getAdminOrgQuota(orgId: string): Promise<ApiResponse<OrgQuota>> {
 		return this.request('GET', `/admin/orgs/${orgId}/quota`);
 	}

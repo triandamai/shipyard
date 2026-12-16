@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { get } from 'svelte/store';
 	import { goto } from '$app/navigation';
 	import { api } from '$lib/api/client';
 	import { orgStore } from '$lib/stores/org.store';
 	import type { AdminOrg, OrgQuota } from '$lib/api/types';
+	import { Trash2 } from '@lucide/svelte';
 	import {
 		DataTable,
 		Avatar,
@@ -11,6 +13,7 @@
 		StatusDot,
 		Button,
 		Modal,
+		ConfirmDialog,
 		FormField,
 		TextField,
 		PageHeader,
@@ -21,6 +24,11 @@
 	let loading = $state(true);
 	let error = $state<string | null>(null);
 	let patchingId = $state<string | null>(null);
+
+	// ── Delete org modal ──────────────────────────────────────────────────────
+	let deleteConfirmOpen = $state(false);
+	let deleteTarget = $state<AdminOrg | null>(null);
+	let deleteError = $state('');
 
 	// ── Quota modal ───────────────────────────────────────────────────────────
 	// NOTE: a type="number" TextField numerically coerces its bound value on
@@ -76,6 +84,31 @@
 		await api.patchAdminOrg(org.id, { sub_status: next });
 		await load();
 		patchingId = null;
+	}
+
+	function promptDeleteOrg(org: AdminOrg) {
+		deleteTarget = org;
+		deleteError = '';
+		deleteConfirmOpen = true;
+	}
+
+	async function confirmDeleteOrg() {
+		if (!deleteTarget) return false;
+		const deletedId = deleteTarget.id;
+		deleteError = '';
+		const res = await api.deleteAdminOrg(deletedId);
+		if (res.error) {
+			deleteError = res.error.message;
+			return false;
+		}
+		const st = get(orgStore);
+		const remaining = st.organizations.filter((o) => o.id !== deletedId);
+		orgStore.setOrganizations(remaining);
+		if (st.activeOrg?.id === deletedId) {
+			orgStore.setActiveOrg(remaining[0] ?? null);
+		}
+		await load();
+		return true;
 	}
 
 	function openOrg(org: AdminOrg) {
@@ -237,12 +270,13 @@
 		rowKey={(o) => o.id}
 		searchFields={['name', 'slug']}
 		columns={[
-			{ key: 'org', label: 'Organization', width: '26%' },
-			{ key: 'tier', label: 'Tier', width: '10%' },
-			{ key: 'status', label: 'Status', width: '14%' },
-			{ key: 'members', label: 'Members', width: '9%' },
-			{ key: 'nodes', label: 'Nodes', width: '9%' },
-			{ key: 'created', label: 'Created', width: '12%' },
+			{ key: 'org', label: 'Organization', width: '24%' },
+			{ key: 'tier', label: 'Tier', width: '9%' },
+			{ key: 'status', label: 'Status', width: '12%' },
+			{ key: 'projects', label: 'Projects', width: '8%' },
+			{ key: 'members', label: 'Members', width: '8%' },
+			{ key: 'nodes', label: 'Nodes', width: '8%' },
+			{ key: 'created', label: 'Created', width: '11%' },
 			{ key: 'actions', label: 'Actions', width: '20%' }
 		]}
 		emptyMessage="No organizations yet."
@@ -265,6 +299,7 @@
 						{statusLabel(org.sub_status)}
 					</span>
 				</td>
+				<td class="og-num">{org.project_count ?? 0}</td>
 				<td class="og-num">{org.member_count}</td>
 				<td class="og-num">{org.node_count}</td>
 				<td class="og-date">{new Date(org.created_at).toLocaleDateString()}</td>
@@ -279,6 +314,13 @@
 							onclick={() => toggleSuspend(org)}
 						>
 							{patchingId === org.id ? '…' : org.sub_status === 'suspended' ? 'Restore' : 'Suspend'}
+						</Button>
+						<Button
+							variant="danger-outline"
+							size="sm"
+							onclick={() => promptDeleteOrg(org)}
+						>
+							<Trash2 size={13} /> Delete
 						</Button>
 					</div>
 				</td>
@@ -317,6 +359,19 @@
 	{/snippet}
 </Modal>
 
+{#if deleteTarget}
+	<ConfirmDialog
+		bind:open={deleteConfirmOpen}
+		title={`Delete Organization — ${deleteTarget.name}`}
+		message={`This permanently deletes "${deleteTarget.name}" (${deleteTarget.slug}) and tears down ALL related resources: ${deleteTarget.project_count ?? 0} project(s), all services, Docker workloads and volumes, networks, domains, Cloudflare DNS records, edge functions, static deployments, OCI registry artifacts, and ${deleteTarget.member_count} member association(s). This action cannot be undone.`}
+		confirmLabel="Delete Organization"
+		confirmText={deleteTarget.slug}
+		danger={true}
+		error={deleteError}
+		onConfirm={confirmDeleteOrg}
+	/>
+{/if}
+
 <style>
 	.og-org-cell { display: flex; align-items: center; gap: 9px; min-width: 0; }
 	.og-org-info { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
@@ -325,7 +380,7 @@
 	.og-num { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
 	.og-date { font-size: 11.5px; color: var(--text-dim); white-space: nowrap; }
 	.og-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; }
-	.og-actions { display: flex; justify-content: flex-end; gap: 6px; }
+	.og-actions { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; }
 
 	/* ── Quota modal body ───────────────────────────────────────────────── */
 	.qd-hint { font-size: 11.5px; color: var(--text-dim); margin: 0 0 2px; }

@@ -93,6 +93,10 @@
 		if (id === requestId) loading = false;
 	}
 
+	export async function reload(): Promise<void> {
+		await loadServerPage();
+	}
+
 	$effect(() => {
 		page; currentPageSize; appliedSearch;
 		if (fetchPage) loadServerPage();
