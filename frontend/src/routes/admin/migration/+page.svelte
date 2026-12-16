@@ -226,6 +226,7 @@
 	let importRestoreDb = $state(true);
 	let importRestoreFiles = $state(true);
 	let importRestoreDevDb = $state(true);
+	let importOverwritePlatformConfig = $state(false);
 	let importAllowKeyMismatch = $state(false);
 	let importAutoReconcile = $state(true);
 	let importRebuildGit = $state(false);
@@ -690,6 +691,7 @@
 			restore_db: importRestoreDb,
 			restore_files: importRestoreFiles,
 			restore_dev_db: importRestoreDevDb,
+			overwrite_platform_config: importOverwritePlatformConfig,
 			allow_secret_key_mismatch: importAllowKeyMismatch,
 			auto_reconcile: importAutoReconcile,
 			rebuild_missing_git_images: importRebuildGit
@@ -986,7 +988,7 @@
 							<Checkbox bind:checked={exportIncludeDevDb} label="Include tenant dev databases (pg_dumpall)" />
 							<Checkbox bind:checked={exportIncludeStatic} label={`Include static sites (${status.data_dir}/static)`} />
 							<Checkbox bind:checked={exportIncludeEdge} label={`Include edge function artifacts (${status.data_dir}/edge)`} />
-							<Checkbox bind:checked={exportIncludeTraefik} label="Include Traefik dynamic route files" />
+							<Checkbox bind:checked={exportIncludeTraefik} label="Include Traefik dynamic route files (target server keeps its own shipyard.yml by default on import)" />
 							<Checkbox bind:checked={exportIncludeRegistry} label="Include local OCI registry blobs (large)" />
 							<Checkbox bind:checked={exportEnableMaint} label="Enable read-only maintenance mode before dump (recommended)" />
 							<Checkbox bind:checked={exportUploadS3} label="Also upload bundle to S3 / Cloudflare R2" />
@@ -1173,10 +1175,11 @@
 
 						<div class="mig-toggles">
 							<Checkbox bind:checked={importRestoreDb} label="Restore PostgreSQL database (replaces existing data)" />
-							<Checkbox bind:checked={importRestoreFiles} label="Restore persistent volumes, static sites, edge & Traefik files" />
+							<Checkbox bind:checked={importRestoreFiles} label="Restore persistent volumes, static sites, edge & app Traefik route files" />
 							<Checkbox bind:checked={importRestoreDevDb} label="Restore tenant dev databases (if present in bundle)" />
 							<Checkbox bind:checked={importAutoReconcile} label="Automatically reconcile Docker Swarm services after restore" />
 							<Checkbox bind:checked={importRebuildGit} label="Rebuild missing Git images when absent from registry" />
+							<Checkbox bind:checked={importOverwritePlatformConfig} label="Overwrite this server's platform routing (shipyard.yml & main domain) with source server config (leave unchecked to keep this server's domain & registry)" />
 							<Checkbox bind:checked={importAllowKeyMismatch} label="Allow SECRET_KEY mismatch (emergency only; encrypted envs won't decrypt)" />
 						</div>
 

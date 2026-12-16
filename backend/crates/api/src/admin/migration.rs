@@ -229,6 +229,8 @@ pub struct ImportRequest {
     pub auto_reconcile: bool,
     #[serde(default)]
     pub rebuild_missing_git_images: bool,
+    #[serde(default)]
+    pub overwrite_platform_config: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,6 +247,8 @@ pub struct SetupRestoreRequest {
     pub auto_reconcile: bool,
     #[serde(default)]
     pub rebuild_missing_git_images: bool,
+    #[serde(default)]
+    pub overwrite_platform_config: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -488,6 +492,19 @@ pub(crate) fn safe_storage_filename(name: &str) -> AppResult<String> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+const HOST_PLATFORM_CONFIG_KEYS: &[&str] = &[
+    "main_domain",
+    "traefik_network",
+    "traefik_entrypoint_http",
+    "traefik_entrypoint_https",
+    "traefik_cert_resolver",
+];
+
+pub(crate) fn is_platform_traefik_file(rel: &str) -> bool {
+    let trimmed = rel.trim_matches('/');
+    trimmed.eq_ignore_ascii_case("shipyard.yml") || trimmed.eq_ignore_ascii_case("shipyard.yaml")
 }
 
 pub(crate) fn generate_pull_token() -> (String, String) {
@@ -2011,6 +2028,7 @@ pub async fn setup_restore(
         allow_secret_key_mismatch: req.allow_secret_key_mismatch,
         auto_reconcile: req.auto_reconcile,
         rebuild_missing_git_images: req.rebuild_missing_git_images,
+        overwrite_platform_config: req.overwrite_platform_config,
     };
 
     // During /setup/restore, disable maintenance mode after completion so the operator can sign in immediately.
@@ -2160,8 +2178,9 @@ async fn run_import_pipeline(
     let restore_files = req.restore_files;
     let restore_db = req.restore_db;
     let allow_mismatch = req.allow_secret_key_mismatch;
+    let overwrite_platform_config = req.overwrite_platform_config;
 
-    let extract_result: AppResult<MigrationManifest> = tokio::task::spawn_blocking(move || -> AppResult<MigrationManifest> {
+    let extract_result: AppResult<(MigrationManifest, bool, bool)> = tokio::task::spawn_blocking(move || -> AppResult<(MigrationManifest, bool, bool)> {
         let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
             .map_err(|e| AppError::BadRequest(format!("Invalid ZIP payload inside bundle: {e}")))?;
 
@@ -2187,6 +2206,8 @@ async fn run_import_pipeline(
 
         // Pass 1 (read-only pre-flight): validate EVERY archive entry path and dump presence BEFORE any file writes.
         let mut has_db_dump = false;
+        let mut preserved_platform_traefik = false;
+        let mut overwrote_platform_traefik = false;
         for i in 0..archive.len() {
             let file = archive
                 .by_index(i)
@@ -2268,6 +2289,16 @@ async fn run_import_pipeline(
                         continue;
                     }
                     let dst = safe_extract_path(Path::new(tdir), rel)?;
+                    if is_platform_traefik_file(rel) {
+                        if !overwrite_platform_config {
+                            preserved_platform_traefik = true;
+                            continue;
+                        }
+                        if dst.exists() {
+                            let _ = std::fs::copy(&dst, dst.with_file_name("shipyard.yml.pre-migration.bak"));
+                        }
+                        overwrote_platform_traefik = true;
+                    }
                     if file.is_dir() {
                         std::fs::create_dir_all(&dst).map_err(|e| {
                             AppError::Internal(format!("Mkdir {}: {e}", dst.display()))
@@ -2289,14 +2320,14 @@ async fn run_import_pipeline(
             }
         }
 
-        Ok(manifest)
+        Ok((manifest, preserved_platform_traefik, overwrote_platform_traefik))
     })
     .await
     .map_err(|e| AppError::Internal(format!("Archive extract task error: {e}")))
     .and_then(|r| r);
 
-    let manifest = match extract_result {
-        Ok(m) => m,
+    let (manifest, preserved_platform_traefik, overwrote_platform_traefik) = match extract_result {
+        Ok(v) => v,
         Err(e) => {
             if !prev_maintenance {
                 let _ = set_maintenance_persisted(&state, false, None).await;
@@ -2304,6 +2335,27 @@ async fn run_import_pipeline(
             return Err(e);
         }
     };
+
+    if preserved_platform_traefik {
+        append_job_log(
+            &state,
+            job_id,
+            &mut logs,
+            "info",
+            "Preserved target server's platform Traefik config (shipyard.yml)",
+        )
+        .await;
+    }
+    if overwrote_platform_traefik {
+        append_job_log(
+            &state,
+            job_id,
+            &mut logs,
+            "info",
+            "Replaced platform Traefik config (shipyard.yml) with source bundle version (backup saved to shipyard.yml.pre-migration.bak)",
+        )
+        .await;
+    }
 
     if manifest.secret_key_fingerprint != secret_fingerprint(&state.config.auth.secret_key) {
         warnings.push(
@@ -2349,6 +2401,16 @@ async fn run_import_pipeline(
             }
         }
 
+        let saved_host_settings: Vec<(String, serde_json::Value)> = if !req.overwrite_platform_config {
+            sqlx::query_as("SELECT key, value FROM system_config WHERE key = ANY($1)")
+                .bind(HOST_PLATFORM_CONFIG_KEYS)
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         append_job_log(&state, job_id, &mut logs, "info", "Restoring PostgreSQL database via pg_restore").await;
         if let Err(err_msg) = run_pg_restore_custom(&state.config.database.url, &dump_file).await {
             return Err(AppError::Internal(format!("pg_restore failed: {err_msg}")).into());
@@ -2358,6 +2420,27 @@ async fn run_import_pipeline(
         shipyard_db::run_migrations(&state.db)
             .await
             .map_err(|e| AppError::Database(format!("Post-restore sqlx migrate: {e}")))?;
+
+        if !req.overwrite_platform_config {
+            sqlx::query("DELETE FROM system_config WHERE key = ANY($1)")
+                .bind(HOST_PLATFORM_CONFIG_KEYS)
+                .execute(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+
+            for (k, v) in &saved_host_settings {
+                sqlx::query(
+                    "INSERT INTO system_config (key, value, updated_at) VALUES ($1, $2, NOW())
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+                )
+                .bind(k)
+                .bind(v)
+                .execute(&state.db)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+            }
+        }
+        crate::cache::del(&state.redis, "settings").await;
 
         // Re-upsert active import job & maintenance state because pg_restore replaced DB tables.
         let logs_json = serde_json::to_value(&logs).unwrap_or_else(|_| serde_json::json!([]));
@@ -3904,5 +3987,15 @@ mod tests {
         let err_path =
             normalize_and_validate_pull_url("https://old.example.com/admin/migration").unwrap_err();
         assert!(err_path.to_string().contains("/api/migration/pull/ship_mig_"));
+    }
+
+    #[test]
+    fn identifies_platform_traefik_config_files() {
+        assert!(is_platform_traefik_file("shipyard.yml"));
+        assert!(is_platform_traefik_file("/shipyard.yml"));
+        assert!(is_platform_traefik_file("SHIPYARD.YAML"));
+        assert!(!is_platform_traefik_file("my-app.yml"));
+        assert!(!is_platform_traefik_file("dormant-0193a1b2-c3d4-7e5f-8071-8293a4b5c6d7.yml"));
+        assert!(!is_platform_traefik_file("sub/shipyard.yml"));
     }
 }

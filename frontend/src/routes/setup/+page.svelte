@@ -147,6 +147,7 @@
 	let restoreS3Region = $state('us-east-1');
 	let restoreS3Key = $state('');
 	let restoreAutoReconcile = $state(true);
+	let restoreOverwritePlatformConfig = $state(false);
 	let restoring = $state(false);
 	let restoreError = $state('');
 	let restoreSuccess = $state<{
@@ -241,7 +242,8 @@
 					}
 				: null,
 			s3_key: restoreSource === 's3' ? restoreS3Key.trim() : null,
-			auto_reconcile: restoreAutoReconcile
+			auto_reconcile: restoreAutoReconcile,
+			overwrite_platform_config: restoreOverwritePlatformConfig
 		});
 		restoring = false;
 		if (res.error || !res.data) {
@@ -434,6 +436,7 @@
 										</FormField>
 
 										<Checkbox bind:checked={restoreAutoReconcile} label="Reconcile Docker Swarm services automatically after restore" />
+										<Checkbox bind:checked={restoreOverwritePlatformConfig} label="Overwrite this server's platform routing (shipyard.yml & main domain) with source server config (leave unchecked to keep the domain & registry set during install)" />
 
 										<div class="step-actions step-actions--end">
 											<Button onclick={handleSetupRestore} disabled={restoring}>
