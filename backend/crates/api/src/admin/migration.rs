@@ -1705,6 +1705,8 @@ async fn run_export_task(
             }
 
             let data_root = Path::new(&data_dir);
+            let mut unix_ownership: std::collections::BTreeMap<String, UnixPathOwnership> =
+                std::collections::BTreeMap::new();
             if include_volumes && data_root.exists() {
                 // Org/project volume directories (UUID-named folders) and managed git sources
                 if let Ok(entries) = std::fs::read_dir(data_root) {
@@ -1715,7 +1717,13 @@ async fn run_export_task(
                         }
                         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                             if Uuid::parse_str(name).is_ok() || name == "sources" {
-                                add_dir_to_zip(&mut zip, &p, &format!("data/{name}"), opts)?;
+                                add_dir_to_zip_with_ownership(
+                                    &mut zip,
+                                    &p,
+                                    &format!("data/{name}"),
+                                    opts,
+                                    Some(&mut unix_ownership),
+                                )?;
                             }
                         }
                     }
@@ -1725,14 +1733,26 @@ async fn run_export_task(
             if include_static {
                 let p = data_root.join("static");
                 if p.exists() {
-                    add_dir_to_zip(&mut zip, &p, "data/static", opts)?;
+                    add_dir_to_zip_with_ownership(
+                        &mut zip,
+                        &p,
+                        "data/static",
+                        opts,
+                        Some(&mut unix_ownership),
+                    )?;
                 }
             }
 
             if include_edge {
                 let p = data_root.join("edge");
                 if p.exists() {
-                    add_dir_to_zip(&mut zip, &p, "data/edge", opts)?;
+                    add_dir_to_zip_with_ownership(
+                        &mut zip,
+                        &p,
+                        "data/edge",
+                        opts,
+                        Some(&mut unix_ownership),
+                    )?;
                 }
             }
 
@@ -1750,10 +1770,18 @@ async fn run_export_task(
                 if let Some(tdir) = traefik_dir.as_deref() {
                     let tp = Path::new(tdir);
                     if tp.exists() {
-                        add_dir_to_zip(&mut zip, tp, "traefik", opts)?;
+                        add_dir_to_zip_with_ownership(
+                            &mut zip,
+                            tp,
+                            "traefik",
+                            opts,
+                            Some(&mut unix_ownership),
+                        )?;
                     }
                 }
             }
+
+            write_unix_ownership_entry(&mut zip, &unix_ownership, opts)?;
 
             zip.finish()
                 .map_err(|e| AppError::Internal(format!("Finalize ZIP: {e}")))?;
@@ -1845,12 +1873,111 @@ async fn run_export_task(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UnixPathOwnership {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+}
+
+fn read_unix_ownership_map<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+) -> std::collections::BTreeMap<String, UnixPathOwnership> {
+    let Ok(mut entry) = archive.by_name("unix_ownership.json") else {
+        return std::collections::BTreeMap::new();
+    };
+    let mut raw = Vec::new();
+    if entry.read_to_end(&mut raw).is_err() {
+        return std::collections::BTreeMap::new();
+    }
+    serde_json::from_slice(&raw).unwrap_or_default()
+}
+
+fn write_unix_ownership_entry<W: Write + std::io::Seek>(
+    zip: &mut ZipWriter<W>,
+    ownership_map: &std::collections::BTreeMap<String, UnixPathOwnership>,
+    opts: SimpleFileOptions,
+) -> AppResult<()> {
+    if ownership_map.is_empty() {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec(ownership_map)
+        .map_err(|e| AppError::Internal(format!("Serialize unix_ownership.json: {e}")))?;
+    zip.start_file("unix_ownership.json", opts)
+        .map_err(|e| AppError::Internal(format!("ZIP start unix_ownership.json: {e}")))?;
+    zip.write_all(&bytes)
+        .map_err(|e| AppError::Internal(format!("ZIP write unix_ownership.json: {e}")))?;
+    Ok(())
+}
+
+fn apply_unix_metadata_restored(
+    extracted: &mut [(String, PathBuf, Option<u32>)],
+    ownership_map: &std::collections::BTreeMap<String, UnixPathOwnership>,
+) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Apply deepest children first so restrictive directory modes/ownership don't
+        // impede updating descendants.
+        extracted.sort_by(|a, b| b.1.components().count().cmp(&a.1.components().count()));
+        for (key, dst, zip_mode) in extracted.iter() {
+            if dst
+                .symlink_metadata()
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let own = ownership_map.get(key.as_str());
+            if let Some(mode) = own.map(|o| o.mode).or(*zip_mode) {
+                let perm_bits = mode & 0o7777;
+                if perm_bits != 0 {
+                    let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(perm_bits));
+                }
+            }
+            if let Some(o) = own {
+                let _ = std::os::unix::fs::chown(dst, Some(o.uid), Some(o.gid));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (extracted, ownership_map);
+    }
+}
+
 fn add_dir_to_zip<W: Write + std::io::Seek>(
     zip: &mut ZipWriter<W>,
     src_dir: &Path,
     zip_prefix: &str,
     opts: SimpleFileOptions,
 ) -> AppResult<()> {
+    add_dir_to_zip_with_ownership(zip, src_dir, zip_prefix, opts, None)
+}
+
+fn add_dir_to_zip_with_ownership<W: Write + std::io::Seek>(
+    zip: &mut ZipWriter<W>,
+    src_dir: &Path,
+    zip_prefix: &str,
+    opts: SimpleFileOptions,
+    mut ownership_map: Option<&mut std::collections::BTreeMap<String, UnixPathOwnership>>,
+) -> AppResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(src_dir) {
+            if let Some(map) = ownership_map.as_deref_mut() {
+                map.insert(
+                    zip_prefix.trim_end_matches('/').to_string(),
+                    UnixPathOwnership {
+                        uid: meta.uid(),
+                        gid: meta.gid(),
+                        mode: meta.mode(),
+                    },
+                );
+            }
+        }
+    }
     for entry in WalkDir::new(src_dir).follow_links(false) {
         let entry = match entry {
             Ok(e) => e,
@@ -1872,11 +1999,29 @@ fn add_dir_to_zip<W: Write + std::io::Seek>(
             continue;
         }
         let archive_name = format!("{zip_prefix}/{rel_str}");
+        let mut entry_opts = opts;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                entry_opts = entry_opts.unix_permissions(meta.mode());
+                if let Some(map) = ownership_map.as_deref_mut() {
+                    map.insert(
+                        archive_name.trim_end_matches('/').to_string(),
+                        UnixPathOwnership {
+                            uid: meta.uid(),
+                            gid: meta.gid(),
+                            mode: meta.mode(),
+                        },
+                    );
+                }
+            }
+        }
         if entry.file_type().is_dir() {
-            zip.add_directory(format!("{archive_name}/"), opts)
+            zip.add_directory(format!("{archive_name}/"), entry_opts)
                 .map_err(|e| AppError::Internal(format!("ZIP add dir {archive_name}: {e}")))?;
         } else if entry.file_type().is_file() {
-            zip.start_file(&archive_name, opts)
+            zip.start_file(&archive_name, entry_opts)
                 .map_err(|e| AppError::Internal(format!("ZIP start file {archive_name}: {e}")))?;
             let mut f = std::fs::File::open(path)
                 .map_err(|e| AppError::Internal(format!("Open file {}: {e}", path.display())))?;
@@ -2510,14 +2655,17 @@ async fn run_import_pipeline(
             ));
         }
 
+        let unix_ownership = read_unix_ownership_map(&mut archive);
+
         // Pass 2: Extract validated entries cleanly.
+        let mut restored_entries: Vec<(String, PathBuf, Option<u32>)> = Vec::new();
         for i in 0..archive.len() {
             let mut file = archive
                 .by_index(i)
                 .map_err(|e| AppError::Internal(format!("Read ZIP entry {i}: {e}")))?;
             let entry_name = file.name().to_string();
 
-            if entry_name == "manifest.json" {
+            if entry_name == "manifest.json" || entry_name == "unix_ownership.json" {
                 continue;
             }
             if entry_name == "shipyard.dump" || entry_name == "devdb.sql" {
@@ -2533,6 +2681,7 @@ async fn run_import_pipeline(
                 continue;
             }
 
+            let zip_mode = file.unix_mode();
             if let Some(rel) = entry_name.strip_prefix("data/") {
                 if rel.trim_start_matches('/').starts_with("migrations") {
                     continue;
@@ -2557,6 +2706,7 @@ async fn run_import_pipeline(
                         AppError::Internal(format!("Copy file {}: {e}", dst.display()))
                     })?;
                 }
+                restored_entries.push((entry_name.trim_end_matches('/').to_string(), dst, zip_mode));
             } else if let Some(rel) = entry_name.strip_prefix("registry_blobs/") {
                 if !rel.trim_matches('/').is_empty() {
                     let dst = safe_extract_path(&extract_root.join("registry_blobs"), rel)?;
@@ -2632,8 +2782,40 @@ async fn run_import_pipeline(
                             AppError::Internal(format!("Copy traefik file {}: {e}", dst.display()))
                         })?;
                     }
+                    restored_entries.push((entry_name.trim_end_matches('/').to_string(), dst, zip_mode));
                 }
             }
+        }
+
+        if restore_files {
+            // Also include directory root entries recorded in unix_ownership.json
+            // (e.g. data/<org_id>, data/static, traefik) which may only have been created via create_dir_all.
+            for key in unix_ownership.keys() {
+                if let Some(rel) = key.strip_prefix("data/") {
+                    if !rel.trim_matches('/').is_empty()
+                        && !rel.trim_start_matches('/').starts_with("migrations")
+                    {
+                        if let Ok(dst) = safe_extract_path(Path::new(&data_dir), rel) {
+                            if dst.exists() {
+                                restored_entries.push((key.clone(), dst, None));
+                            }
+                        }
+                    }
+                } else if let Some(rel) = key.strip_prefix("traefik/") {
+                    if let Some(tdir) = traefik_dir.as_deref() {
+                        if !rel.trim_matches('/').is_empty()
+                            && (!is_platform_traefik_file(rel) || overwrote_platform_traefik)
+                        {
+                            if let Ok(dst) = safe_extract_path(Path::new(tdir), rel) {
+                                if dst.exists() {
+                                    restored_entries.push((key.clone(), dst, None));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            apply_unix_metadata_restored(&mut restored_entries, &unix_ownership);
         }
 
         Ok((manifest, preserved_platform_traefik, overwrote_platform_traefik))
@@ -3834,17 +4016,20 @@ async fn import_project_bundle(
                 .map_err(|e| AppError::BadRequest(format!("Malformed project_bundle.json: {e}")))?
         };
 
+        let unix_ownership = read_unix_ownership_map(&mut archive);
         let tmp = tempfile::tempdir()
             .map_err(|e| AppError::Internal(format!("Create temp staging dir: {e}")))?;
 
+        let mut staged_entries: Vec<(String, PathBuf, Option<u32>)> = Vec::new();
         for i in 0..archive.len() {
             let mut file = archive
                 .by_index(i)
                 .map_err(|e| AppError::Internal(format!("Read ZIP entry: {e}")))?;
             let name = file.name().to_string();
-            if name == "project_bundle.json" {
+            if name == "project_bundle.json" || name == "unix_ownership.json" {
                 continue;
             }
+            let zip_mode = file.unix_mode();
             let dst = safe_extract_path(tmp.path(), &name)?;
             if file.is_dir() {
                 std::fs::create_dir_all(&dst)
@@ -3859,7 +4044,16 @@ async fn import_project_bundle(
                 std::io::copy(&mut file, &mut out)
                     .map_err(|e| AppError::Internal(format!("Copy staging file: {e}")))?;
             }
+            staged_entries.push((name.trim_end_matches('/').to_string(), dst, zip_mode));
         }
+        for key in unix_ownership.keys() {
+            if let Ok(dst) = safe_extract_path(tmp.path(), key) {
+                if dst.exists() {
+                    staged_entries.push((key.clone(), dst, None));
+                }
+            }
+        }
+        apply_unix_metadata_restored(&mut staged_entries, &unix_ownership);
         Ok((bundle, tmp))
     })
     .await
@@ -4216,16 +4410,31 @@ pub(crate) fn pack_and_encrypt_portable_project(
         zip.write_all(&json_bytes)
             .map_err(|e| AppError::Internal(format!("ZIP write project_bundle.json: {e}")))?;
 
+        let mut unix_ownership: std::collections::BTreeMap<String, UnixPathOwnership> =
+            std::collections::BTreeMap::new();
         for (host_dir, zip_prefix) in volume_dirs {
             if host_dir.exists() {
-                add_dir_to_zip(&mut zip, host_dir, zip_prefix, opts)?;
+                add_dir_to_zip_with_ownership(
+                    &mut zip,
+                    host_dir,
+                    zip_prefix,
+                    opts,
+                    Some(&mut unix_ownership),
+                )?;
             }
         }
         for (host_dir, zip_prefix) in static_dirs {
             if host_dir.exists() {
-                add_dir_to_zip(&mut zip, host_dir, zip_prefix, opts)?;
+                add_dir_to_zip_with_ownership(
+                    &mut zip,
+                    host_dir,
+                    zip_prefix,
+                    opts,
+                    Some(&mut unix_ownership),
+                )?;
             }
         }
+        write_unix_ownership_entry(&mut zip, &unix_ownership, opts)?;
 
         zip.finish()
             .map_err(|e| AppError::Internal(format!("Finish project ZIP: {e}")))?;
@@ -4605,5 +4814,57 @@ mod tests {
         assert!(!is_platform_traefik_file("my-app.yml"));
         assert!(!is_platform_traefik_file("dormant-0193a1b2-c3d4-7e5f-8071-8293a4b5c6d7.yml"));
         assert!(!is_platform_traefik_file("sub/shipyard.yml"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pack_portable_project_preserves_unix_ownership_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let vol_dir = tmp.path().join("vol");
+        let configs_dir = vol_dir.join("configs");
+        std::fs::create_dir_all(&configs_dir).unwrap();
+        let cfg_file = configs_dir.join("app.2026.config");
+        std::fs::write(&cfg_file, b"node.name = emqx").unwrap();
+        std::fs::set_permissions(&configs_dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let bundle = PortableProjectBundle {
+            format_version: 1,
+            created_at: Utc::now(),
+            source_project_id: Uuid::now_v7(),
+            project_name: "Test".into(),
+            project_slug: "test".into(),
+            node_positions: Some(serde_json::json!({})),
+            labels: serde_json::json!([]),
+            networks: vec![],
+            services: vec![],
+        };
+
+        let encrypted = pack_and_encrypt_portable_project(
+            &bundle,
+            &[(vol_dir.clone(), "volumes/mqtt/data".into())],
+            &[],
+            "secret-passphrase-123",
+        )
+        .unwrap();
+
+        let zip_bytes = decrypt_bytes_with_passphrase("secret-passphrase-123", &encrypted).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(zip_bytes)).unwrap();
+        let ownership = read_unix_ownership_map(&mut archive);
+        let file_meta = ownership
+            .get("volumes/mqtt/data/configs/app.2026.config")
+            .expect("missing file ownership entry");
+        assert_eq!(file_meta.mode & 0o777, 0o640);
+        let dir_meta = ownership
+            .get("volumes/mqtt/data/configs")
+            .expect("missing dir ownership entry");
+        assert_eq!(dir_meta.mode & 0o777, 0o750);
+
+        let entry = archive
+            .by_name("volumes/mqtt/data/configs/app.2026.config")
+            .unwrap();
+        assert_eq!(entry.unix_mode().unwrap() & 0o777, 0o640);
     }
 }

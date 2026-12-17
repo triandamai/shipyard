@@ -116,6 +116,11 @@ pub trait DockerEngine: Send + Sync {
     /// The `VOLUME` paths declared in an image's config
     /// (e.g. `["/var/lib/postgresql/data"]`). Errors if the image is not
     /// present locally (never pulled).
+    /// Default user configured in the image metadata (`Config.User`), if any.
+    async fn image_user(&self, _image_ref: &str) -> AppResult<Option<String>> {
+        Ok(None)
+    }
+
     async fn image_declared_volumes(&self, image_ref: &str) -> AppResult<Vec<String>>;
 
     /// Volumes (named or anonymous) mounted into a container. Bind and tmpfs
@@ -1433,6 +1438,20 @@ impl DockerEngine for BollardDockerEngine {
                 Ok(image_ref)
             }
         }
+    }
+
+    async fn image_user(&self, image_ref: &str) -> AppResult<Option<String>> {
+        let info = self
+            .client
+            .inspect_image(image_ref)
+            .await
+            .map_err(|e| AppError::Docker(format!("inspect_image failed: {e}")))?;
+
+        Ok(info
+            .config
+            .and_then(|c| c.user)
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty()))
     }
 
     async fn image_declared_volumes(&self, image_ref: &str) -> AppResult<Vec<String>> {
