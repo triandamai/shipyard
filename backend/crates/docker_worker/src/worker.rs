@@ -1262,17 +1262,13 @@ impl DockerEventWorker {
             if live_swarm_service_ids.contains(&sid) || affected.contains(&sid) {
                 continue;
             }
-            let _ = sqlx::query(
-                r#"
-                UPDATE containers
-                SET status = 'orphan'::container_status, updated_at = NOW()
-                WHERE service_id = $1
-                  AND status NOT IN ('orphan', 'removed', 'stopped', 'shutdown')
-                "#,
-            )
-            .bind(sid)
-            .execute(&self.db)
-            .await;
+            if let Err(e) = sqlx::query(PHANTOM_CONTAINER_ORPHAN_SQL)
+                .bind(sid)
+                .execute(&self.db)
+                .await
+            {
+                tracing::warn!(service_id = %sid, "sync_swarm_tasks: phantom container orphan update failed: {e}");
+            }
 
             if let Err(e) = self.sync_service_replica_count(sid).await {
                 tracing::warn!(service_id = %sid, "sync_swarm_tasks: phantom status reset failed: {e}");
@@ -1285,6 +1281,19 @@ impl DockerEventWorker {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+const PHANTOM_CONTAINER_ORPHAN_SQL: &str = r#"
+UPDATE containers
+SET status = 'orphan'::container_status, updated_at = NOW()
+WHERE service_id = $1
+  AND status NOT IN (
+        'orphan'::container_status,
+        'failed'::container_status,
+        'shutdown'::container_status,
+        'complete'::container_status,
+        'rejected'::container_status
+      )
+"#;
 
 /// Map a swarm task state string to our `container_status` enum value.
 fn map_swarm_task_status(state: &str) -> &'static str {
@@ -1317,5 +1326,42 @@ mod crash_exit_tests {
         assert!(!is_crash_exit(Some(143)));
         assert!(!is_crash_exit(Some(137)));
         assert!(!is_crash_exit(None));
+    }
+
+    #[test]
+    fn phantom_container_orphan_sql_uses_only_valid_container_status_literals() {
+        use super::PHANTOM_CONTAINER_ORPHAN_SQL;
+
+        const VALID_CONTAINER_STATUSES: &[&str] = &[
+            "pending",
+            "preparing",
+            "running",
+            "complete",
+            "failed",
+            "shutdown",
+            "rejected",
+            "orphan",
+        ];
+
+        assert!(!PHANTOM_CONTAINER_ORPHAN_SQL.contains("'removed'"));
+        assert!(!PHANTOM_CONTAINER_ORPHAN_SQL.contains("'stopped'"));
+
+        // Every single-quoted string literal in PHANTOM_CONTAINER_ORPHAN_SQL must be a valid
+        // Postgres `container_status` enum value.
+        let mut chars = PHANTOM_CONTAINER_ORPHAN_SQL.chars();
+        let mut literals = Vec::new();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                let lit: String = chars.by_ref().take_while(|&ch| ch != '\'').collect();
+                literals.push(lit);
+            }
+        }
+        assert!(!literals.is_empty());
+        for lit in literals {
+            assert!(
+                VALID_CONTAINER_STATUSES.contains(&lit.as_str()),
+                "Invalid container_status enum literal in SQL: '{lit}'"
+            );
+        }
     }
 }
