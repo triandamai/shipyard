@@ -80,7 +80,9 @@ impl ArtifactPusher {
         sqlx::query(
             "INSERT INTO registry_blobs (digest, size_bytes, storage_key, ref_count)
              VALUES ($1, $2, $3, 0)
-             ON CONFLICT (digest) DO NOTHING",
+             ON CONFLICT (digest) DO UPDATE
+                 SET size_bytes = EXCLUDED.size_bytes,
+                     storage_key = EXCLUDED.storage_key",
         )
         .bind(&digest)
         .bind(size)

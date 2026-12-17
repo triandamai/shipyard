@@ -52,31 +52,15 @@ pub async fn put_manifest(
         .map_err(|e| RegistryError::Internal(e.to_string()))?;
 
     let (kind, metadata) = kinds::extract_kind_metadata(&manifest_value);
+    let is_digest_ref = reference.starts_with("sha256:");
 
-    // Sum layer + config sizes from the manifest so artifacts.size_bytes reflects
-    // actual content rather than the tiny manifest JSON length.
-    let content_size: i64 = {
-        let layers = manifest_value.get("layers").and_then(|l| l.as_array());
-        let layer_sum: i64 = layers
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|l| l.get("size").and_then(|s| s.as_i64()))
-                    .sum()
-            })
-            .unwrap_or(0);
-        let config_size: i64 = manifest_value
-            .get("config")
-            .and_then(|c| c.get("size"))
-            .and_then(|s| s.as_i64())
-            .unwrap_or(0);
-        // Fall back to manifest JSON length if no layer info (e.g. bare manifests).
-        if layer_sum + config_size > 0 { layer_sum + config_size } else { size }
-    };
-
-    // Resolve namespace slug → id, creating the namespace on first HTTP push.
+    // Validate/resolve namespace on every manifest push (tagged or digest-addressed).
     let ns_id = resolve_or_create_namespace(&state, &org, &project, &namespace).await?;
 
-    {
+    if !is_digest_ref {
+        // Sum layer + config sizes from the manifest (or child manifests for an OCI index)
+        // so artifacts.size_bytes reflects actual content rather than manifest JSON length.
+        let content_size = compute_manifest_content_size(&state.db, &manifest_value, size).await?;
         let tag = reference.clone();
 
         sqlx::query(
@@ -99,8 +83,8 @@ pub async fn put_manifest(
         .execute(&state.db)
         .await?;
 
-        // Also update the `latest` tag for non-digest, non-latest refs.
-        if !tag.starts_with("sha256:") && tag != "latest" {
+        // Also update the `latest` tag for non-latest tagged pushes.
+        if tag != "latest" {
             sqlx::query(
                 "INSERT INTO artifacts
                      (kind, namespace_id, repo, tag, manifest_digest, size_bytes, metadata, pushed_at)
@@ -120,28 +104,28 @@ pub async fn put_manifest(
             .execute(&state.db)
             .await?;
         }
+    }
 
-        bump_blob_refs(&state, &manifest_value).await?;
+    bump_blob_refs(&state, &manifest_value).await?;
 
-        // Fire auto-deploys for any service bound to this (namespace, repo, tag)
-        // with `auto_deploy_on_push` enabled. Best-effort: the image is already
-        // stored, so a queue failure must not fail the push.
-        if !tag.starts_with("sha256:") {
-            let mut deploy_tags = vec![tag.clone()];
-            if tag != "latest" {
-                // A `latest` alias row was just written above — deploy those too.
-                deploy_tags.push("latest".to_string());
-            }
-            for t in deploy_tags {
-                if let Err(e) =
-                    crate::deploy_hook::enqueue_auto_deploys_for_push(&state.db, ns_id, &repo, &t)
-                        .await
-                {
-                    tracing::warn!(
-                        namespace_id = %ns_id, repo = %repo, tag = %t,
-                        "auto-deploy enqueue failed after manifest push: {e}"
-                    );
-                }
+    // Fire auto-deploys for any service bound to this (namespace, repo, tag)
+    // with `auto_deploy_on_push` enabled. Best-effort: the image is already
+    // stored, so a queue failure must not fail the push.
+    if !is_digest_ref {
+        let mut deploy_tags = vec![reference.clone()];
+        if reference != "latest" {
+            // A `latest` alias row was just written above — deploy those too.
+            deploy_tags.push("latest".to_string());
+        }
+        for t in deploy_tags {
+            if let Err(e) =
+                crate::deploy_hook::enqueue_auto_deploys_for_push(&state.db, ns_id, &repo, &t)
+                    .await
+            {
+                tracing::warn!(
+                    namespace_id = %ns_id, repo = %repo, tag = %t,
+                    "auto-deploy enqueue failed after manifest push: {e}"
+                );
             }
         }
     }
@@ -289,7 +273,71 @@ async fn resolve_or_create_namespace(
     Ok(id)
 }
 
-async fn bump_blob_refs(state: &RegistryState, manifest: &Value) -> Result<()> {
+fn direct_manifest_content_size(manifest: &Value) -> i64 {
+    let layer_sum: i64 = manifest
+        .get("layers")
+        .and_then(|l| l.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| l.get("size").and_then(|s| s.as_i64()))
+                .sum()
+        })
+        .unwrap_or(0);
+    let config_size: i64 = manifest
+        .get("config")
+        .and_then(|c| c.get("size"))
+        .and_then(|s| s.as_i64())
+        .unwrap_or(0);
+    layer_sum + config_size
+}
+
+async fn compute_manifest_content_size(
+    db: &sqlx::PgPool,
+    manifest: &Value,
+    fallback_size: i64,
+) -> Result<i64> {
+    let direct = direct_manifest_content_size(manifest);
+    if direct > 0 {
+        return Ok(direct);
+    }
+
+    if let Some(children) = manifest.get("manifests").and_then(|m| m.as_array()) {
+        let child_digests: Vec<String> = children
+            .iter()
+            .filter_map(|c| c.get("digest").and_then(|d| d.as_str()).map(String::from))
+            .collect();
+
+        if !child_digests.is_empty() {
+            let rows: Vec<(String,)> = sqlx::query_as(
+                "SELECT content FROM registry_manifests WHERE digest = ANY($1)",
+            )
+            .bind(&child_digests)
+            .fetch_all(db)
+            .await?;
+
+            let child_sum: i64 = rows
+                .into_iter()
+                .filter_map(|(content,)| serde_json::from_str::<Value>(&content).ok())
+                .map(|val| direct_manifest_content_size(&val))
+                .sum();
+            if child_sum > 0 {
+                return Ok(child_sum);
+            }
+        }
+
+        let descriptor_sum: i64 = children
+            .iter()
+            .filter_map(|c| c.get("size").and_then(|s| s.as_i64()))
+            .sum();
+        if descriptor_sum > 0 {
+            return Ok(descriptor_sum);
+        }
+    }
+
+    Ok(fallback_size)
+}
+
+async fn bump_direct_blob_refs(db: &sqlx::PgPool, manifest: &Value) -> Result<()> {
     let layers = manifest
         .get("layers")
         .and_then(|l| l.as_array())
@@ -299,10 +347,10 @@ async fn bump_blob_refs(state: &RegistryState, manifest: &Value) -> Result<()> {
     for layer in &layers {
         if let Some(d) = layer.get("digest").and_then(|d| d.as_str()) {
             sqlx::query(
-                "UPDATE registry_blobs SET ref_count = ref_count + 1 WHERE digest = $1",
+                "UPDATE registry_blobs SET ref_count = GREATEST(ref_count, 0) + 1 WHERE digest = $1",
             )
             .bind(d)
-            .execute(&state.db)
+            .execute(db)
             .await?;
         }
     }
@@ -313,11 +361,37 @@ async fn bump_blob_refs(state: &RegistryState, manifest: &Value) -> Result<()> {
         .and_then(|d| d.as_str())
     {
         sqlx::query(
-            "UPDATE registry_blobs SET ref_count = ref_count + 1 WHERE digest = $1",
+            "UPDATE registry_blobs SET ref_count = GREATEST(ref_count, 0) + 1 WHERE digest = $1",
         )
         .bind(d)
-        .execute(&state.db)
+        .execute(db)
         .await?;
+    }
+
+    Ok(())
+}
+
+async fn bump_blob_refs(state: &RegistryState, manifest: &Value) -> Result<()> {
+    bump_direct_blob_refs(&state.db, manifest).await?;
+
+    if let Some(children) = manifest.get("manifests").and_then(|m| m.as_array()) {
+        let child_digests: Vec<String> = children
+            .iter()
+            .filter_map(|c| c.get("digest").and_then(|d| d.as_str()).map(String::from))
+            .collect();
+        if !child_digests.is_empty() {
+            let rows: Vec<(String,)> = sqlx::query_as(
+                "SELECT content FROM registry_manifests WHERE digest = ANY($1)",
+            )
+            .bind(&child_digests)
+            .fetch_all(&state.db)
+            .await?;
+            for (content,) in rows {
+                if let Ok(child_val) = serde_json::from_str::<Value>(&content) {
+                    bump_direct_blob_refs(&state.db, &child_val).await?;
+                }
+            }
+        }
     }
 
     Ok(())

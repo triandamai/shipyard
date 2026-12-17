@@ -1320,6 +1320,7 @@ pub async fn scan_unused_registry_artifacts(
         FROM artifacts a
         JOIN registry_namespaces ns ON ns.id = a.namespace_id
         WHERE a.pushed_at <= NOW() - ($1 || ' days')::INTERVAL
+          AND a.tag NOT LIKE 'sha256:%'
           AND NOT EXISTS (
               SELECT 1 FROM service_artifact_sources sas
               WHERE sas.namespace_id = a.namespace_id
@@ -1391,22 +1392,81 @@ pub async fn cleanup_unused_registry_artifacts(
         }
     }
 
-    let _ = sqlx::query(
-        "DELETE FROM registry_manifests WHERE digest NOT IN (SELECT manifest_digest FROM artifacts)"
-    )
-    .execute(db)
-    .await;
-
-    let _ = sqlx::query(
-        "DELETE FROM registry_blobs WHERE ref_count <= 0"
-    )
-    .execute(db)
-    .await;
+    prune_unreferenced_registry_metadata(db).await;
 
     Ok(RegistryCleanupReport {
         deleted_artifacts,
         reclaimed_bytes,
     })
+}
+
+/// Safely prune unreferenced `registry_manifests` and `registry_blobs` metadata
+/// older than 30 minutes by walking the full reachability graph from `artifacts`
+/// (including child manifests inside OCI Image Indexes / manifest lists).
+async fn prune_unreferenced_registry_metadata(db: &PgPool) {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use shipyard_registry::gc::extract_manifest_refs;
+
+    let Ok(manifest_rows) = sqlx::query_as::<_, (String, String)>(
+        "SELECT digest, content FROM registry_manifests",
+    )
+    .fetch_all(db)
+    .await
+    else {
+        return;
+    };
+    let all_manifests: HashMap<String, String> = manifest_rows.into_iter().collect();
+
+    let Ok(root_digests) = sqlx::query_as::<_, (String,)>(
+        "SELECT DISTINCT manifest_digest FROM artifacts",
+    )
+    .fetch_all(db)
+    .await
+    else {
+        return;
+    };
+
+    let mut live_manifests: HashSet<String> = HashSet::new();
+    let mut live_blobs: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = root_digests.into_iter().map(|(d,)| d).collect();
+
+    while let Some(digest) = queue.pop_front() {
+        if !live_manifests.insert(digest.clone()) {
+            continue;
+        }
+        if let Some(content) = all_manifests.get(&digest) {
+            let refs = extract_manifest_refs(content);
+            for b in refs.blob_digests {
+                live_blobs.insert(b);
+            }
+            for child in refs.child_manifest_digests {
+                if !live_manifests.contains(&child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+
+    let live_manifest_vec: Vec<String> = live_manifests.into_iter().collect();
+    let _ = sqlx::query(
+        "DELETE FROM registry_manifests
+         WHERE created_at < NOW() - INTERVAL '30 minutes'
+           AND NOT (digest = ANY($1))",
+    )
+    .bind(&live_manifest_vec)
+    .execute(db)
+    .await;
+
+    let live_blob_vec: Vec<String> = live_blobs.into_iter().collect();
+    let _ = sqlx::query(
+        "DELETE FROM registry_blobs
+         WHERE created_at < NOW() - INTERVAL '30 minutes'
+           AND ref_count <= 0
+           AND NOT (digest = ANY($1))",
+    )
+    .bind(&live_blob_vec)
+    .execute(db)
+    .await;
 }
 
 /// Pure part of the dormant-file scan: of `names` (entries of the Traefik
@@ -1717,14 +1777,7 @@ pub async fn delete_orphan(
                 .bind(art_uuid)
                 .execute(db)
                 .await;
-            let _ = sqlx::query(
-                "DELETE FROM registry_manifests WHERE digest NOT IN (SELECT manifest_digest FROM artifacts)"
-            )
-            .execute(db)
-            .await;
-            let _ = sqlx::query("DELETE FROM registry_blobs WHERE ref_count <= 0")
-                .execute(db)
-                .await;
+            prune_unreferenced_registry_metadata(db).await;
         }
     } else {
         let p = Path::new(&path);

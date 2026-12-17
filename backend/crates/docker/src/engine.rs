@@ -877,6 +877,16 @@ mod decode_chunked_tests {
 
 // ─── DockerEngine impl ────────────────────────────────────────────────────────
 
+fn format_bollard_error(err: &BollardError) -> String {
+    match err {
+        BollardError::DockerStreamError { error } => error.clone(),
+        BollardError::DockerContainerWaitError { error, code } => {
+            format!("container exited with code {code}: {error}")
+        }
+        other => other.to_string(),
+    }
+}
+
 #[async_trait::async_trait]
 impl DockerEngine for BollardDockerEngine {
     // ── Service management ────────────────────────────────────────────────────
@@ -1391,7 +1401,10 @@ impl DockerEngine for BollardDockerEngine {
                     }
                 }
                 Err(e) => {
-                    return Err(AppError::Docker(format!("pull_image failed: {e}")));
+                    return Err(AppError::Docker(format!(
+                        "pull_image failed: {}",
+                        format_bollard_error(&e)
+                    )));
                 }
             }
         }
@@ -2401,7 +2414,10 @@ impl DockerEngine for BollardDockerEngine {
                     }
                 }
                 Err(e) => {
-                    return Err(AppError::Docker(format!("pull_image_stream failed: {e}")));
+                    return Err(AppError::Docker(format!(
+                        "pull_image_stream failed: {}",
+                        format_bollard_error(&e)
+                    )));
                 }
             }
         }
@@ -2803,6 +2819,17 @@ mod exec_oneshot_tests {
             "The command '/bin/sh -c npm run build' returned a non-zero code: 2".to_string(),
         ];
         assert!(!is_transient_build_failure(&syntax_error));
+    }
+
+    #[test]
+    fn format_bollard_error_surfaces_docker_stream_error_message() {
+        let err = BollardError::DockerStreamError {
+            error: "manifest unknown: manifest not found".to_string(),
+        };
+        assert_eq!(
+            format_bollard_error(&err),
+            "manifest unknown: manifest not found"
+        );
     }
 }
 
