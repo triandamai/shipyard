@@ -466,9 +466,9 @@ async fn spike_loop(cfg: SpikeConfig, docker: Arc<Docker>, http: reqwest::Client
 
         // ── Host metrics (blocking, run on dedicated thread) ─────────────────
         let (cpu_pct, mem_pct, disk_pct) = tokio::task::spawn_blocking(|| {
-            let mut sys = System::new_all();
-            sys.refresh_all();
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            let mut sys = System::new();
+            sys.refresh_cpu_all();
+            std::thread::sleep(std::time::Duration::from_millis(250));
             sys.refresh_cpu_all();
             sys.refresh_memory();
 

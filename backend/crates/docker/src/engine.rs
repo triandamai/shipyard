@@ -2234,7 +2234,7 @@ impl DockerEngine for BollardDockerEngine {
 
         let mut stream = self.client.stats(
             container_name,
-            Some(StatsOptions { stream: false, one_shot: true }),
+            Some(StatsOptions { stream: false, one_shot: false }),
         );
 
         let raw = match stream.next().await {
@@ -2254,9 +2254,15 @@ impl DockerEngine for BollardDockerEngine {
             .saturating_sub(raw.precpu_stats.cpu_usage.total_usage);
         let sys_delta = raw.cpu_stats.system_cpu_usage.unwrap_or(0)
             .saturating_sub(raw.precpu_stats.system_cpu_usage.unwrap_or(0));
-        let num_cpus = raw.cpu_stats.online_cpus.unwrap_or(1) as f64;
+        let num_cpus = raw
+            .cpu_stats
+            .online_cpus
+            .or_else(|| raw.cpu_stats.cpu_usage.percpu_usage.as_ref().map(|v| v.len() as u64))
+            .filter(|&n| n > 0)
+            .unwrap_or(1) as f64;
         let cpu_pct = if sys_delta > 0 {
-            (cpu_delta as f64 / sys_delta as f64) * num_cpus * 100.0
+            ((cpu_delta as f64 / sys_delta as f64) * num_cpus * 100.0)
+                .clamp(0.0, 100.0 * num_cpus)
         } else {
             0.0
         };
@@ -2264,14 +2270,15 @@ impl DockerEngine for BollardDockerEngine {
         // ── Memory ───────────────────────────────────────────────────────
         let cache = match &raw.memory_stats.stats {
             Some(MemoryStatsStats::V1(v1)) => v1.cache,
-            _ => 0,
+            Some(MemoryStatsStats::V2(v2)) => v2.inactive_file,
+            None => 0,
         };
         let mem_used_bytes = raw.memory_stats.usage.unwrap_or(0).saturating_sub(cache);
         let mem_limit_bytes = raw.memory_stats.limit.unwrap_or(0);
         let mem_used_mb   = mem_used_bytes  as f64 / 1_048_576.0;
         let mem_limit_mb  = mem_limit_bytes as f64 / 1_048_576.0;
         let mem_pct = if mem_limit_bytes > 0 {
-            mem_used_bytes as f64 / mem_limit_bytes as f64 * 100.0
+            (mem_used_bytes as f64 / mem_limit_bytes as f64 * 100.0).clamp(0.0, 100.0)
         } else {
             0.0
         };

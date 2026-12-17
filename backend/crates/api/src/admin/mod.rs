@@ -1066,28 +1066,46 @@ async fn list_core_services(
     auth: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<Vec<serde_json::Value>>>, ApiAppError> {
+    use futures::stream::{self, StreamExt};
+
     require_admin_access(&state.db, auth.user_id, "shipyard:admin:infra:view").await?;
 
     let containers = state.docker.list_all_containers().await
         .map_err(|e| ApiAppError(AppError::Internal(e.to_string())))?;
 
-    let services: Vec<serde_json::Value> = containers.into_iter()
+    let core_containers: Vec<_> = containers.into_iter()
         .filter(|c| {
             let name = c.names.first().cloned().unwrap_or_default().to_lowercase();
             let trimmed = name.trim_start_matches('/');
             trimmed.starts_with("shipyard-") || trimmed.starts_with("shipyard_")
         })
-        .map(|c| {
-            let name = c.names.first().cloned().unwrap_or_default();
-            serde_json::json!({
-                "id":     c.id,
-                "name":   name,
-                "image":  c.image,
-                "status": c.status,
-                "state":  c.state,
-            })
-        })
         .collect();
+
+    let services: Vec<serde_json::Value> = stream::iter(core_containers.into_iter().map(|c| {
+        let docker = state.docker.clone();
+        async move {
+            let name = c.names.first().cloned().unwrap_or_default();
+            let stats = if c.state.eq_ignore_ascii_case("running") {
+                docker.container_resource_stats(&c.id).await.ok().flatten()
+            } else {
+                None
+            };
+            serde_json::json!({
+                "id":           c.id,
+                "name":         name,
+                "image":        c.image,
+                "status":       c.status,
+                "state":        c.state,
+                "cpu_pct":      stats.as_ref().map(|s| s.cpu_pct),
+                "mem_used_mb":  stats.as_ref().map(|s| s.mem_used_mb),
+                "mem_limit_mb": stats.as_ref().map(|s| s.mem_limit_mb),
+                "mem_pct":      stats.as_ref().map(|s| s.mem_pct),
+            })
+        }
+    }))
+    .buffer_unordered(12)
+    .collect()
+    .await;
 
     Ok(Json(ApiResponse::ok(services)))
 }

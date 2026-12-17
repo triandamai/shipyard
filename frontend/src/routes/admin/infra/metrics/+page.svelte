@@ -2,7 +2,7 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { page } from '$app/state';
 	import { api } from '$lib/api/client';
-	import { Cpu, MemoryStick, ArrowRightLeft, Clock, HardDrive, Server, RefreshCw, Network } from '@lucide/svelte';
+	import { Cpu, MemoryStick, ArrowRightLeft, Clock, HardDrive, Server, RefreshCw, Network, FolderKanban, Layers, Box, ChevronRight } from '@lucide/svelte';
 	import {
 		SectionLabel,
 		StatCard,
@@ -11,7 +11,8 @@
 		Card,
 		Button,
 		InlineAlert,
-		Skeleton
+		Skeleton,
+		StatusDot
 	} from '$lib/components/ui';
 
 	interface DiskInfo { mount: string; total_gb: number; used_gb: number; used_pct: number; }
@@ -61,11 +62,94 @@
 		cluster?: ClusterMetricsSummary;
 		nodes?: NodeMetricsSnapshot[];
 	}
+	interface CoreContainerUsage {
+		id: string;
+		name: string;
+		image: string;
+		state: string;
+		status: string;
+		cpu_pct: number;
+		cpu_host_pct: number;
+		mem_used_mb: number;
+		mem_limit_mb: number;
+		mem_pct: number;
+		blkio_read_bytes: number;
+		blkio_write_bytes: number;
+	}
+	interface ServiceResourceUsage {
+		service_id: string;
+		service_name: string;
+		service_slug: string;
+		service_type: string;
+		project_id: string;
+		project_name: string;
+		project_slug: string;
+		org_id: string;
+		org_name: string;
+		org_slug: string;
+		container_count: number;
+		cpu_pct: number;
+		cpu_host_pct: number;
+		mem_used_mb: number;
+		mem_limit_mb: number;
+		mem_pct: number;
+		blkio_read_bytes: number;
+		blkio_write_bytes: number;
+	}
+	interface ProjectResourceUsage {
+		project_id: string;
+		project_name: string;
+		project_slug: string;
+		org_id: string;
+		org_name: string;
+		org_slug: string;
+		service_count: number;
+		container_count: number;
+		cpu_pct: number;
+		cpu_host_pct: number;
+		mem_used_mb: number;
+		top_service_name: string | null;
+		services: ServiceResourceUsage[];
+	}
+	interface ResourceBreakdownTotals {
+		apps_cpu_pct: number;
+		apps_cpu_host_pct: number;
+		apps_mem_used_mb: number;
+		apps_container_count: number;
+		core_cpu_pct: number;
+		core_cpu_host_pct: number;
+		core_mem_used_mb: number;
+		core_container_count: number;
+		other_cpu_pct: number;
+		other_cpu_host_pct: number;
+		other_mem_used_mb: number;
+		other_container_count: number;
+		total_cpu_pct: number;
+		total_cpu_host_pct: number;
+		total_mem_used_mb: number;
+		total_container_count: number;
+	}
+	interface ResourceBreakdownResponse {
+		sampled_at: string;
+		host_cpu_cores: number;
+		totals: ResourceBreakdownTotals;
+		core_services: CoreContainerUsage[];
+		projects: ProjectResourceUsage[];
+		services: ServiceResourceUsage[];
+		other_containers: CoreContainerUsage[];
+	}
 
 	let sysInfo = $state<SystemInfo | null>(null);
 	let sysError = $state('');
 	let sysLoading = $state(true);
 	let connected = $state(false);
+
+	let breakdown = $state<ResourceBreakdownResponse | null>(null);
+	let breakdownLoading = $state(true);
+	let breakdownRefreshing = $state(false);
+	let breakdownError = $state('');
+	let sortBy = $state<'cpu' | 'memory'>('cpu');
+	let expandedProjects = $state(new Set<string>());
 
 	let initialNodeParam = $derived(page.url.searchParams.get('node') ?? '');
 	let selectedScope = $state<string>('cluster');
@@ -75,6 +159,7 @@
 	let reconcileErr = $state('');
 
 	let es: EventSource | null = null;
+	let breakdownTimer: ReturnType<typeof setInterval> | null = null;
 
 	$effect(() => {
 		if (initialNodeParam && sysInfo?.nodes?.some((n) => n.node_id === initialNodeParam)) {
@@ -167,9 +252,90 @@
 		streamNodes.some((n) => n.status === 'ready' && !n.live)
 	);
 
-	onMount(openStream);
+	async function loadBreakdown(manual = false) {
+		if (manual) breakdownRefreshing = true;
+		try {
+			const r = await api.get<ResourceBreakdownResponse>('/admin/system/resource-breakdown');
+			if (r.data) {
+				breakdown = r.data;
+				breakdownError = '';
+			} else if (r.error) {
+				breakdownError = r.error.message ?? 'Failed to load resource breakdown';
+			}
+		} catch (e: unknown) {
+			breakdownError = e instanceof Error ? e.message : 'Failed to load resource breakdown';
+		} finally {
+			breakdownLoading = false;
+			breakdownRefreshing = false;
+		}
+	}
+
+	function toggleProjectExpand(projectId: string) {
+		const next = new Set(expandedProjects);
+		if (next.has(projectId)) next.delete(projectId);
+		else next.add(projectId);
+		expandedProjects = next;
+	}
+
+	let sortedProjects = $derived.by(() => {
+		if (!breakdown) return [];
+		const list = breakdown.projects.map((p) => ({
+			...p,
+			services: [...p.services].sort((a, b) =>
+				sortBy === 'cpu'
+					? b.cpu_pct - a.cpu_pct || b.mem_used_mb - a.mem_used_mb
+					: b.mem_used_mb - a.mem_used_mb || b.cpu_pct - a.cpu_pct
+			)
+		}));
+		return list.sort((a, b) =>
+			sortBy === 'cpu'
+				? b.cpu_pct - a.cpu_pct || b.mem_used_mb - a.mem_used_mb
+				: b.mem_used_mb - a.mem_used_mb || b.cpu_pct - a.cpu_pct
+		);
+	});
+
+	let sortedServices = $derived.by(() => {
+		if (!breakdown) return [];
+		return [...breakdown.services].sort((a, b) =>
+			sortBy === 'cpu'
+				? b.cpu_pct - a.cpu_pct || b.mem_used_mb - a.mem_used_mb
+				: b.mem_used_mb - a.mem_used_mb || b.cpu_pct - a.cpu_pct
+		);
+	});
+
+	let sortedCoreServices = $derived.by(() => {
+		if (!breakdown) return [];
+		return [...breakdown.core_services].sort((a, b) =>
+			sortBy === 'cpu'
+				? b.cpu_pct - a.cpu_pct || b.mem_used_mb - a.mem_used_mb
+				: b.mem_used_mb - a.mem_used_mb || b.cpu_pct - a.cpu_pct
+		);
+	});
+
+	let sortedOtherContainers = $derived.by(() => {
+		if (!breakdown) return [];
+		return [...breakdown.other_containers].sort((a, b) =>
+			sortBy === 'cpu'
+				? b.cpu_pct - a.cpu_pct || b.mem_used_mb - a.mem_used_mb
+				: b.mem_used_mb - a.mem_used_mb || b.cpu_pct - a.cpu_pct
+		);
+	});
+
+	let hostOverheadCpuPct = $derived.by(() => {
+		if (!breakdown) return 0;
+		const hostCpu = sysInfo?.cpu_usage_pct ?? 0;
+		const attributed = breakdown.totals.apps_cpu_host_pct + breakdown.totals.core_cpu_host_pct;
+		return Math.max(0, hostCpu - attributed);
+	});
+
+	onMount(() => {
+		openStream();
+		loadBreakdown();
+		breakdownTimer = setInterval(() => loadBreakdown(), 10000);
+	});
 	onDestroy(() => {
 		if (es) { es.close(); es = null; }
+		if (breakdownTimer) { clearInterval(breakdownTimer); breakdownTimer = null; }
 	});
 </script>
 
@@ -468,6 +634,317 @@
 	{:else if sysError}
 		<InlineAlert tone="error">{sysError}</InlineAlert>
 	{/if}
+
+	<!-- Resource Usage Breakdown (Projects, Apps, Core Shipyard) -->
+	<div class="breakdown-divider"></div>
+
+	<section class="breakdown-sec">
+		<div class="sec-head">
+			<div class="sec-head-left">
+				<SectionLabel><Layers size={13} /> Resource Usage Breakdown</SectionLabel>
+				{#if breakdown}
+					<Badge tone="neutral">{breakdown.host_cpu_cores} host cores</Badge>
+					<Badge tone="neutral">{breakdown.totals.total_container_count} running containers</Badge>
+				{/if}
+			</div>
+			<div class="sec-head-right">
+				<div class="sort-pills" role="group" aria-label="Sort breakdown by">
+					<button
+						type="button"
+						class="sort-pill"
+						class:sort-active={sortBy === 'cpu'}
+						onclick={() => (sortBy = 'cpu')}
+					>
+						Sort: CPU
+					</button>
+					<button
+						type="button"
+						class="sort-pill"
+						class:sort-active={sortBy === 'memory'}
+						onclick={() => (sortBy = 'memory')}
+					>
+						Sort: Memory
+					</button>
+				</div>
+				<Button variant="secondary" size="sm" onclick={() => loadBreakdown(true)} disabled={breakdownRefreshing}>
+					<RefreshCw size={12} />
+					{breakdownRefreshing ? 'Sampling…' : 'Refresh'}
+				</Button>
+			</div>
+		</div>
+
+		{#if breakdownError}
+			<InlineAlert tone="error">{breakdownError}</InlineAlert>
+		{/if}
+
+		{#if breakdownLoading}
+			<div class="metrics-grid">
+				{#each [0, 1, 2] as _}
+					<Skeleton variant="card" height="120px" />
+				{/each}
+			</div>
+		{:else if breakdown}
+			{@const t = breakdown.totals}
+			<div class="metrics-grid">
+				<div class="metric-card">
+					<StatCard tone="blue" value="{t.apps_cpu_host_pct.toFixed(1)}%" label="Projects & Apps (Host Share)">
+						{#snippet icon()}<FolderKanban size={17} />{/snippet}
+					</StatCard>
+					<div class="metric-foot">
+						<ProgressBar value={t.apps_cpu_host_pct} tone={barTone(t.apps_cpu_host_pct)} />
+						<span class="metric-sub">{t.apps_cpu_pct.toFixed(1)}% core · {fmtMemMb(t.apps_mem_used_mb)} RAM · {t.apps_container_count} containers</span>
+					</div>
+				</div>
+				<div class="metric-card">
+					<StatCard tone="green" value="{t.core_cpu_host_pct.toFixed(1)}%" label="Core Shipyard (Host Share)">
+						{#snippet icon()}<Server size={17} />{/snippet}
+					</StatCard>
+					<div class="metric-foot">
+						<ProgressBar value={t.core_cpu_host_pct} tone={barTone(t.core_cpu_host_pct)} />
+						<span class="metric-sub">{t.core_cpu_pct.toFixed(1)}% core · {fmtMemMb(t.core_mem_used_mb)} RAM · {t.core_container_count} containers</span>
+					</div>
+				</div>
+				<div class="metric-card">
+					<StatCard tone="yellow" value="{hostOverheadCpuPct.toFixed(1)}%" label="Other & Host Overhead">
+						{#snippet icon()}<Box size={17} />{/snippet}
+					</StatCard>
+					<div class="metric-foot">
+						<ProgressBar value={hostOverheadCpuPct} tone={barTone(hostOverheadCpuPct)} />
+						<span class="metric-sub">
+							{#if t.other_container_count > 0}
+								{t.other_container_count} unmanaged ({t.other_cpu_host_pct.toFixed(1)}% host, {fmtMemMb(t.other_mem_used_mb)}) + OS
+							{:else}
+								Docker daemon, kernel & OS overhead
+							{/if}
+						</span>
+					</div>
+				</div>
+			</div>
+
+			<!-- Highest Usage Projects -->
+			<div class="detail-sec">
+				<div class="sec-head-left">
+					<SectionLabel><FolderKanban size={13} /> Highest Usage Projects</SectionLabel>
+					<Badge tone="neutral">{sortedProjects.length}</Badge>
+				</div>
+				<div class="net-wrap">
+					<div class="net-scroll">
+						<table class="net-table">
+							<thead>
+								<tr>
+									<th>Project</th>
+									<th>Org</th>
+									<th>Apps</th>
+									<th>CPU (Host / Core)</th>
+									<th>Memory</th>
+									<th>Top App</th>
+								</tr>
+							</thead>
+							<tbody>
+								{#if sortedProjects.length === 0}
+									<tr><td colspan="6" class="muted">No running project app containers on this host.</td></tr>
+								{:else}
+									{#each sortedProjects as proj (proj.project_id)}
+										{@const isOpen = expandedProjects.has(proj.project_id)}
+										<tr
+											class="expandable-row"
+											role="button"
+											tabindex="0"
+											onclick={() => toggleProjectExpand(proj.project_id)}
+											onkeydown={(e) => e.key === 'Enter' && toggleProjectExpand(proj.project_id)}
+										>
+											<td>
+												<span class="proj-name-cell">
+													<ChevronRight size={13} class={isOpen ? 'exp-chev exp-chev-open' : 'exp-chev'} />
+													<span class="mono">{proj.project_name}</span>
+												</span>
+											</td>
+											<td class="cell">{proj.org_name}</td>
+											<td class="cell">{proj.service_count} <span class="muted">({proj.container_count}c)</span></td>
+											<td>
+												<div class="cpu-bar-cell">
+													<div class="cpu-bar-track"><ProgressBar value={proj.cpu_host_pct} tone={barTone(proj.cpu_host_pct)} /></div>
+													<span class="mono res-val">{proj.cpu_host_pct.toFixed(1)}%</span>
+													<span class="muted cpu-sub">({proj.cpu_pct.toFixed(1)}% core)</span>
+												</div>
+											</td>
+											<td class="mono cell">{fmtMemMb(proj.mem_used_mb)}</td>
+											<td class="mono cell">{proj.top_service_name ?? '—'}</td>
+										</tr>
+										{#if isOpen}
+											{#each proj.services as child (child.service_id)}
+												<tr class="child-row">
+													<td class="child-indent">
+														<span class="mono">{child.service_name}</span>
+														<Badge tone="neutral">{child.service_type}</Badge>
+													</td>
+													<td class="muted">—</td>
+													<td class="muted">{child.container_count} repl</td>
+													<td>
+														<div class="cpu-bar-cell">
+															<div class="cpu-bar-track"><ProgressBar value={child.cpu_host_pct} tone={barTone(child.cpu_host_pct)} /></div>
+															<span class="mono res-val">{child.cpu_host_pct.toFixed(1)}%</span>
+															<span class="muted cpu-sub">({child.cpu_pct.toFixed(1)}% core)</span>
+														</div>
+													</td>
+													<td class="mono cell">{fmtMemMb(child.mem_used_mb)}</td>
+													<td class="muted">R {fmtBytes(child.blkio_read_bytes)} / W {fmtBytes(child.blkio_write_bytes)}</td>
+												</tr>
+											{/each}
+										{/if}
+									{/each}
+								{/if}
+							</tbody>
+						</table>
+					</div>
+				</div>
+			</div>
+
+			<!-- Highest Usage Apps / Services -->
+			<div class="detail-sec">
+				<div class="sec-head-left">
+					<SectionLabel><Layers size={13} /> Highest Usage Apps & Services</SectionLabel>
+					<Badge tone="neutral">{sortedServices.length}</Badge>
+				</div>
+				<div class="net-wrap">
+					<div class="net-scroll">
+						<table class="net-table">
+							<thead>
+								<tr>
+									<th>App / Service</th>
+									<th>Project / Org</th>
+									<th>CPU (Host / Core)</th>
+									<th>Memory</th>
+									<th>Disk I/O</th>
+								</tr>
+							</thead>
+							<tbody>
+								{#if sortedServices.length === 0}
+									<tr><td colspan="5" class="muted">No running app containers on this host.</td></tr>
+								{:else}
+									{#each sortedServices as svc (svc.service_id)}
+										<tr>
+											<td>
+												<div class="svc-cell">
+													<span class="mono">{svc.service_name}</span>
+													<Badge tone="neutral">{svc.service_type}</Badge>
+													{#if svc.container_count > 1}
+														<Badge tone="blue">{svc.container_count}× replicas</Badge>
+													{/if}
+												</div>
+											</td>
+											<td class="cell">{svc.project_name} <span class="muted">/ {svc.org_name}</span></td>
+											<td>
+												<div class="cpu-bar-cell">
+													<div class="cpu-bar-track"><ProgressBar value={svc.cpu_host_pct} tone={barTone(svc.cpu_host_pct)} /></div>
+													<span class="mono res-val">{svc.cpu_host_pct.toFixed(1)}%</span>
+													<span class="muted cpu-sub">({svc.cpu_pct.toFixed(1)}% core)</span>
+												</div>
+											</td>
+											<td class="mono cell">
+												{fmtMemMb(svc.mem_used_mb)}
+												{#if svc.mem_limit_mb > 0}<span class="muted"> / {fmtMemMb(svc.mem_limit_mb)}</span>{/if}
+											</td>
+											<td class="muted mono">R {fmtBytes(svc.blkio_read_bytes)} · W {fmtBytes(svc.blkio_write_bytes)}</td>
+										</tr>
+									{/each}
+								{/if}
+							</tbody>
+						</table>
+					</div>
+				</div>
+			</div>
+
+			<!-- Core Shipyard Services -->
+			<div class="detail-sec">
+				<div class="sec-head-left">
+					<SectionLabel><Server size={13} /> Core Shipyard Services</SectionLabel>
+					<Badge tone="neutral">{sortedCoreServices.length}</Badge>
+				</div>
+				<div class="net-wrap">
+					<div class="net-scroll">
+						<table class="net-table">
+							<thead>
+								<tr>
+									<th>Service</th>
+									<th>State</th>
+									<th>CPU (Host / Core)</th>
+									<th>Memory</th>
+									<th>Status</th>
+								</tr>
+							</thead>
+							<tbody>
+								{#if sortedCoreServices.length === 0}
+									<tr><td colspan="5" class="muted">No running core Shipyard containers detected.</td></tr>
+								{:else}
+									{#each sortedCoreServices as core (core.id)}
+										<tr>
+											<td class="mono">{core.name}</td>
+											<td><StatusDot status={core.state === 'running' ? 'running' : 'stopped'} /> {core.state}</td>
+											<td>
+												<div class="cpu-bar-cell">
+													<div class="cpu-bar-track"><ProgressBar value={core.cpu_host_pct} tone={barTone(core.cpu_host_pct)} /></div>
+													<span class="mono res-val">{core.cpu_host_pct.toFixed(1)}%</span>
+													<span class="muted cpu-sub">({core.cpu_pct.toFixed(1)}% core)</span>
+												</div>
+											</td>
+											<td class="mono cell">
+												{fmtMemMb(core.mem_used_mb)}
+												{#if core.mem_limit_mb > 0}<span class="muted"> / {fmtMemMb(core.mem_limit_mb)}</span>{/if}
+											</td>
+											<td class="muted">{core.status}</td>
+										</tr>
+									{/each}
+								{/if}
+							</tbody>
+						</table>
+					</div>
+				</div>
+			</div>
+
+			<!-- Other / Unmanaged Containers (only if present) -->
+			{#if sortedOtherContainers.length > 0}
+				<div class="detail-sec">
+					<div class="sec-head-left">
+						<SectionLabel><Box size={13} /> Other / Unmanaged Containers</SectionLabel>
+						<Badge tone="neutral">{sortedOtherContainers.length}</Badge>
+					</div>
+					<div class="net-wrap">
+						<div class="net-scroll">
+							<table class="net-table">
+								<thead>
+									<tr>
+										<th>Container</th>
+										<th>Image</th>
+										<th>CPU (Host / Core)</th>
+										<th>Memory</th>
+										<th>Status</th>
+									</tr>
+								</thead>
+								<tbody>
+									{#each sortedOtherContainers as c (c.id)}
+										<tr>
+											<td class="mono">{c.name}</td>
+											<td class="muted mono">{c.image}</td>
+											<td>
+												<div class="cpu-bar-cell">
+													<div class="cpu-bar-track"><ProgressBar value={c.cpu_host_pct} tone={barTone(c.cpu_host_pct)} /></div>
+													<span class="mono res-val">{c.cpu_host_pct.toFixed(1)}%</span>
+													<span class="muted cpu-sub">({c.cpu_pct.toFixed(1)}% core)</span>
+												</div>
+											</td>
+											<td class="mono cell">{fmtMemMb(c.mem_used_mb)}</td>
+											<td class="muted">{c.status}</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					</div>
+				</div>
+			{/if}
+		{/if}
+	</section>
 </div>
 
 <style>
@@ -612,6 +1089,49 @@
 	.mono { font-family: var(--font-mono); color: var(--text-primary); }
 	.muted { color: var(--text-muted); }
 	.cell { color: var(--text-secondary); }
+
+	.breakdown-divider {
+		height: 1px;
+		background: var(--border);
+		margin: 8px 0 4px;
+	}
+	.breakdown-sec {
+		display: flex;
+		flex-direction: column;
+		gap: 16px;
+	}
+	.sort-pills {
+		display: inline-flex;
+		gap: 4px;
+	}
+	.sort-pill {
+		padding: 5px 10px;
+		border-radius: var(--radius-md);
+		border: 1px solid var(--border);
+		background: var(--bg-surface);
+		color: var(--text-secondary);
+		font-size: 11.5px;
+		font-weight: 500;
+		cursor: pointer;
+	}
+	.sort-pill:hover { color: var(--text-primary); }
+	.sort-pill.sort-active {
+		border-color: transparent;
+		background: var(--md-sys-color-secondary-container);
+		color: var(--md-sys-color-on-secondary-container);
+		font-weight: 700;
+	}
+	.expandable-row { cursor: pointer; }
+	.proj-name-cell { display: inline-flex; align-items: center; gap: 6px; }
+	:global(.exp-chev) { color: var(--text-dim); transition: transform 0.15s; flex-shrink: 0; }
+	:global(.exp-chev-open) { transform: rotate(90deg); }
+	.child-row td { background: var(--bg-elevated); font-size: 12px; }
+	.child-indent { padding-left: 34px !important; display: flex; align-items: center; gap: 8px; }
+	.svc-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+	.cpu-bar-cell { display: flex; align-items: center; gap: 8px; min-width: 170px; }
+	.cpu-bar-track { width: 64px; flex-shrink: 0; }
+	.res-val { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
+	.cpu-sub { font-size: 11px; white-space: nowrap; }
 
 	@media (max-width: 640px) {
 		.metrics-grid { grid-template-columns: 1fr 1fr; }
