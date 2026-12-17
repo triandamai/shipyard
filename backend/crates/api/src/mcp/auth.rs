@@ -322,7 +322,7 @@ impl McpCaller {
     }
 }
 
-fn extract_raw_token(headers: &axum::http::HeaderMap) -> Option<String> {
+fn extract_raw_token(headers: &axum::http::HeaderMap, query: Option<&str>) -> Option<String> {
     if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
         if let Ok(s) = auth.to_str() {
             let trimmed = s.trim();
@@ -345,6 +345,21 @@ fn extract_raw_token(headers: &axum::http::HeaderMap) -> Option<String> {
             }
         }
     }
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "api_key" || k == "token" {
+                    let decoded = urlencoding::decode(v)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| v.to_string());
+                    let t = decoded.trim();
+                    if !t.is_empty() {
+                        return Some(t.to_string());
+                    }
+                }
+            }
+        }
+    }
     None
 }
 
@@ -360,9 +375,9 @@ impl FromRequestParts<AppState> for McpCaller {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let raw_token = extract_raw_token(&parts.headers).ok_or_else(|| {
+        let raw_token = extract_raw_token(&parts.headers, parts.uri.query()).ok_or_else(|| {
             ApiAppError(AppError::Unauthorized(
-                "Missing MCP credentials. Send 'Authorization: Bearer <token>' or 'X-API-Key: <token>' (accepts ship_int_..., ship_..., or a Shipyard access JWT).".into(),
+                "Missing MCP credentials. Send 'Authorization: Bearer <token>', 'X-API-Key: <token>', or '?api_key=<token>' (accepts ship_int_..., ship_..., or a Shipyard access JWT).".into(),
             ))
         })?;
 
@@ -465,5 +480,37 @@ impl FromRequestParts<AppState> for McpCaller {
             },
             raw_token,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderMap;
+
+    use super::extract_raw_token;
+
+    #[test]
+    fn extract_raw_token_supports_headers_and_query_params() {
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer ship_abc123".parse().unwrap());
+        assert_eq!(
+            extract_raw_token(&h, Some("api_key=ignored")).as_deref(),
+            Some("ship_abc123")
+        );
+
+        let mut x = HeaderMap::new();
+        x.insert("x-api-key", "ship_int_xyz".parse().unwrap());
+        assert_eq!(extract_raw_token(&x, None).as_deref(), Some("ship_int_xyz"));
+
+        let empty = HeaderMap::new();
+        assert_eq!(
+            extract_raw_token(&empty, Some("pattern=deployment.*&api_key=ship_q1")).as_deref(),
+            Some("ship_q1")
+        );
+        assert_eq!(
+            extract_raw_token(&empty, Some("token=ship_q2%2Bextra")).as_deref(),
+            Some("ship_q2+extra")
+        );
+        assert_eq!(extract_raw_token(&empty, Some("pattern=*")), None);
     }
 }

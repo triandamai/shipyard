@@ -14,13 +14,13 @@ use async_stream::stream;
 use async_trait::async_trait;
 use axum::{
     body::Bytes,
-    extract::{Query, State},
+    extract::{OriginalUri, Query, State},
     http::HeaderMap,
     response::{
         sse::{Event, KeepAlive, Sse},
         Response,
     },
-    routing::post,
+    routing::{get, post},
     Router,
 };
 use futures::stream::Stream;
@@ -29,9 +29,9 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 
 use shipyard_mcp::{
-    handle_delete, handle_post, sse_notification_event, CallToolResult, GetPromptResult,
-    McpError, McpHandler, PromptDefinition, ReadResourceResult, ResourceDefinition,
-    ResourceTemplate, ServerInfo, SessionStore, ToolDefinition,
+    handle_delete, handle_post, handle_sse_message, sse_notification_event, CallToolResult,
+    GetPromptResult, McpError, McpHandler, PromptDefinition, ReadResourceResult,
+    ResourceDefinition, ResourceTemplate, ServerInfo, SessionStore, SseBroker, ToolDefinition,
 };
 use shipyard_watcher::EventFilter;
 
@@ -45,6 +45,7 @@ pub mod tools;
 use auth::McpCaller;
 
 static MCP_SESSIONS: LazyLock<SessionStore> = LazyLock::new(SessionStore::new);
+static MCP_SSE_BROKER: LazyLock<SseBroker> = LazyLock::new(SseBroker::new);
 
 pub struct ShipyardMcpHandler {
     pub state: AppState,
@@ -122,8 +123,75 @@ pub struct McpStreamQuery {
     pub pattern: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SseMessageQuery {
+    #[serde(alias = "sessionId")]
+    pub session_id: String,
+}
+
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/", post(mcp_post).get(mcp_sse).delete(mcp_delete))
+    Router::new()
+        .route("/", post(mcp_post).get(mcp_sse).delete(mcp_delete))
+        .route("/sse", get(mcp_legacy_sse))
+        .route("/messages", post(mcp_legacy_messages))
+}
+
+struct SseSessionGuard(String);
+
+impl Drop for SseSessionGuard {
+    fn drop(&mut self) {
+        MCP_SSE_BROKER.remove(&self.0);
+        MCP_SESSIONS.remove(&self.0);
+    }
+}
+
+fn build_event_filter(pattern: Option<&str>) -> EventFilter {
+    match pattern.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let parts: Vec<String> = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                EventFilter::all()
+            } else {
+                EventFilter::patterns(parts)
+            }
+        }
+        None => EventFilter::all(),
+    }
+}
+
+fn watcher_event_to_sse(
+    filter: &EventFilter,
+    is_superadmin: bool,
+    allowed_orgs: &Option<Vec<uuid::Uuid>>,
+    ev: &shipyard_watcher::WatchEvent,
+) -> Option<Event> {
+    if !filter.matches(ev) {
+        return None;
+    }
+    if !is_superadmin {
+        let visible = match (allowed_orgs, ev.scope.org_id) {
+            (None, _) => true,
+            (Some(orgs), Some(eid)) => orgs.contains(&eid),
+            (Some(_), None) => false,
+        };
+        if !visible {
+            return None;
+        }
+    }
+    let level = match ev.severity {
+        shipyard_watcher::EventSeverity::Info => "info",
+        shipyard_watcher::EventSeverity::Warning => "warning",
+        shipyard_watcher::EventSeverity::Critical => "error",
+    };
+    sse_notification_event(
+        level,
+        "shipyard.watcher",
+        serde_json::to_value(ev).unwrap_or_else(|_| json!({ "event": ev.event_type })),
+    )
 }
 
 async fn mcp_post(
@@ -154,22 +222,7 @@ async fn mcp_sse(
     Query(q): Query<McpStreamQuery>,
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let filter = match q.pattern.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let parts: Vec<String> = raw
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.is_empty() {
-                EventFilter::all()
-            } else {
-                EventFilter::patterns(parts)
-            }
-        }
-        None => EventFilter::all(),
-    };
-
+    let filter = build_event_filter(q.pattern.as_deref());
     let allowed_orgs = caller.accessible_org_ids(&state.db).await.ok().flatten();
     let is_superadmin = caller.is_superadmin();
     let mut rx = state.watcher.subscribe();
@@ -178,31 +231,7 @@ async fn mcp_sse(
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    if !filter.matches(&ev) {
-                        continue;
-                    }
-                    // Strictly isolate events per tenant unless superadmin.
-                    if !is_superadmin {
-                        let visible = match (&allowed_orgs, ev.scope.org_id) {
-                            (None, _) => true,
-                            (Some(orgs), Some(eid)) => orgs.contains(&eid),
-                            (Some(_), None) => false,
-                        };
-                        if !visible {
-                            continue;
-                        }
-                    }
-
-                    let level = match ev.severity {
-                        shipyard_watcher::EventSeverity::Info => "info",
-                        shipyard_watcher::EventSeverity::Warning => "warning",
-                        shipyard_watcher::EventSeverity::Critical => "error",
-                    };
-                    if let Some(sse_ev) = sse_notification_event(
-                        level,
-                        "shipyard.watcher",
-                        serde_json::to_value(&ev).unwrap_or_else(|_| json!({ "event": ev.event_type })),
-                    ) {
+                    if let Some(sse_ev) = watcher_event_to_sse(&filter, is_superadmin, &allowed_orgs, &ev) {
                         yield Ok(sse_ev);
                     }
                 }
@@ -220,6 +249,94 @@ async fn mcp_sse(
             .interval(Duration::from_secs(15))
             .text("keep-alive"),
     )
+}
+
+/// GET `/mcp/sse` — Legacy HTTP+SSE (`2024-11-05`) endpoint for older/SSE-only MCP clients.
+async fn mcp_legacy_sse(
+    caller: McpCaller,
+    OriginalUri(orig_uri): OriginalUri,
+    headers: HeaderMap,
+    Query(q): Query<McpStreamQuery>,
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let filter = build_event_filter(q.pattern.as_deref());
+    let allowed_orgs = caller.accessible_org_ids(&state.db).await.ok().flatten();
+    let is_superadmin = caller.is_superadmin();
+    let mut watcher_rx = state.watcher.subscribe();
+
+    let sid = MCP_SESSIONS.create("2024-11-05");
+    let mut broker_rx = MCP_SSE_BROKER.register(sid.clone());
+    let messages_path = orig_uri
+        .path()
+        .strip_suffix("/sse")
+        .map(|p| format!("{p}/messages"))
+        .unwrap_or_else(|| "/mcp/messages".to_string());
+    let has_header_auth = headers.get(axum::http::header::AUTHORIZATION).is_some()
+        || headers.get("x-api-key").is_some();
+    let endpoint_uri = if has_header_auth {
+        format!("{messages_path}?sessionId={sid}")
+    } else {
+        format!(
+            "{messages_path}?sessionId={sid}&api_key={}",
+            urlencoding::encode(&caller.raw_token)
+        )
+    };
+
+    let sse_stream = stream! {
+        let _guard = SseSessionGuard(sid);
+        yield Ok(Event::default().event("endpoint").data(endpoint_uri));
+
+        loop {
+            tokio::select! {
+                maybe_ev = broker_rx.recv() => {
+                    match maybe_ev {
+                        Some(ev) => yield Ok(ev),
+                        None => break,
+                    }
+                }
+                recv = watcher_rx.recv() => {
+                    match recv {
+                        Ok(ev) => {
+                            if let Some(sse_ev) = watcher_event_to_sse(&filter, is_superadmin, &allowed_orgs, &ev) {
+                                yield Ok(sse_ev);
+                            }
+                        }
+                        Err(RecvError::Lagged(skipped)) => {
+                            tracing::debug!(skipped, "Legacy MCP SSE watcher stream lagged");
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    };
+
+    Sse::new(sse_stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keep-alive"),
+    )
+}
+
+/// POST `/mcp/messages?sessionId=...` — Legacy HTTP+SSE (`2024-11-05`) JSON-RPC ingress.
+async fn mcp_legacy_messages(
+    caller: McpCaller,
+    Query(q): Query<SseMessageQuery>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let handler = ShipyardMcpHandler { state };
+    handle_sse_message(
+        &handler,
+        &MCP_SESSIONS,
+        &MCP_SSE_BROKER,
+        &q.session_id,
+        &caller,
+        &headers,
+        body,
+    )
+    .await
 }
 
 #[cfg(test)]
