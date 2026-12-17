@@ -87,6 +87,15 @@ pub(crate) async fn cleanup_registry_namespaces(state: &AppState, ns_ids: &[Uuid
     if ns_ids.is_empty() {
         return 0;
     }
+
+    if let Err(e) = sqlx::query("DELETE FROM service_artifact_sources WHERE namespace_id = ANY($1)")
+        .bind(ns_ids)
+        .execute(&state.db)
+        .await
+    {
+        tracing::warn!(?ns_ids, "cleanup_registry_namespaces: delete service_artifact_sources failed: {e}");
+    }
+
     let digests: Vec<String> = sqlx::query_scalar(
         "DELETE FROM artifacts WHERE namespace_id = ANY($1) RETURNING manifest_digest",
     )
@@ -95,10 +104,13 @@ pub(crate) async fn cleanup_registry_namespaces(state: &AppState, ns_ids: &[Uuid
     .await
     .unwrap_or_default();
 
-    let _ = sqlx::query("DELETE FROM registry_namespaces WHERE id = ANY($1)")
+    if let Err(e) = sqlx::query("DELETE FROM registry_namespaces WHERE id = ANY($1)")
         .bind(ns_ids)
         .execute(&state.db)
-        .await;
+        .await
+    {
+        tracing::warn!(?ns_ids, "cleanup_registry_namespaces: delete registry_namespaces failed: {e}");
+    }
 
     if digests.is_empty() {
         return 0;
