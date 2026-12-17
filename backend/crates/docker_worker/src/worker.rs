@@ -1086,8 +1086,23 @@ impl DockerEventWorker {
         let services = self.engine.list_services().await?;
         let mut affected: Vec<Uuid> = Vec::new();
         let service_id_key = format!("{}.service_id", self.label_prefix);
+        let svc_name_prefix = format!("{}-", self.label_prefix);
+        let mut live_swarm_service_ids: std::collections::HashSet<Uuid> =
+            std::collections::HashSet::new();
 
         for svc in &services {
+            if let Some(sid) = svc
+                .labels
+                .get(&service_id_key)
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .or_else(|| {
+                    svc.id
+                        .strip_prefix(&svc_name_prefix)
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                })
+            {
+                live_swarm_service_ids.insert(sid);
+            }
             let tasks = match self.engine.list_tasks(&svc.id).await {
                 Ok(t) => t,
                 Err(e) => {
@@ -1116,6 +1131,7 @@ impl DockerEventWorker {
                     Ok(id) => id,
                     Err(_) => continue,
                 };
+                live_swarm_service_ids.insert(service_id);
 
                 // If DesiredState is "shutdown" the Swarm has decided to stop the task —
                 // map it terminal regardless of what the current Status.State shows.
@@ -1215,9 +1231,51 @@ impl DockerEventWorker {
             }
         }
 
-        for service_id in affected {
-            if let Err(e) = self.sync_service_replica_count(service_id).await {
+        for service_id in &affected {
+            if let Err(e) = self.sync_service_replica_count(*service_id).await {
                 tracing::warn!(%service_id, "sync_swarm_tasks: replica count sync failed: {e}");
+            }
+        }
+
+        // Catch phantom "running" services whose Swarm service no longer exists
+        // (e.g. after a server migration restore before reconciliation).
+        let phantom_running: Vec<(Uuid,)> = sqlx::query_as(
+            r#"
+            SELECT s.id
+            FROM services s
+            WHERE s.status = 'running'
+              AND s.type::text IN ('git', 'docker', 'database', 'manual')
+              AND s.service_parent_id IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM deployments d
+                  WHERE d.service_id = s.id
+                    AND d.status = 'running'::deployment_status
+                    AND d.created_at > NOW() - INTERVAL '10 minutes'
+              )
+            "#,
+        )
+        .fetch_all(&self.db)
+        .await
+        .unwrap_or_default();
+
+        for (sid,) in phantom_running {
+            if live_swarm_service_ids.contains(&sid) || affected.contains(&sid) {
+                continue;
+            }
+            let _ = sqlx::query(
+                r#"
+                UPDATE containers
+                SET status = 'orphan'::container_status, updated_at = NOW()
+                WHERE service_id = $1
+                  AND status NOT IN ('orphan', 'removed', 'stopped', 'shutdown')
+                "#,
+            )
+            .bind(sid)
+            .execute(&self.db)
+            .await;
+
+            if let Err(e) = self.sync_service_replica_count(sid).await {
+                tracing::warn!(service_id = %sid, "sync_swarm_tasks: phantom status reset failed: {e}");
             }
         }
 

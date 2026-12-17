@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -21,10 +21,12 @@ use shipyard_common::crypto::{
 use shipyard_common::error::{AppError, AppResult};
 use shipyard_common::types::{ApiResponse, LogLevel, MqttPayload};
 use shipyard_engine::{
-    resolve_volume_host_path, DeploymentEngine, ReconcileServiceReport,
+    resolve_volume_host_path, DeploymentEngine, ReconcileServiceReport, SourceRegistrySync,
 };
 use shipyard_mqtt::topics;
+use shipyard_registry::gc::extract_manifest_refs;
 use shipyard_registry::push::ArtifactPusher;
+use shipyard_registry::storage::blob_key;
 use shipyard_registry::storage::s3::S3Storage;
 use shipyard_registry::storage::StorageBackend;
 use tokio::process::Command;
@@ -101,10 +103,23 @@ pub struct MigrationManifest {
     pub shipyard_version: String,
     pub secret_key_fingerprint: String,
     pub registry_storage: String,
+    #[serde(default)]
+    pub registry_hostname: String,
     pub counts: MigrationCounts,
     pub included: MigrationIncluded,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ExportedDockerImage {
+    service_id: Uuid,
+    org_id: Uuid,
+    project_id: Uuid,
+    repo: String,
+    tag: String,
+    image_ref: String,
+    tar_file: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,7 +193,7 @@ pub struct ExportRequest {
     pub passphrase: String,
     #[serde(default = "default_true")]
     pub include_volumes: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub include_registry: bool,
     #[serde(default = "default_true")]
     pub include_dev_db: bool,
@@ -225,12 +240,18 @@ pub struct ImportRequest {
     pub restore_dev_db: bool,
     #[serde(default)]
     pub allow_secret_key_mismatch: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub auto_reconcile: bool,
     #[serde(default)]
     pub rebuild_missing_git_images: bool,
     #[serde(default)]
     pub overwrite_platform_config: bool,
+    #[serde(default)]
+    pub source_registry_url: Option<String>,
+    #[serde(default)]
+    pub source_registry_username: Option<String>,
+    #[serde(default)]
+    pub source_registry_password: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,6 +270,12 @@ pub struct SetupRestoreRequest {
     pub rebuild_missing_git_images: bool,
     #[serde(default)]
     pub overwrite_platform_config: bool,
+    #[serde(default)]
+    pub source_registry_url: Option<String>,
+    #[serde(default)]
+    pub source_registry_username: Option<String>,
+    #[serde(default)]
+    pub source_registry_password: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -267,6 +294,12 @@ pub struct ReconcileRequest {
     #[serde(default)]
     pub rebuild_missing_git_images: bool,
     pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub source_registry_url: Option<String>,
+    #[serde(default)]
+    pub source_registry_username: Option<String>,
+    #[serde(default)]
+    pub source_registry_password: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -844,6 +877,27 @@ fn dir_size_bytes(path: &Path) -> u64 {
         .sum()
 }
 
+fn build_source_registry_sync(
+    url: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> Option<SourceRegistrySync> {
+    let trimmed = url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
+    Some(SourceRegistrySync {
+        registry_url: trimmed,
+        username: username.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        password: password.filter(|s| !s.is_empty()),
+    })
+}
+
+fn normalize_registry_host(host: &str) -> String {
+    host.trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string()
+}
+
 fn build_engine(state: &AppState) -> DeploymentEngine {
     DeploymentEngine::new(
         Arc::clone(&state.docker),
@@ -1375,7 +1429,211 @@ async fn run_export_task(
         }
     }
 
-    // 3. Collect metadata counts and build ZIP + encrypt
+    // 3. Stage reachable registry blobs & local-only Docker images (when requested)
+    let reg_stage_dir = tmp_dir.path().join("registry_blobs");
+    let docker_img_dir = tmp_dir.path().join("docker_images");
+    if req.include_registry {
+        append_job_log(
+            &state,
+            job_id,
+            &mut logs,
+            "info",
+            "Staging reachable registry blobs from active artifacts",
+        )
+        .await;
+
+        let manifest_rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT digest, content FROM registry_manifests")
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default();
+        let all_manifests: HashMap<String, String> = manifest_rows.into_iter().collect();
+
+        let root_digests: Vec<(String,)> =
+            sqlx::query_as("SELECT DISTINCT manifest_digest FROM artifacts")
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default();
+
+        let mut live_manifests: HashSet<String> = HashSet::new();
+        let mut live_blobs: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = root_digests.into_iter().map(|(d,)| d).collect();
+
+        while let Some(digest) = queue.pop_front() {
+            if !live_manifests.insert(digest.clone()) {
+                continue;
+            }
+            if let Some(content) = all_manifests.get(&digest) {
+                let refs = extract_manifest_refs(content);
+                for b in refs.blob_digests {
+                    live_blobs.insert(b);
+                }
+                for child in refs.child_manifest_digests {
+                    if !live_manifests.contains(&child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+
+        if !live_blobs.is_empty() {
+            let live_vec: Vec<String> = live_blobs.into_iter().collect();
+            let blob_rows: Vec<(String, String)> = sqlx::query_as(
+                "SELECT digest, storage_key FROM registry_blobs WHERE digest = ANY($1)",
+            )
+            .bind(&live_vec)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default();
+            let key_map: HashMap<String, String> = blob_rows.into_iter().collect();
+
+            let mut exported_blobs = 0usize;
+            for digest in &live_vec {
+                let storage_key = key_map
+                    .get(digest)
+                    .cloned()
+                    .unwrap_or_else(|| blob_key(digest));
+                match state.registry_storage.get_bytes(&storage_key).await {
+                    Ok(bytes) => {
+                        if let Ok(dst) = safe_extract_path(&reg_stage_dir, &storage_key) {
+                            if let Some(parent) = dst.parent() {
+                                let _ = tokio::fs::create_dir_all(parent).await;
+                            }
+                            if let Err(e) = tokio::fs::write(&dst, &bytes).await {
+                                let msg = format!("Failed staging blob {storage_key}: {e}");
+                                warnings.push(msg.clone());
+                                append_job_log(&state, job_id, &mut logs, "warn", &msg).await;
+                            } else {
+                                exported_blobs += 1;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!(
+                            "Skipped missing registry blob {digest} ({storage_key}): {e}"
+                        );
+                        warnings.push(msg.clone());
+                        append_job_log(&state, job_id, &mut logs, "warn", &msg).await;
+                    }
+                }
+            }
+            append_job_log(
+                &state,
+                job_id,
+                &mut logs,
+                "info",
+                &format!("Staged {exported_blobs}/{} registry blob(s)", live_vec.len()),
+            )
+            .await;
+        }
+
+        // Snapshot local-only Docker daemon images for active git/manual services
+        // that aren't already stored in Shipyard's OCI registry (`shipyard-*`).
+        let local_candidates: Vec<(Uuid, Uuid, Uuid, String, Option<String>)> = sqlx::query_as(
+            "SELECT s.id, p.org_id, s.project_id, s.slug,
+                    COALESCE(
+                        NULLIF((
+                            SELECT d.deployed_image
+                            FROM deployments d
+                            WHERE d.service_id = s.id
+                              AND d.status = 'success'
+                              AND d.deployed_image IS NOT NULL
+                              AND d.deployed_image <> ''
+                            ORDER BY d.created_at DESC
+                            LIMIT 1
+                        ), ''),
+                        NULLIF(s.image, '')
+                    )
+             FROM services s
+             JOIN projects p ON p.id = s.project_id
+             WHERE s.service_parent_id IS NULL
+               AND s.type::text IN ('git', 'docker', 'manual')
+               AND p.dormant_at IS NULL
+               AND NOT (s.status = 'stopped' AND s.replicas = 0)
+               AND NOT EXISTS (
+                   SELECT 1 FROM service_artifact_sources sas WHERE sas.service_id = s.id
+               )",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+
+        if !local_candidates.is_empty() {
+            let local_imgs = state.docker.list_all_images().await.unwrap_or_default();
+            let mut exported_images: Vec<ExportedDockerImage> = Vec::new();
+            for (svc_id, org_id, project_id, slug, img_opt) in local_candidates {
+                let Some(image_ref) = img_opt.filter(|s| s.starts_with("shipyard-")) else {
+                    continue;
+                };
+                let exists_in_docker = local_imgs
+                    .iter()
+                    .any(|i| i.tags.iter().any(|t| t == &image_ref));
+                if !exists_in_docker {
+                    continue;
+                }
+                let _ = tokio::fs::create_dir_all(&docker_img_dir).await;
+                let tar_file = format!("{svc_id}.tar");
+                let tar_path = docker_img_dir.join(&tar_file);
+                match Command::new("docker")
+                    .args(["save", "-o"])
+                    .arg(&tar_path)
+                    .arg(&image_ref)
+                    .output()
+                    .await
+                {
+                    Ok(out) if out.status.success() => {
+                        let tag = image_ref
+                            .rfind(':')
+                            .map(|p| image_ref[p + 1..].to_string())
+                            .filter(|t| !t.is_empty())
+                            .unwrap_or_else(|| "latest".to_string());
+                        exported_images.push(ExportedDockerImage {
+                            service_id: svc_id,
+                            org_id,
+                            project_id,
+                            repo: slug,
+                            tag,
+                            image_ref,
+                            tar_file,
+                        });
+                    }
+                    Ok(out) => {
+                        let msg = format!(
+                            "Failed saving local Docker image {image_ref}: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        );
+                        warnings.push(msg.clone());
+                        append_job_log(&state, job_id, &mut logs, "warn", &msg).await;
+                    }
+                    Err(e) => {
+                        let msg = format!("docker save spawn error for {image_ref}: {e}");
+                        warnings.push(msg.clone());
+                        append_job_log(&state, job_id, &mut logs, "warn", &msg).await;
+                    }
+                }
+            }
+
+            if !exported_images.is_empty() {
+                if let Ok(manifest_bytes) = serde_json::to_vec_pretty(&exported_images) {
+                    let _ = tokio::fs::write(
+                        docker_img_dir.join("manifest.json"),
+                        manifest_bytes,
+                    )
+                    .await;
+                }
+                append_job_log(
+                    &state,
+                    job_id,
+                    &mut logs,
+                    "info",
+                    &format!("Saved {} local Docker image(s) for migration", exported_images.len()),
+                )
+                .await;
+            }
+        }
+    }
+
+    // 4. Collect metadata counts and build ZIP + encrypt
     let counts = collect_counts(&state.db).await?;
     let manifest = MigrationManifest {
         format_version: BUNDLE_FORMAT_VERSION,
@@ -1383,6 +1641,7 @@ async fn run_export_task(
         shipyard_version: env!("CARGO_PKG_VERSION").to_string(),
         secret_key_fingerprint: secret_fingerprint(&state.config.auth.secret_key),
         registry_storage: state.config.registry.storage.clone(),
+        registry_hostname: state.config.registry.hostname.clone(),
         counts: counts.clone(),
         included: MigrationIncluded {
             database: true,
@@ -1400,7 +1659,6 @@ async fn run_export_task(
 
     let data_dir = state.config.data_dir.clone();
     let traefik_dir = state.config.traefik.dynamic_config_dir.clone();
-    let registry_local_path = state.config.registry.local_path.clone();
     let manifest_clone = manifest.clone();
     let pg_dump_clone = pg_dump_path.clone();
     let devdb_clone = devdb_dump_path.clone();
@@ -1410,6 +1668,8 @@ async fn run_export_task(
     let include_edge = req.include_edge;
     let include_registry = req.include_registry;
     let include_traefik = req.include_traefik;
+    let reg_stage_clone = reg_stage_dir.clone();
+    let docker_img_clone = docker_img_dir.clone();
 
     let (bundle_filename, size_bytes, sha256) = tokio::task::spawn_blocking(move || -> AppResult<(String, i64, String)> {
         let mut zip_buf: Vec<u8> = Vec::new();
@@ -1477,9 +1737,12 @@ async fn run_export_task(
             }
 
             if include_registry {
-                let p = Path::new(&registry_local_path);
-                if p.exists() {
-                    add_dir_to_zip(&mut zip, p, "data/registry", opts)?;
+                let stored_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                if reg_stage_clone.exists() {
+                    add_dir_to_zip(&mut zip, &reg_stage_clone, "registry_blobs", stored_opts)?;
+                }
+                if docker_img_clone.exists() {
+                    add_dir_to_zip(&mut zip, &docker_img_clone, "docker_images", stored_opts)?;
                 }
             }
 
@@ -2029,6 +2292,9 @@ pub async fn setup_restore(
         auto_reconcile: req.auto_reconcile,
         rebuild_missing_git_images: req.rebuild_missing_git_images,
         overwrite_platform_config: req.overwrite_platform_config,
+        source_registry_url: req.source_registry_url,
+        source_registry_username: req.source_registry_username,
+        source_registry_password: req.source_registry_password,
     };
 
     // During /setup/restore, disable maintenance mode after completion so the operator can sign in immediately.
@@ -2222,6 +2488,14 @@ async fn run_import_pipeline(
                 if !rel.trim_matches('/').is_empty() && !rel.trim_start_matches('/').starts_with("migrations") {
                     let _ = safe_extract_path(Path::new(&data_dir), rel)?;
                 }
+            } else if let Some(rel) = entry_name.strip_prefix("registry_blobs/") {
+                if !rel.trim_matches('/').is_empty() {
+                    let _ = safe_extract_path(&extract_root.join("registry_blobs"), rel)?;
+                }
+            } else if let Some(rel) = entry_name.strip_prefix("docker_images/") {
+                if !rel.trim_matches('/').is_empty() {
+                    let _ = safe_extract_path(&extract_root.join("docker_images"), rel)?;
+                }
             } else if let Some(rel) = entry_name.strip_prefix("traefik/") {
                 if let Some(tdir) = traefik_dir.as_deref() {
                     if !rel.trim_matches('/').is_empty() {
@@ -2282,6 +2556,48 @@ async fn run_import_pipeline(
                     std::io::copy(&mut file, &mut out).map_err(|e| {
                         AppError::Internal(format!("Copy file {}: {e}", dst.display()))
                     })?;
+                }
+            } else if let Some(rel) = entry_name.strip_prefix("registry_blobs/") {
+                if !rel.trim_matches('/').is_empty() {
+                    let dst = safe_extract_path(&extract_root.join("registry_blobs"), rel)?;
+                    if file.is_dir() {
+                        std::fs::create_dir_all(&dst).map_err(|e| {
+                            AppError::Internal(format!("Mkdir {}: {e}", dst.display()))
+                        })?;
+                    } else {
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                AppError::Internal(format!("Mkdir {}: {e}", parent.display()))
+                            })?;
+                        }
+                        let mut out = std::fs::File::create(&dst).map_err(|e| {
+                            AppError::Internal(format!("Write staged blob {}: {e}", dst.display()))
+                        })?;
+                        std::io::copy(&mut file, &mut out).map_err(|e| {
+                            AppError::Internal(format!("Copy staged blob {}: {e}", dst.display()))
+                        })?;
+                    }
+                }
+            } else if let Some(rel) = entry_name.strip_prefix("docker_images/") {
+                if !rel.trim_matches('/').is_empty() {
+                    let dst = safe_extract_path(&extract_root.join("docker_images"), rel)?;
+                    if file.is_dir() {
+                        std::fs::create_dir_all(&dst).map_err(|e| {
+                            AppError::Internal(format!("Mkdir {}: {e}", dst.display()))
+                        })?;
+                    } else {
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                AppError::Internal(format!("Mkdir {}: {e}", parent.display()))
+                            })?;
+                        }
+                        let mut out = std::fs::File::create(&dst).map_err(|e| {
+                            AppError::Internal(format!("Write staged image {}: {e}", dst.display()))
+                        })?;
+                        std::io::copy(&mut file, &mut out).map_err(|e| {
+                            AppError::Internal(format!("Copy staged image {}: {e}", dst.display()))
+                        })?;
+                    }
                 }
             } else if let Some(rel) = entry_name.strip_prefix("traefik/") {
                 if let Some(tdir) = traefik_dir.as_deref() {
@@ -2364,6 +2680,70 @@ async fn run_import_pipeline(
         );
     }
 
+    // 2b. Restore staged registry blobs (for both S3 and local disk backends)
+    if req.restore_files {
+        let mut blob_dirs: Vec<PathBuf> = Vec::new();
+        let staged_blobs_dir = tmp_dir.path().join("registry_blobs");
+        if staged_blobs_dir.exists() {
+            blob_dirs.push(staged_blobs_dir);
+        }
+        let legacy_blobs_dir = Path::new(&state.config.data_dir).join("registry");
+        if legacy_blobs_dir.join("blobs").exists() {
+            blob_dirs.push(legacy_blobs_dir);
+        }
+
+        let mut restored_blobs = 0usize;
+        let mut skipped_existing = 0usize;
+        for root in blob_dirs {
+            let mut file_paths: Vec<(PathBuf, String)> = Vec::new();
+            for entry in WalkDir::new(&root).follow_links(false).into_iter().flatten() {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if let Ok(rel) = entry.path().strip_prefix(&root) {
+                    let key = rel.to_string_lossy().replace('\\', "/");
+                    if key.starts_with("blobs/") {
+                        file_paths.push((entry.path().to_path_buf(), key));
+                    }
+                }
+            }
+            for (path, storage_key) in file_paths {
+                if state.registry_storage.exists(&storage_key).await.unwrap_or(false) {
+                    skipped_existing += 1;
+                    continue;
+                }
+                match tokio::fs::read(&path).await {
+                    Ok(bytes) => {
+                        if let Err(e) = state.registry_storage.put(&storage_key, Bytes::from(bytes)).await {
+                            let msg = format!("Failed restoring registry blob {storage_key}: {e}");
+                            warnings.push(msg.clone());
+                            append_job_log(&state, job_id, &mut logs, "warn", &msg).await;
+                        } else {
+                            restored_blobs += 1;
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("Failed reading staged blob {}: {e}", path.display());
+                        warnings.push(msg.clone());
+                        append_job_log(&state, job_id, &mut logs, "warn", &msg).await;
+                    }
+                }
+            }
+        }
+        if restored_blobs > 0 || skipped_existing > 0 {
+            append_job_log(
+                &state,
+                job_id,
+                &mut logs,
+                "info",
+                &format!(
+                    "Registry storage sync: uploaded {restored_blobs} blob(s), skipped {skipped_existing} already present"
+                ),
+            )
+            .await;
+        }
+    }
+
     // 3. Take pre-import safety dump & Restore Postgres
     if req.restore_db {
         let dump_file = tmp_dir.path().join("shipyard.dump");
@@ -2442,6 +2822,159 @@ async fn run_import_pipeline(
         }
         crate::cache::del(&state.redis, "settings").await;
 
+        // Clear stale container rows from the source server and mark Swarm-managed services
+        // stopped until reconcile_cluster starts them on this host.
+        let _ = sqlx::query("DELETE FROM containers").execute(&state.db).await;
+        let _ = sqlx::query(
+            "UPDATE services
+             SET status = 'stopped', updated_at = NOW()
+             WHERE status <> 'stopped'
+               AND type::text IN ('git', 'docker', 'database', 'manual')
+               AND service_parent_id IS NULL",
+        )
+        .execute(&state.db)
+        .await;
+
+        // Rewrite internal registry hostnames from source server to target server so pulls
+        // and redeploys target this server's registry domain.
+        let old_reg = normalize_registry_host(&manifest.registry_hostname);
+        let new_reg = normalize_registry_host(&state.config.registry.hostname);
+        if !old_reg.is_empty() && !new_reg.is_empty() && old_reg != new_reg {
+            let old_prefix = format!("{old_reg}/");
+            let new_prefix = format!("{new_reg}/");
+            let like_pattern = format!("{old_prefix}%");
+
+            let svc_upd = sqlx::query(
+                "UPDATE services
+                 SET image = $2 || SUBSTRING(image FROM LENGTH($1) + 1),
+                     updated_at = NOW()
+                 WHERE image LIKE $3",
+            )
+            .bind(&old_prefix)
+            .bind(&new_prefix)
+            .bind(&like_pattern)
+            .execute(&state.db)
+            .await
+            .map(|r| r.rows_affected())
+            .unwrap_or(0);
+
+            let dep_upd = sqlx::query(
+                "UPDATE deployments
+                 SET deployed_image = $2 || SUBSTRING(deployed_image FROM LENGTH($1) + 1)
+                 WHERE deployed_image LIKE $3",
+            )
+            .bind(&old_prefix)
+            .bind(&new_prefix)
+            .bind(&like_pattern)
+            .execute(&state.db)
+            .await
+            .map(|r| r.rows_affected())
+            .unwrap_or(0);
+
+            let art_upd = sqlx::query(
+                "UPDATE artifacts
+                 SET metadata = jsonb_set(
+                     metadata,
+                     '{image_ref}',
+                     to_jsonb($2 || SUBSTRING((metadata->>'image_ref') FROM LENGTH($1) + 1))
+                 )
+                 WHERE (metadata->>'image_ref') LIKE $3",
+            )
+            .bind(&old_prefix)
+            .bind(&new_prefix)
+            .bind(&like_pattern)
+            .execute(&state.db)
+            .await
+            .map(|r| r.rows_affected())
+            .unwrap_or(0);
+
+            append_job_log(
+                &state,
+                job_id,
+                &mut logs,
+                "info",
+                &format!(
+                    "Rewrote internal registry host {old_reg} -> {new_reg} (services={svc_upd}, deployments={dep_upd}, artifacts={art_upd})"
+                ),
+            )
+            .await;
+        }
+
+        // Restore any local-only Docker daemon tarballs and register them in this server's registry.
+        if req.restore_files {
+            let docker_img_manifest = tmp_dir.path().join("docker_images").join("manifest.json");
+            if docker_img_manifest.exists() {
+                if let Ok(raw) = tokio::fs::read(&docker_img_manifest).await {
+                    if let Ok(items) = serde_json::from_slice::<Vec<ExportedDockerImage>>(&raw) {
+                        let pusher = ArtifactPusher::new(
+                            state.db.clone(),
+                            Arc::clone(&state.registry_storage),
+                        );
+                        let mut loaded = 0usize;
+                        for item in items {
+                            let tar_path = tmp_dir.path().join("docker_images").join(&item.tar_file);
+                            if !tar_path.exists() {
+                                continue;
+                            }
+                            match Command::new("docker")
+                                .args(["load", "-i"])
+                                .arg(&tar_path)
+                                .output()
+                                .await
+                            {
+                                Ok(out) if out.status.success() => {
+                                    loaded += 1;
+                                    if !state.config.registry.hostname.is_empty() {
+                                        if let Err(e) = pusher
+                                            .push_docker_image(
+                                                item.org_id,
+                                                item.project_id,
+                                                &item.repo,
+                                                &item.tag,
+                                                &item.image_ref,
+                                            )
+                                            .await
+                                        {
+                                            let msg = format!(
+                                                "Loaded {} locally but failed pushing to internal registry: {e}",
+                                                item.image_ref
+                                            );
+                                            warnings.push(msg.clone());
+                                            append_job_log(&state, job_id, &mut logs, "warn", &msg).await;
+                                        }
+                                    }
+                                }
+                                Ok(out) => {
+                                    let msg = format!(
+                                        "Failed loading Docker image {}: {}",
+                                        item.image_ref,
+                                        String::from_utf8_lossy(&out.stderr).trim()
+                                    );
+                                    warnings.push(msg.clone());
+                                    append_job_log(&state, job_id, &mut logs, "warn", &msg).await;
+                                }
+                                Err(e) => {
+                                    let msg = format!("docker load spawn error for {}: {e}", item.image_ref);
+                                    warnings.push(msg.clone());
+                                    append_job_log(&state, job_id, &mut logs, "warn", &msg).await;
+                                }
+                            }
+                        }
+                        if loaded > 0 {
+                            append_job_log(
+                                &state,
+                                job_id,
+                                &mut logs,
+                                "info",
+                                &format!("Loaded {loaded} local Docker image tarball(s)"),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+        }
+
         // Re-upsert active import job & maintenance state because pg_restore replaced DB tables.
         let logs_json = serde_json::to_value(&logs).unwrap_or_else(|_| serde_json::json!([]));
         let manifest_json =
@@ -2511,11 +3044,22 @@ async fn run_import_pipeline(
     }
 
     // 5. Optional auto reconcile
+    let source_registry_sync = build_source_registry_sync(
+        req.source_registry_url,
+        req.source_registry_username,
+        req.source_registry_password,
+    );
     let reconcile = if req.auto_reconcile {
         append_job_log(&state, job_id, &mut logs, "info", "Reconciling restored workloads with Docker Swarm").await;
-        let report =
-            run_reconcile_internal(&state, created_by, false, req.rebuild_missing_git_images, None)
-                .await?;
+        let report = run_reconcile_internal(
+            &state,
+            created_by,
+            false,
+            req.rebuild_missing_git_images,
+            None,
+            source_registry_sync,
+        )
+        .await?;
         append_job_log(
             &state,
             job_id,
@@ -2590,12 +3134,18 @@ async fn reconcile_cluster(
     Json(req): Json<ReconcileRequest>,
 ) -> Result<Json<ApiResponse<ReconcileResponse>>, ApiAppError> {
     require_superadmin(&state.db, auth.user_id).await?;
+    let source_registry_sync = build_source_registry_sync(
+        req.source_registry_url,
+        req.source_registry_username,
+        req.source_registry_password,
+    );
     let report = run_reconcile_internal(
         &state,
         Some(auth.user_id),
         req.dry_run,
         req.rebuild_missing_git_images,
         req.project_id,
+        source_registry_sync,
     )
     .await
     .map_err(ApiAppError)?;
@@ -2609,6 +3159,7 @@ async fn run_reconcile_internal(
     dry_run: bool,
     rebuild_missing_git_images: bool,
     project_filter: Option<Uuid>,
+    source_registry: Option<SourceRegistrySync>,
 ) -> AppResult<ReconcileResponse> {
     let job_id = Uuid::now_v7();
     sqlx::query(
@@ -2662,7 +3213,12 @@ async fn run_reconcile_internal(
 
         for (sid, svc_type) in services {
             let r = match engine
-                .reconcile_service(sid, dry_run, rebuild_missing_git_images)
+                .reconcile_service_with_source(
+                    sid,
+                    dry_run,
+                    rebuild_missing_git_images,
+                    source_registry.as_ref(),
+                )
                 .await
             {
                 Ok(rep) => rep,
@@ -2702,7 +3258,16 @@ async fn run_reconcile_internal(
     let total = reports.len();
     let reconciled = reports
         .iter()
-        .filter(|r| matches!(r.action.as_str(), "reconciled" | "reconciled_compose" | "rebuilt_git" | "static_synced"))
+        .filter(|r| {
+            matches!(
+                r.action.as_str(),
+                "reconciled"
+                    | "reconciled_compose"
+                    | "rebuilt_git"
+                    | "static_synced"
+                    | "mirrored_from_source"
+            )
+        })
         .count();
     let skipped_dormant = reports.iter().filter(|r| r.action == "skipped_dormant").count();
     let skipped_stopped = reports
@@ -3580,9 +4145,16 @@ async fn import_project_bundle(
 
     let reconcile = if req.reconcile {
         Some(
-            run_reconcile_internal(&state, Some(auth.user_id), false, false, Some(new_project_id))
-                .await
-                .map_err(ApiAppError)?,
+            run_reconcile_internal(
+                &state,
+                Some(auth.user_id),
+                false,
+                false,
+                Some(new_project_id),
+                None,
+            )
+            .await
+            .map_err(ApiAppError)?,
         )
     } else {
         None
@@ -3815,6 +4387,7 @@ mod tests {
             shipyard_version: "0.0.38".into(),
             secret_key_fingerprint: "deadbeef12345678".into(),
             registry_storage: "s3".into(),
+            registry_hostname: "registry.example.com".into(),
             counts: MigrationCounts {
                 users: 4,
                 organizations: 2,
@@ -3840,6 +4413,41 @@ mod tests {
         assert_eq!(decoded.format_version, 1);
         assert_eq!(decoded.counts.dormant_projects, 3);
         assert_eq!(decoded.secret_key_fingerprint, "deadbeef12345678");
+        assert_eq!(decoded.registry_hostname, "registry.example.com");
+
+        // Legacy bundles exported before registry_hostname existed must deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "format_version": 1,
+            "created_at": Utc::now(),
+            "shipyard_version": "0.0.46",
+            "secret_key_fingerprint": "deadbeef12345678",
+            "registry_storage": "local",
+            "counts": {
+                "users": 1, "organizations": 1, "projects": 1, "services": 1,
+                "dormant_projects": 0, "domains": 1, "volumes": 0
+            },
+            "included": {
+                "database": true, "volumes": true, "registry": false,
+                "dev_db": false, "static_sites": false, "edge_functions": false, "traefik": true
+            }
+        });
+        let legacy: MigrationManifest = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.registry_hostname, "");
+    }
+
+    #[test]
+    fn builds_and_normalizes_source_registry_sync() {
+        assert!(build_source_registry_sync(None, None, None).is_none());
+        assert!(build_source_registry_sync(Some("   ".into()), None, None).is_none());
+        let sync = build_source_registry_sync(
+            Some(" https://registry.old.com ".into()),
+            Some(" user ".into()),
+            Some("secret".into()),
+        )
+        .unwrap();
+        assert_eq!(sync.registry_url, "https://registry.old.com");
+        assert_eq!(sync.username.as_deref(), Some("user"));
+        assert_eq!(sync.password.as_deref(), Some("secret"));
     }
 
     #[test]
