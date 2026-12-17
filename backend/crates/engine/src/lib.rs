@@ -2953,23 +2953,27 @@ impl DeploymentEngine {
         };
 
         if let (true, Some((namespace_id, repo, mut tag))) = (is_artifact, artifact_source) {
-            // Check if user manually updated the tag in image_col
-            if !image_col.is_empty() {
+            // Check if user manually updated the tag in image_col (skip digest-pinned refs and host:port prefixes).
+            if !image_col.is_empty() && !image_col.contains('@') {
+                let last_slash = image_col.rfind('/').unwrap_or(0);
                 if let Some(pos) = image_col.rfind(':') {
-                    let img_tag = &image_col[pos + 1..];
-                    if !img_tag.is_empty() && img_tag != tag {
-                        tag = img_tag.to_string();
-                        let _ = sqlx::query("UPDATE service_artifact_sources SET tag = $1, updated_at = NOW() WHERE service_id = $2")
-                            .bind(&tag)
-                            .bind(service_id)
-                            .execute(&self.db)
-                            .await;
+                    if pos > last_slash {
+                        let img_tag = &image_col[pos + 1..];
+                        if !img_tag.is_empty() && img_tag != tag {
+                            tag = img_tag.to_string();
+                            let _ = sqlx::query("UPDATE service_artifact_sources SET tag = $1, updated_at = NOW() WHERE service_id = $2")
+                                .bind(&tag)
+                                .bind(service_id)
+                                .execute(&self.db)
+                                .await;
+                        }
                     }
                 }
             }
 
-            // Resolve to an artifact row (latest pushed, matching namespace/repo/tag).
-            let art = sqlx::query_as::<_, (Uuid, String)>(
+            // Resolve to an artifact row (latest pushed, matching namespace/repo/tag),
+            // falling back to `latest` or newest pushed tag for that repo after migration.
+            let exact_art = sqlx::query_as::<_, (Uuid, String)>(
                 "SELECT id, kind
                  FROM artifacts
                  WHERE namespace_id = $1 AND repo = $2 AND tag = $3
@@ -2983,14 +2987,45 @@ impl DeploymentEngine {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-            if let Some((artifact_id, kind)) = art {
+            let art = match exact_art {
+                Some((id, kind)) => Some((id, kind, tag.clone())),
+                None => {
+                    let fallback = sqlx::query_as::<_, (Uuid, String, String)>(
+                        "SELECT id, kind, tag
+                         FROM artifacts
+                         WHERE namespace_id = $1 AND repo = $2
+                         ORDER BY (tag = 'latest') DESC, pushed_at DESC
+                         LIMIT 1",
+                    )
+                    .bind(namespace_id)
+                    .bind(&repo)
+                    .fetch_optional(&self.db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+
+                    if let Some((_, _, ref fallback_tag)) = fallback {
+                        if fallback_tag != &tag {
+                            let _ = sqlx::query(
+                                "UPDATE service_artifact_sources SET tag = $1, updated_at = NOW() WHERE service_id = $2",
+                            )
+                            .bind(fallback_tag)
+                            .bind(service_id)
+                            .execute(&self.db)
+                            .await;
+                        }
+                    }
+                    fallback
+                }
+            };
+
+            if let Some((artifact_id, kind, resolved_tag)) = art {
                 tracing::info!(
-                    "Validated artifact source: namespace={namespace_id} repo={repo} tag={tag} kind={kind}"
+                    "Validated artifact source: namespace={namespace_id} repo={repo} tag={resolved_tag} kind={kind}"
                 );
                 return Ok(ImageSource::ShipyardArtifact {
                     namespace_id,
                     repo,
-                    tag,
+                    tag: resolved_tag,
                     kind,
                     artifact_id,
                 });
@@ -4871,6 +4906,19 @@ impl DeploymentEngine {
         dry_run: bool,
         rebuild_missing_git_images: bool,
     ) -> AppResult<ReconcileServiceReport> {
+        self.reconcile_service_with_source(service_id, dry_run, rebuild_missing_git_images, None)
+            .await
+    }
+
+    /// Reconcile a single service, optionally pulling missing images from `source_registry`
+    /// and mirroring them into this server's internal registry.
+    pub async fn reconcile_service_with_source(
+        &self,
+        service_id: Uuid,
+        dry_run: bool,
+        rebuild_missing_git_images: bool,
+        source_registry: Option<&SourceRegistrySync>,
+    ) -> AppResult<ReconcileServiceReport> {
         let row = sqlx::query_as::<
             _,
             (
@@ -5086,30 +5134,60 @@ impl DeploymentEngine {
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-            let mut candidate_image = deployed_image.filter(|s| !s.is_empty());
-            if candidate_image.is_none() && !image_col.is_empty() {
-                candidate_image = Some(image_col.clone());
-            }
-            if candidate_image.is_none() && !self.registry_hostname.is_empty() {
-                if let Ok(Some((ns_slug, repo, tag))) = sqlx::query_as::<_, (String, String, String)>(
-                    "SELECT ns.slug, sas.repo, sas.tag
-                     FROM service_artifact_sources sas
-                     JOIN registry_namespaces ns ON ns.id = sas.namespace_id
-                     WHERE sas.service_id = $1",
-                )
-                .bind(service_id)
-                .fetch_optional(&self.db)
-                .await
-                {
-                    candidate_image = Some(format!(
-                        "{}/{}/{}:{}",
-                        self.registry_hostname.trim_end_matches('/'),
-                        ns_slug,
-                        repo,
-                        tag
-                    ));
+            let reg_host = self.registry_hostname.trim_end_matches('/').to_string();
+            let artifact_binding: Option<(String, String, String)> = sqlx::query_as(
+                "SELECT ns.slug, sas.repo, sas.tag
+                 FROM service_artifact_sources sas
+                 JOIN registry_namespaces ns ON ns.id = sas.namespace_id
+                 WHERE sas.service_id = $1",
+            )
+            .bind(service_id)
+            .fetch_optional(&self.db)
+            .await
+            .ok()
+            .flatten();
+
+            let mut candidates: Vec<String> = Vec::new();
+            let push_unique = |list: &mut Vec<String>, val: String| {
+                let trimmed = val.trim().to_string();
+                if !trimmed.is_empty() && !list.iter().any(|existing| existing == &trimmed) {
+                    list.push(trimmed);
+                }
+            };
+
+            if let Some((ref ns_slug, ref repo, ref tag)) = artifact_binding {
+                if !reg_host.is_empty() {
+                    push_unique(&mut candidates, format!("{reg_host}/{ns_slug}/{repo}:{tag}"));
+                    if tag != "latest" {
+                        push_unique(&mut candidates, format!("{reg_host}/{ns_slug}/{repo}:latest"));
+                    }
                 }
             }
+
+            if let Some(dep_img) = deployed_image.filter(|s| !s.is_empty()) {
+                push_unique(&mut candidates, dep_img.clone());
+                if !reg_host.is_empty() && dep_img.starts_with(&format!("{reg_host}/")) {
+                    if let Some(at_pos) = dep_img.find('@') {
+                        push_unique(&mut candidates, format!("{}:latest", &dep_img[..at_pos]));
+                    } else if let Some(colon_pos) = dep_img.rfind(':') {
+                        let slash_pos = dep_img.rfind('/').unwrap_or(0);
+                        if colon_pos > slash_pos && &dep_img[colon_pos + 1..] != "latest" {
+                            push_unique(&mut candidates, format!("{}:latest", &dep_img[..colon_pos]));
+                        }
+                    }
+                }
+            }
+
+            if !image_col.is_empty() {
+                push_unique(&mut candidates, image_col.clone());
+                if !reg_host.is_empty() && image_col.starts_with(&format!("{reg_host}/")) {
+                    if let Some(at_pos) = image_col.find('@') {
+                        push_unique(&mut candidates, format!("{}:latest", &image_col[..at_pos]));
+                    }
+                }
+            }
+
+            let candidate_image = candidates.first().cloned();
 
             if dry_run {
                 return match candidate_image {
@@ -5131,7 +5209,179 @@ impl DeploymentEngine {
                 };
             }
 
-            let image_ref = match candidate_image {
+            if candidates.is_empty() {
+                if service_type == "git" && rebuild_missing_git_images && git_repo_url.is_some() {
+                    let dep_id = Uuid::now_v7();
+                    sqlx::query(
+                        "INSERT INTO deployments (id, service_id, triggered_by, source_ref, status, created_at)
+                         VALUES ($1, $2, 'migration_reconcile', $3, 'running'::deployment_status, NOW())",
+                    )
+                    .bind(dep_id)
+                    .bind(service_id)
+                    .bind(&git_branch)
+                    .execute(&self.db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
+
+                    self.deploy(dep_id, service_id, "migration_reconcile", &git_branch)
+                        .await?;
+                    return Ok(make_report(
+                        "rebuilt_git",
+                        None,
+                        Some("Rebuilt missing git image from repository".into()),
+                    ));
+                }
+                let _ = sqlx::query("DELETE FROM containers WHERE service_id = $1")
+                    .bind(service_id)
+                    .execute(&self.db)
+                    .await;
+                let _ = sqlx::query(
+                    "UPDATE services SET status = 'stopped', updated_at = NOW() WHERE id = $1",
+                )
+                .bind(service_id)
+                .execute(&self.db)
+                .await;
+                return Ok(make_report(
+                    "missing_image",
+                    None,
+                    Some("No built/deployed image found for service; push to S3 registry or pass rebuild_missing_git_images=true".into()),
+                ));
+            }
+
+            // Ensure an image exists locally or can be pulled onto this cluster.
+            let local_imgs = engine.docker.list_all_images().await.unwrap_or_default();
+            let (reg, user, pass) = engine.load_registry_credentials(service_id).await;
+            let auth = if !user.is_empty() && !pass.is_empty() {
+                let server = if reg.is_empty() {
+                    "https://index.docker.io/v1/".to_string()
+                } else {
+                    reg.clone()
+                };
+                Some((user, pass, server))
+            } else {
+                None
+            };
+            let auth_ref = auth
+                .as_ref()
+                .map(|(u, p, s)| (u.as_str(), p.as_str(), s.as_str()));
+
+            let mut resolved_image: Option<String> = None;
+            let mut mirrored_from_source = false;
+            let mut last_pull_err = String::new();
+
+            for cand in &candidates {
+                let has_local = local_imgs.iter().any(|img| {
+                    img.tags.iter().any(|t| t == cand) || (cand.contains('@') && img.id == *cand)
+                });
+                if has_local {
+                    resolved_image = Some(cand.clone());
+                    break;
+                }
+                let (repo, tag) = split_image_repo_tag(cand);
+                let is_internal = !reg_host.is_empty() && cand.starts_with(&format!("{reg_host}/"));
+                let eff_auth = if is_internal { None } else { auth_ref };
+                match engine.docker.pull_image(repo, tag, eff_auth).await {
+                    Ok(_) => {
+                        resolved_image = Some(cand.clone());
+                        break;
+                    }
+                    Err(e) => {
+                        last_pull_err = e.to_string();
+                    }
+                }
+            }
+
+            // Source registry mirror fallback: pull from old server's registry and mirror into ours.
+            if resolved_image.is_none() {
+                if let Some(src) = source_registry {
+                    let src_host = src
+                        .registry_url
+                        .trim()
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .trim_end_matches('/');
+                    if !src_host.is_empty() {
+                        let source_img = if let Some((ref ns_slug, ref repo, ref tag)) = artifact_binding {
+                            Some(format!("{src_host}/{ns_slug}/{repo}:{tag}"))
+                        } else {
+                            candidates.iter().find_map(|c| {
+                                if !reg_host.is_empty() && c.starts_with(&format!("{reg_host}/")) {
+                                    Some(rewrite_image_registry_host(c, &reg_host, src_host))
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+
+                        if let Some(source_ref) = source_img {
+                            let src_auth = match (&src.username, &src.password) {
+                                (Some(u), Some(p)) if !u.is_empty() && !p.is_empty() => {
+                                    Some((u.as_str(), p.as_str(), src_host))
+                                }
+                                _ => None,
+                            };
+                            let (s_repo, s_tag) = split_image_repo_tag(&source_ref);
+                            match engine.docker.pull_image(s_repo, s_tag, src_auth).await {
+                                Ok(_) => {
+                                    mirrored_from_source = true;
+                                    let mut final_ref = source_ref.clone();
+                                    if let Some(pusher) = &self.registry {
+                                        let (repo_name, tag_name) = if let Some((_, ref r, ref t)) = artifact_binding {
+                                            (r.clone(), t.clone())
+                                        } else {
+                                            (self.service_slug_or_id(service_id).await, "latest".to_string())
+                                        };
+                                        if let Err(push_err) = pusher
+                                            .push_docker_image(
+                                                org_id,
+                                                project_id,
+                                                &repo_name,
+                                                &tag_name,
+                                                &source_ref,
+                                            )
+                                            .await
+                                        {
+                                            tracing::warn!(
+                                                service_id = %service_id,
+                                                "Mirrored image from {source_ref} but failed pushing to internal registry: {push_err}"
+                                            );
+                                        } else if !reg_host.is_empty() {
+                                            let ns_slug: Option<String> = if let Some((ref ns, _, _)) = artifact_binding {
+                                                Some(ns.clone())
+                                            } else {
+                                                sqlx::query_scalar(
+                                                    "SELECT slug FROM registry_namespaces WHERE org_id = $1 AND project_id = $2",
+                                                )
+                                                .bind(org_id)
+                                                .bind(project_id)
+                                                .fetch_optional(&self.db)
+                                                .await
+                                                .ok()
+                                                .flatten()
+                                            };
+                                            if let Some(ns) = ns_slug {
+                                                let internal_ref = format!("{reg_host}/{ns}/{repo_name}:{tag_name}");
+                                                let (i_repo, i_tag) = split_image_repo_tag(&internal_ref);
+                                                if engine.docker.pull_image(i_repo, i_tag, None).await.is_ok() {
+                                                    final_ref = internal_ref;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    resolved_image = Some(final_ref);
+                                }
+                                Err(e) => {
+                                    last_pull_err = format!(
+                                        "{last_pull_err}; source registry mirror pull ({source_ref}) failed: {e}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let image_ref = match resolved_image {
                 Some(img) => img,
                 None => {
                     if service_type == "git" && rebuild_missing_git_images && git_repo_url.is_some()
@@ -5152,58 +5402,31 @@ impl DeploymentEngine {
                             .await?;
                         return Ok(make_report(
                             "rebuilt_git",
-                            None,
-                            Some("Rebuilt missing git image from repository".into()),
-                        ));
-                    }
-                    return Ok(make_report(
-                        "missing_image",
-                        None,
-                        Some("No built/deployed image found for service; push to S3 registry or pass rebuild_missing_git_images=true".into()),
-                    ));
-                }
-            };
-
-            // Ensure the image exists locally or can be pulled onto this cluster.
-            let local_imgs = engine.docker.list_all_images().await.unwrap_or_default();
-            let has_local = local_imgs
-                .iter()
-                .any(|img| img.tags.iter().any(|t| t == &image_ref));
-
-            if !has_local {
-                let (repo, tag) = split_image_repo_tag(&image_ref);
-                if let Err(pull_err) = engine.docker.pull_image(repo, tag, None).await {
-                    if service_type == "git" && rebuild_missing_git_images && git_repo_url.is_some()
-                    {
-                        let dep_id = Uuid::now_v7();
-                        sqlx::query(
-                            "INSERT INTO deployments (id, service_id, triggered_by, source_ref, status, created_at)
-                             VALUES ($1, $2, 'migration_reconcile', $3, 'running'::deployment_status, NOW())",
-                        )
-                        .bind(dep_id)
-                        .bind(service_id)
-                        .bind(&git_branch)
-                        .execute(&self.db)
-                        .await
-                        .map_err(|e| AppError::Database(e.to_string()))?;
-
-                        self.deploy(dep_id, service_id, "migration_reconcile", &git_branch)
-                            .await?;
-                        return Ok(make_report(
-                            "rebuilt_git",
-                            Some(image_ref),
+                            candidate_image,
                             Some("Pull failed; rebuilt git image from source".into()),
                         ));
                     }
+
+                    let _ = sqlx::query("DELETE FROM containers WHERE service_id = $1")
+                        .bind(service_id)
+                        .execute(&self.db)
+                        .await;
+                    let _ = sqlx::query(
+                        "UPDATE services SET status = 'stopped', updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(service_id)
+                    .execute(&self.db)
+                    .await;
+
                     return Ok(make_report(
                         "missing_image",
-                        Some(image_ref.clone()),
+                        candidate_image,
                         Some(format!(
-                            "Failed to pull '{image_ref}': {pull_err}. Configure shared S3 registry or re-run with rebuild_missing_git_images=true."
+                            "Failed to pull image ({last_pull_err}). Include registry images during migration export, provide source_registry_url to mirror from the old server, or enable rebuild_missing_git_images for Git services."
                         )),
                     ));
                 }
-            }
+            };
 
             // Clear stale Swarm node pins (e.g., node.id== from the old Swarm) and prune stale container rows.
             let docker_svc_name = format!("{}-{}", engine.label_prefix, service_id);
@@ -5260,7 +5483,11 @@ impl DeploymentEngine {
                 .await?;
             engine.step_finalize(org_id, project_id, service_id).await?;
 
-            return Ok(make_report("reconciled", Some(image_ref), None));
+            return Ok(make_report(
+                if mirrored_from_source { "mirrored_from_source" } else { "reconciled" },
+                Some(image_ref),
+                None,
+            ));
         }
 
         Ok(make_report(
@@ -5271,6 +5498,13 @@ impl DeploymentEngine {
             )),
         ))
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SourceRegistrySync {
+    pub registry_url: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -5284,7 +5518,30 @@ pub struct ReconcileServiceReport {
     pub message: Option<String>,
 }
 
+/// Normalize and rewrite a leading internal registry hostname in `image_ref`.
+pub fn rewrite_image_registry_host(image_ref: &str, old_host: &str, new_host: &str) -> String {
+    let normalize = |h: &str| {
+        h.trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let old_h = normalize(old_host);
+    let new_h = normalize(new_host);
+    if !old_h.is_empty() && !new_h.is_empty() && old_h != new_h {
+        let prefix = format!("{old_h}/");
+        if let Some(rest) = image_ref.strip_prefix(&prefix) {
+            return format!("{new_h}/{rest}");
+        }
+    }
+    image_ref.to_string()
+}
+
 fn split_image_repo_tag(image_ref: &str) -> (&str, &str) {
+    if image_ref.contains('@') {
+        return (image_ref, "");
+    }
     let last_slash = image_ref.rfind('/');
     let last_colon = image_ref.rfind(':');
     match (last_colon, last_slash) {
@@ -6011,6 +6268,43 @@ mod persistent_volume_tests {
         let (upgraded, modified) = upgrade_dockerfile_node_version(df_python);
         assert!(!modified);
         assert_eq!(upgraded, df_python);
+    }
+
+    #[test]
+    fn split_image_repo_tag_preserves_digests_and_ports() {
+        assert_eq!(
+            split_image_repo_tag("registry.nomi.build/org/proj/app@sha256:abcdef0123"),
+            ("registry.nomi.build/org/proj/app@sha256:abcdef0123", "")
+        );
+        assert_eq!(
+            split_image_repo_tag("localhost:5000/org/app"),
+            ("localhost:5000/org/app", "latest")
+        );
+        assert_eq!(
+            split_image_repo_tag("localhost:5000/org/app:v1.2"),
+            ("localhost:5000/org/app", "v1.2")
+        );
+        assert_eq!(split_image_repo_tag("nginx:alpine"), ("nginx", "alpine"));
+    }
+
+    #[test]
+    fn rewrite_image_registry_host_rewrites_matching_prefix_only() {
+        assert_eq!(
+            rewrite_image_registry_host(
+                "registry.old.com/nomi/app/backend:latest",
+                "https://registry.old.com/",
+                "registry.new.com"
+            ),
+            "registry.new.com/nomi/app/backend:latest"
+        );
+        assert_eq!(
+            rewrite_image_registry_host(
+                "ghcr.io/org/app:1.0",
+                "registry.old.com",
+                "registry.new.com"
+            ),
+            "ghcr.io/org/app:1.0"
+        );
     }
 }
 

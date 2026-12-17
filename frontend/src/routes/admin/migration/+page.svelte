@@ -177,7 +177,7 @@
 	let exportIncludeStatic = $state(true);
 	let exportIncludeEdge = $state(true);
 	let exportIncludeTraefik = $state(true);
-	let exportIncludeRegistry = $state(false);
+	let exportIncludeRegistry = $state(true);
 	let exportEnableMaint = $state(true);
 	let exportUploadS3 = $state(false);
 	let exportUseCustomS3 = $state(false);
@@ -230,6 +230,9 @@
 	let importAllowKeyMismatch = $state(false);
 	let importAutoReconcile = $state(true);
 	let importRebuildGit = $state(false);
+	let importSourceRegistryUrl = $state('');
+	let importSourceRegistryUser = $state('');
+	let importSourceRegistryPass = $state('');
 	let importConfirmOpen = $state(false);
 	let importSubmitting = $state(false);
 	let importError = $state('');
@@ -237,6 +240,9 @@
 
 	// Reconcile state
 	let reconcileRebuildGit = $state(false);
+	let reconcileSourceRegistryUrl = $state('');
+	let reconcileSourceRegistryUser = $state('');
+	let reconcileSourceRegistryPass = $state('');
 	let reconcileBusy = $state(false);
 	let reconcileError = $state('');
 	let reconcileReport = $state<ReconcileResponse | null>(null);
@@ -694,7 +700,10 @@
 			overwrite_platform_config: importOverwritePlatformConfig,
 			allow_secret_key_mismatch: importAllowKeyMismatch,
 			auto_reconcile: importAutoReconcile,
-			rebuild_missing_git_images: importRebuildGit
+			rebuild_missing_git_images: importRebuildGit,
+			source_registry_url: importSourceRegistryUrl.trim() || null,
+			source_registry_username: importSourceRegistryUser.trim() || null,
+			source_registry_password: importSourceRegistryPass || null
 		});
 		importSubmitting = false;
 
@@ -712,7 +721,10 @@
 		reconcileBusy = true;
 		const res = await api.post<ReconcileResponse>('/admin/migration/reconcile', {
 			dry_run: dryRun,
-			rebuild_missing_git_images: reconcileRebuildGit
+			rebuild_missing_git_images: reconcileRebuildGit,
+			source_registry_url: reconcileSourceRegistryUrl.trim() || null,
+			source_registry_username: reconcileSourceRegistryUser.trim() || null,
+			source_registry_password: reconcileSourceRegistryPass || null
 		});
 		reconcileBusy = false;
 		if (res.error || !res.data) {
@@ -989,7 +1001,7 @@
 							<Checkbox bind:checked={exportIncludeStatic} label={`Include static sites (${status.data_dir}/static)`} />
 							<Checkbox bind:checked={exportIncludeEdge} label={`Include edge function artifacts (${status.data_dir}/edge)`} />
 							<Checkbox bind:checked={exportIncludeTraefik} label="Include Traefik dynamic route files (target server keeps its own shipyard.yml by default on import)" />
-							<Checkbox bind:checked={exportIncludeRegistry} label="Include local OCI registry blobs (large)" />
+							<Checkbox bind:checked={exportIncludeRegistry} label="Include latest service images & registry artifacts (recommended when migrating to a new server/registry)" />
 							<Checkbox bind:checked={exportEnableMaint} label="Enable read-only maintenance mode before dump (recommended)" />
 							<Checkbox bind:checked={exportUploadS3} label="Also upload bundle to S3 / Cloudflare R2" />
 						</div>
@@ -1183,6 +1195,25 @@
 							<Checkbox bind:checked={importAllowKeyMismatch} label="Allow SECRET_KEY mismatch (emergency only; encrypted envs won't decrypt)" />
 						</div>
 
+						{#if importAutoReconcile}
+							<div class="mig-s3-box">
+								<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">
+									Optional Source Registry Mirror: if migrated images are missing from this server's registry, pull their latest images from the old server's registry and mirror them here automatically.
+								</div>
+								<div class="mig-two-col">
+									<FormField label="Old Server Registry URL (optional)" for="imp-src-reg">
+										<TextField id="imp-src-reg" bind:value={importSourceRegistryUrl} placeholder="https://registry.old-server.com" />
+									</FormField>
+									<FormField label="Registry Username (optional)" for="imp-src-user">
+										<TextField id="imp-src-user" bind:value={importSourceRegistryUser} placeholder="Optional" />
+									</FormField>
+									<FormField label="Registry Password / Token (optional)" for="imp-src-pass">
+										<TextField id="imp-src-pass" type="password" bind:value={importSourceRegistryPass} placeholder="Optional" />
+									</FormField>
+								</div>
+							</div>
+						{/if}
+
 						<div style="display:flex;justify-content:flex-end;">
 							<Button variant="danger" onclick={validateAndPromptImport} disabled={importSubmitting || activeImportJob?.status === 'running'}>
 								<Upload size={14} /> Import & Restore Server
@@ -1221,6 +1252,22 @@
 					{#if reconcileError}
 						<div style="margin-bottom:12px;"><InlineAlert tone="error">{reconcileError}</InlineAlert></div>
 					{/if}
+					<div class="mig-s3-box" style="margin-bottom:12px;">
+						<div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">
+							Optional: if migrated apps are missing from this server's registry, pull their latest images from the old server's registry and mirror them into this server's registry automatically.
+						</div>
+						<div class="mig-two-col">
+							<FormField label="Old Server Registry URL (optional)" for="rec-src-reg">
+								<TextField id="rec-src-reg" bind:value={reconcileSourceRegistryUrl} placeholder="https://registry.old-server.com" />
+							</FormField>
+							<FormField label="Registry Username (optional)" for="rec-src-user">
+								<TextField id="rec-src-user" bind:value={reconcileSourceRegistryUser} placeholder="Optional" />
+							</FormField>
+							<FormField label="Registry Password / Token (optional)" for="rec-src-pass">
+								<TextField id="rec-src-pass" type="password" bind:value={reconcileSourceRegistryPass} placeholder="Optional" />
+							</FormField>
+						</div>
+					</div>
 					<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px;">
 						<Checkbox bind:checked={reconcileRebuildGit} label="Rebuild missing git images if absent from registry" />
 						<div style="display:flex;gap:8px;">
