@@ -3807,6 +3807,88 @@ impl DeploymentEngine {
     /// empty anonymous volume — so a database loses all its data whenever
     /// Swarm replaces its container (redeploy, daemon restart, platform
     /// update, OOM kill).
+    async fn repair_non_root_volume_ownership(
+        &self,
+        docker: &dyn shipyard_docker::engine::DockerEngine,
+        service_id: Uuid,
+        image_ref: &str,
+        mounts: &[MountSpec],
+    ) {
+        if !cfg!(unix) {
+            return;
+        }
+        let host_paths: Vec<std::path::PathBuf> = mounts
+            .iter()
+            .filter(|m| matches!(m.mount_type, MountType::Bind) && !m.readonly)
+            .map(|m| std::path::PathBuf::from(&m.source))
+            .filter(|p| p.is_dir())
+            .collect();
+        if host_paths.is_empty() {
+            return;
+        }
+
+        // Only inspect image / resolve UID if a mounted directory contains root-owned
+        // files or subdirectories (e.g. extracted from a migration archive as UID 0).
+        let candidate_paths: Vec<std::path::PathBuf> = host_paths
+            .into_iter()
+            .filter(|p| dir_has_root_owned_children(p))
+            .collect();
+        if candidate_paths.is_empty() {
+            return;
+        }
+
+        let config_user = match docker.image_user(image_ref).await {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::debug!(
+                    %service_id,
+                    image = %image_ref,
+                    error = %e,
+                    "Skipping non-root volume ownership repair: image inspection unavailable"
+                );
+                return;
+            }
+        };
+
+        let Some(run_as) = parse_non_root_image_user(config_user.as_deref()) else {
+            return;
+        };
+
+        let Some((uid, gid)) = resolve_non_root_image_uid_gid(image_ref, &run_as).await else {
+            tracing::warn!(
+                %service_id,
+                image = %image_ref,
+                ?run_as,
+                "Could not resolve UID/GID for non-root container image"
+            );
+            return;
+        };
+        if uid == 0 {
+            return;
+        }
+
+        let repaired = tokio::task::spawn_blocking(move || {
+            let mut count = 0usize;
+            for path in candidate_paths {
+                count += repair_root_owned_children_sync(&path, uid, gid);
+            }
+            count
+        })
+        .await
+        .unwrap_or(0);
+
+        if repaired > 0 {
+            tracing::info!(
+                %service_id,
+                image = %image_ref,
+                uid,
+                gid,
+                repaired_entries = repaired,
+                "Repaired root-owned volume entries for non-root container user"
+            );
+        }
+    }
+
     async fn step_configure_volumes(
         &self,
         org_id: Uuid,
@@ -3856,6 +3938,7 @@ impl DeploymentEngine {
         }
 
         self.finalize_host_mounts(org_id, project_id, service_id, &mut mounts).await;
+        self.repair_non_root_volume_ownership(&*self.docker, service_id, image_ref, &mounts).await;
 
         tracing::info!("Configured {} mounts", mounts.len());
         Ok(mounts)
@@ -4129,6 +4212,7 @@ impl DeploymentEngine {
         }
 
         self.finalize_host_mounts(org_id, project_id, service_id, &mut all_mounts).await;
+        self.repair_non_root_volume_ownership(&*docker, service_id, &image, &all_mounts).await;
 
         if all_mounts.is_empty() {
             return Ok(0);
@@ -5750,19 +5834,236 @@ pub async fn is_dir_empty(path: &std::path::Path) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImageRunAs {
+    Numeric { uid: u32, gid: u32 },
+    Named(String),
+}
+
+/// Returns `Some` only when `Config.User` explicitly configures a non-root user.
+/// Images with empty/`0`/`root` `Config.User` (such as postgres/mysql/redis/mongo/nginx)
+/// run their entrypoint as root and manage ownership/permissions themselves, so we leave
+/// them untouched (`None`).
+fn parse_non_root_image_user(config_user: Option<&str>) -> Option<ImageRunAs> {
+    let raw = config_user?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (user_part, group_part) = match raw.split_once(':') {
+        Some((u, g)) => (u.trim(), Some(g.trim())),
+        None => (raw, None),
+    };
+    if user_part.is_empty() || user_part == "0" || user_part.eq_ignore_ascii_case("root") {
+        return None;
+    }
+    if let Ok(uid) = user_part.parse::<u32>() {
+        if uid == 0 {
+            return None;
+        }
+        let gid = match group_part {
+            Some(g) if g.eq_ignore_ascii_case("root") => 0,
+            Some(g) => match g.parse::<u32>() {
+                Ok(parsed) => parsed,
+                Err(_) => return Some(ImageRunAs::Named(raw.to_string())),
+            },
+            None => uid,
+        };
+        return Some(ImageRunAs::Numeric { uid, gid });
+    }
+    Some(ImageRunAs::Named(raw.to_string()))
+}
+
+fn parse_id_command_output(output: &str) -> Option<(u32, u32)> {
+    let uid = output
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("uid="))
+        .and_then(|rest| rest.split('(').next())
+        .and_then(|num| num.parse::<u32>().ok())?;
+    let gid = output
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("gid="))
+        .and_then(|rest| rest.split('(').next())
+        .and_then(|num| num.parse::<u32>().ok())
+        .unwrap_or(uid);
+    Some((uid, gid))
+}
+
+fn parse_numeric_id(output: &str) -> Option<u32> {
+    output.trim().parse::<u32>().ok()
+}
+
+async fn resolve_non_root_image_uid_gid(image_ref: &str, run_as: &ImageRunAs) -> Option<(u32, u32)> {
+    match run_as {
+        ImageRunAs::Numeric { uid, gid } => Some((*uid, *gid)),
+        ImageRunAs::Named(_) => {
+            // Pass `-c id` after the image ref so Docker overrides the image's default CMD
+            // (e.g. EMQX's `/opt/emqx/bin/emqx foreground` would otherwise be passed to `id`).
+            let sh_err = match tokio::process::Command::new("docker")
+                .args(["run", "--rm", "--entrypoint", "sh", image_ref, "-c", "id"])
+                .output()
+                .await
+            {
+                Ok(output) if output.status.success() => {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    if let Some(ids) = parse_id_command_output(&stdout) {
+                        return Some(ids);
+                    }
+                    format!("unexpected `sh -c id` output: {}", stdout.trim())
+                }
+                Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_string(),
+                Err(e) => e.to_string(),
+            };
+
+            // Fallback for minimal/distroless images without `/bin/sh`:
+            // pass `-u` / `-g` as CMD arguments to `--entrypoint id`.
+            let uid_out = tokio::process::Command::new("docker")
+                .args(["run", "--rm", "--entrypoint", "id", image_ref, "-u"])
+                .output()
+                .await;
+            match uid_out {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(uid) = parse_numeric_id(&stdout) {
+                        let gid = match tokio::process::Command::new("docker")
+                            .args(["run", "--rm", "--entrypoint", "id", image_ref, "-g"])
+                            .output()
+                            .await
+                        {
+                            Ok(gout) if gout.status.success() => {
+                                parse_numeric_id(&String::from_utf8_lossy(&gout.stdout)).unwrap_or(uid)
+                            }
+                            _ => uid,
+                        };
+                        return Some((uid, gid));
+                    }
+                    tracing::warn!(
+                        image = %image_ref,
+                        sh_err = %sh_err,
+                        id_stdout = %stdout.trim(),
+                        "Failed to parse numeric UID from `id -u` for non-root image"
+                    );
+                }
+                Ok(out) => {
+                    let id_err = String::from_utf8_lossy(&out.stderr);
+                    tracing::warn!(
+                        image = %image_ref,
+                        sh_err = %sh_err,
+                        id_err = %id_err.trim(),
+                        "Failed to resolve UID/GID for non-root image via `sh -c id` and `id -u`"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        image = %image_ref,
+                        sh_err = %sh_err,
+                        id_err = %e,
+                        "Failed to execute `docker run` to resolve UID/GID for non-root image"
+                    );
+                }
+            }
+            None
+        }
+    }
+}
+
+fn is_root_owned_restricted_dir(uid: u32, mode: u32) -> bool {
+    uid == 0 && (mode & 0o007) != 0o007
+}
+
+fn dir_has_root_owned_children(dir: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            if is_root_owned_restricted_dir(meta.uid(), meta.mode()) {
+                return true;
+            }
+        }
+        for entry in walkdir::WalkDir::new(dir).follow_links(false).min_depth(1) {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.path_is_symlink() {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                if meta.uid() == 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+fn repair_root_owned_children_sync(dir: &std::path::Path, uid: u32, gid: u32) -> usize {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mut repaired = 0usize;
+        for entry in walkdir::WalkDir::new(dir).follow_links(false) {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if entry.path_is_symlink() {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(entry.path()) {
+                if meta.uid() == 0
+                    && std::os::unix::fs::chown(entry.path(), Some(uid), Some(gid)).is_ok()
+                {
+                    repaired += 1;
+                }
+            }
+        }
+        repaired
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, uid, gid);
+        0
+    }
+}
+
 pub fn copy_dir_all_sync(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
+    copy_unix_metadata_best_effort(src, dst);
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let src_path = entry.path();
         let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
         let target = dst.join(entry.file_name());
         if file_type.is_dir() {
-            copy_dir_all_sync(&entry.path(), &target)?;
+            copy_dir_all_sync(&src_path, &target)?;
         } else {
-            std::fs::copy(entry.path(), target)?;
+            std::fs::copy(&src_path, &target)?;
+            copy_unix_metadata_best_effort(&src_path, &target);
         }
     }
     Ok(())
+}
+
+fn copy_unix_metadata_best_effort(src: &std::path::Path, dst: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Ok(meta) = std::fs::symlink_metadata(src) {
+            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(meta.mode()));
+            let _ = std::os::unix::fs::chown(dst, Some(meta.uid()), Some(meta.gid()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (src, dst);
+    }
 }
 
 /// The service's currently running task as `(node_id, container_id)`.
@@ -6305,6 +6606,96 @@ mod persistent_volume_tests {
             ),
             "ghcr.io/org/app:1.0"
         );
+    }
+
+    #[test]
+    fn parse_non_root_image_user_handles_root_numeric_and_named_users() {
+        assert_eq!(parse_non_root_image_user(None), None);
+        assert_eq!(parse_non_root_image_user(Some("")), None);
+        assert_eq!(parse_non_root_image_user(Some("0")), None);
+        assert_eq!(parse_non_root_image_user(Some("0:0")), None);
+        assert_eq!(parse_non_root_image_user(Some("root")), None);
+        assert_eq!(parse_non_root_image_user(Some("ROOT:root")), None);
+
+        assert_eq!(
+            parse_non_root_image_user(Some("1000")),
+            Some(ImageRunAs::Numeric { uid: 1000, gid: 1000 })
+        );
+        assert_eq!(
+            parse_non_root_image_user(Some("472:0")),
+            Some(ImageRunAs::Numeric { uid: 472, gid: 0 })
+        );
+        assert_eq!(
+            parse_non_root_image_user(Some("emqx")),
+            Some(ImageRunAs::Named("emqx".to_string()))
+        );
+        assert_eq!(
+            parse_non_root_image_user(Some("1000:staff")),
+            Some(ImageRunAs::Named("1000:staff".to_string()))
+        );
+    }
+
+    #[test]
+    fn parse_id_command_output_extracts_uid_and_gid() {
+        assert_eq!(
+            parse_id_command_output("uid=1000(emqx) gid=1000(emqx) groups=1000(emqx)\n"),
+            Some((1000, 1000))
+        );
+        assert_eq!(
+            parse_id_command_output("uid=472(grafana) gid=0(root)\n"),
+            Some((472, 0))
+        );
+        assert_eq!(parse_id_command_output("unexpected output"), None);
+    }
+
+    #[test]
+    fn parse_numeric_id_and_restricted_dir_helpers() {
+        assert_eq!(parse_numeric_id("1000\n"), Some(1000));
+        assert_eq!(parse_numeric_id(" 472 "), Some(472));
+        assert_eq!(parse_numeric_id("emqx"), None);
+
+        assert!(is_root_owned_restricted_dir(0, 0o040755));
+        assert!(!is_root_owned_restricted_dir(0, 0o040777));
+        assert!(!is_root_owned_restricted_dir(1000, 0o040755));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dir_has_root_owned_children_handles_empty_non_root_dir() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("vol");
+        std::fs::create_dir_all(&sub).unwrap();
+        if std::fs::metadata(&sub).unwrap().uid() != 0 {
+            assert!(!dir_has_root_owned_children(&sub));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_all_sync_preserves_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let sub = src.join("configs");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("app.config");
+        std::fs::write(&file, b"ok").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        let dst = tmp.path().join("dst");
+        copy_dir_all_sync(&src, &dst).unwrap();
+
+        let dst_sub_mode = std::fs::metadata(dst.join("configs")).unwrap().permissions().mode() & 0o777;
+        let dst_file_mode = std::fs::metadata(dst.join("configs/app.config"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dst_sub_mode, 0o750);
+        assert_eq!(dst_file_mode, 0o640);
     }
 }
 
