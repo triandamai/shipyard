@@ -9,6 +9,7 @@ shipyard-db = { path = "../db" }
 shipyard-docker = { path = "../docker" }
 shipyard-engine = { path = "../engine" }
 shipyard-mqtt = { path = "../mqtt_broker" }
+shipyard-registry = { path = "../registry" }
 bollard = { workspace = true }
 sqlx = { workspace = true }
 uuid = { workspace = true }

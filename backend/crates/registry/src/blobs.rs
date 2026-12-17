@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{RegistryError, Result},
-    storage::{blob_key, upload_key},
+    storage::{blob_key, is_valid_sha256_digest, upload_key, StorageError},
     RegistryState,
 };
 
@@ -146,7 +146,9 @@ pub async fn finalise_upload(
     sqlx::query(
         "INSERT INTO registry_blobs (digest, size_bytes, storage_key, ref_count)
          VALUES ($1, $2, $3, 0)
-         ON CONFLICT (digest) DO NOTHING",
+         ON CONFLICT (digest) DO UPDATE
+             SET size_bytes = EXCLUDED.size_bytes,
+                 storage_key = EXCLUDED.storage_key",
     )
     .bind(&actual_digest)
     .bind(size)
@@ -170,6 +172,56 @@ pub async fn finalise_upload(
     ).into_response())
 }
 
+async fn heal_blob_row(db: &sqlx::PgPool, digest: &str, size: i64, key: &str) {
+    if let Err(e) = sqlx::query(
+        "INSERT INTO registry_blobs (digest, size_bytes, storage_key, ref_count)
+         VALUES ($1, $2, $3, 1)
+         ON CONFLICT (digest) DO UPDATE
+             SET size_bytes = EXCLUDED.size_bytes,
+                 storage_key = EXCLUDED.storage_key,
+                 ref_count = GREATEST(registry_blobs.ref_count, 1)",
+    )
+    .bind(digest)
+    .bind(size)
+    .bind(key)
+    .execute(db)
+    .await
+    {
+        tracing::warn!(digest = %digest, storage_key = %key, "failed to self-heal registry_blobs row: {e}");
+    }
+}
+
+fn head_blob_response(digest: String, size: u64) -> Response {
+    (
+        StatusCode::OK,
+        [
+            ("Content-Length", size.to_string()),
+            ("Docker-Content-Digest", digest),
+            ("Content-Type", "application/octet-stream".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+fn stream_blob_response(
+    digest: &str,
+    size: u64,
+    stream: crate::storage::ByteStream,
+) -> Result<Response> {
+    let digest_header = HeaderValue::from_str(digest)
+        .map_err(|_| RegistryError::InvalidDigest(digest.to_string()))?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert("Content-Length", HeaderValue::from(size));
+    headers.insert("Docker-Content-Digest", digest_header);
+    headers.insert(
+        "Content-Type",
+        HeaderValue::from_static("application/octet-stream"),
+    );
+
+    Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
+}
+
 // ── HEAD /v2/<name>/blobs/<digest> ──────────────────────────────────────────
 
 pub async fn head_blob(
@@ -181,26 +233,50 @@ pub async fn head_blob(
     )
     .bind(&digest)
     .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| RegistryError::BlobNotFound(digest.clone()))?;
+    .await?;
 
-    let (size, storage_key) = row;
-    if !state.storage.exists(&storage_key).await? {
-        let _ = sqlx::query("DELETE FROM registry_blobs WHERE digest = $1")
-            .bind(&digest)
-            .execute(&state.db)
-            .await;
+    if let Some((size, storage_key)) = row {
+        if state.storage.exists(&storage_key).await? {
+            let size_u64 = u64::try_from(size).unwrap_or(0);
+            return Ok(head_blob_response(digest, size_u64));
+        }
+        if is_valid_sha256_digest(&digest) {
+            let canonical = blob_key(&digest);
+            if canonical != storage_key {
+                match state.storage.size(&canonical).await {
+                    Ok(sz) => {
+                        heal_blob_row(&state.db, &digest, sz as i64, &canonical).await;
+                        return Ok(head_blob_response(digest, sz));
+                    }
+                    Err(StorageError::NotFound(_)) => {}
+                    Err(e) => return Err(RegistryError::Storage(e)),
+                }
+            }
+        }
         return Err(RegistryError::BlobNotFound(digest));
     }
 
-    Ok((
-        StatusCode::OK,
-        [
-            ("Content-Length", size.to_string()),
-            ("Docker-Content-Digest", digest),
-            ("Content-Type", "application/octet-stream".to_string()),
-        ],
-    ).into_response())
+    if !is_valid_sha256_digest(&digest) {
+        return Err(RegistryError::BlobNotFound(digest));
+    }
+
+    let key = blob_key(&digest);
+    match state.storage.size(&key).await {
+        Ok(sz) => {
+            heal_blob_row(&state.db, &digest, sz as i64, &key).await;
+            tracing::info!(
+                digest = %digest,
+                size_bytes = sz,
+                "self-healed missing registry_blobs row on HEAD"
+            );
+            Ok(head_blob_response(digest, sz))
+        }
+        Err(StorageError::NotFound(_)) => Err(RegistryError::BlobNotFound(digest)),
+        Err(e) => {
+            tracing::error!(digest = %digest, "storage probe failed on HEAD: {e}");
+            Err(RegistryError::Storage(e))
+        }
+    }
 }
 
 // ── GET /v2/<name>/blobs/<digest> ───────────────────────────────────────────
@@ -214,31 +290,69 @@ pub async fn get_blob(
     )
     .bind(&digest)
     .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| RegistryError::BlobNotFound(digest.clone()))?;
+    .await?;
 
-    let (size, storage_key) = row;
-    let stream = match state.storage.get(&storage_key).await {
-        Ok(s) => s,
-        Err(crate::storage::StorageError::NotFound(_)) => {
-            let _ = sqlx::query("DELETE FROM registry_blobs WHERE digest = $1")
-                .bind(&digest)
-                .execute(&state.db)
-                .await;
-            return Err(RegistryError::BlobNotFound(digest));
+    if let Some((size, storage_key)) = row {
+        match state.storage.get(&storage_key).await {
+            Ok(stream) => {
+                let size_u64 = u64::try_from(size).unwrap_or(0);
+                return stream_blob_response(&digest, size_u64, stream);
+            }
+            Err(StorageError::NotFound(_)) => {
+                if is_valid_sha256_digest(&digest) {
+                    let canonical = blob_key(&digest);
+                    if canonical != storage_key {
+                        match state.storage.size(&canonical).await {
+                            Ok(sz) => {
+                                let stream = state.storage.get(&canonical).await?;
+                                heal_blob_row(&state.db, &digest, sz as i64, &canonical).await;
+                                return stream_blob_response(&digest, sz, stream);
+                            }
+                            Err(StorageError::NotFound(_)) => {}
+                            Err(e) => return Err(RegistryError::Storage(e)),
+                        }
+                    }
+                }
+                tracing::warn!(
+                    digest = %digest,
+                    storage_key = %storage_key,
+                    "registry_blobs row exists in DB but object is missing in storage"
+                );
+                return Err(RegistryError::BlobNotFound(digest));
+            }
+            Err(e) => {
+                tracing::error!(
+                    digest = %digest,
+                    storage_key = %storage_key,
+                    "storage read error on GET: {e}"
+                );
+                return Err(RegistryError::Storage(e));
+            }
         }
-        Err(e) => return Err(RegistryError::Storage(e)),
-    };
+    }
 
-    let digest_header = HeaderValue::from_str(&digest)
-        .map_err(|_| RegistryError::InvalidDigest(digest.clone()))?;
+    if !is_valid_sha256_digest(&digest) {
+        return Err(RegistryError::BlobNotFound(digest));
+    }
 
-    let mut headers = HeaderMap::new();
-    headers.insert("Content-Length", HeaderValue::from(size as u64));
-    headers.insert("Docker-Content-Digest", digest_header);
-    headers.insert("Content-Type", HeaderValue::from_static("application/octet-stream"));
-
-    Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
+    let key = blob_key(&digest);
+    match state.storage.size(&key).await {
+        Ok(sz) => {
+            let stream = state.storage.get(&key).await?;
+            heal_blob_row(&state.db, &digest, sz as i64, &key).await;
+            tracing::info!(
+                digest = %digest,
+                size_bytes = sz,
+                "self-healed missing registry_blobs row on GET"
+            );
+            stream_blob_response(&digest, sz, stream)
+        }
+        Err(StorageError::NotFound(_)) => Err(RegistryError::BlobNotFound(digest)),
+        Err(e) => {
+            tracing::error!(digest = %digest, "storage probe failed on GET: {e}");
+            Err(RegistryError::Storage(e))
+        }
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────

@@ -1,7 +1,30 @@
 use super::{ByteStream, StorageError};
-use futures::stream;
+use futures::{StreamExt, TryStreamExt};
 use s3::creds::Credentials;
 use s3::{Bucket, Region};
+
+/// Trim endpoint/bucket whitespace and trailing slashes, and strip a duplicated
+/// trailing `/{bucket}` path suffix from `endpoint` when the endpoint already
+/// contains a path component (so `aws-region` never places `/{bucket}` into the
+/// HTTP `Host` header or doubles the bucket path in path-style URLs).
+pub(crate) fn normalize_s3_endpoint_and_bucket(endpoint: &str, bucket: &str) -> (String, String) {
+    let mut ep = endpoint.trim().trim_end_matches('/').to_string();
+    let bkt = bucket.trim().trim_matches('/').to_string();
+
+    if !bkt.is_empty() {
+        if let Some(scheme_pos) = ep.find("://") {
+            let after_scheme = &ep[scheme_pos + 3..];
+            let suffix = format!("/{bkt}");
+            if after_scheme.contains('/') && after_scheme.ends_with(&suffix) {
+                let stripped_len = ep.len() - suffix.len();
+                ep.truncate(stripped_len);
+                ep = ep.trim_end_matches('/').to_string();
+            }
+        }
+    }
+
+    (ep, bkt)
+}
 
 /// S3 / MinIO storage backend.
 /// Requires the `s3` feature to be enabled.
@@ -27,9 +50,20 @@ impl S3Storage {
         region: &str,
         path_style: Option<bool>,
     ) -> Result<Self, StorageError> {
+        let raw_endpoint = endpoint.trim().trim_end_matches('/');
+        let (norm_endpoint, norm_bucket) = normalize_s3_endpoint_and_bucket(endpoint, bucket);
+        if norm_endpoint != raw_endpoint {
+            tracing::warn!(
+                raw_endpoint = %raw_endpoint,
+                normalized_endpoint = %norm_endpoint,
+                bucket = %norm_bucket,
+                "Stripped trailing /{bucket} suffix from S3 endpoint to prevent doubled bucket paths"
+            );
+        }
+
         Ok(Self {
-            endpoint: endpoint.to_string(),
-            bucket: bucket.to_string(),
+            endpoint: norm_endpoint,
+            bucket: norm_bucket,
             access_key: access_key.to_string(),
             secret_key: secret_key.to_string(),
             region: region.to_string(),
@@ -73,6 +107,55 @@ impl S3Storage {
         bucket.set_listobjects_v2();
         Ok(*bucket)
     }
+
+    /// Probe an object's byte size using `HEAD`, falling back to `LIST` prefix
+    /// lookup when the provider returns a non-200/404 status or rejects `rust-s3`'s
+    /// `HEAD` request signature (or omits `Content-Length`).
+    async fn probe_size(&self, key: &str) -> Result<Option<u64>, StorageError> {
+        let bucket = self.build_bucket()?;
+        match bucket.head_object(key.to_string()).await {
+            Ok((meta, status)) if (200..300).contains(&status) => {
+                if let Some(len) = meta.content_length.and_then(|n| u64::try_from(n).ok()) {
+                    return Ok(Some(len));
+                }
+                tracing::warn!(
+                    key = %key,
+                    status = status,
+                    "S3 HEAD succeeded without Content-Length, falling back to LIST prefix lookup"
+                );
+            }
+            Ok((_, 404)) | Err(s3::error::S3Error::HttpFailWithBody(404, _)) => {
+                return Ok(None);
+            }
+            Ok((_, status)) => {
+                tracing::warn!(
+                    key = %key,
+                    status = status,
+                    "S3 HEAD did not return 200/404, falling back to LIST prefix lookup"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    key = %key,
+                    "S3 HEAD failed ({e}), falling back to LIST prefix lookup"
+                );
+            }
+        }
+
+        match bucket.list(key.to_string(), None).await {
+            Ok(pages) => {
+                let found = pages
+                    .into_iter()
+                    .flat_map(|p| p.contents)
+                    .find(|obj| obj.key == key);
+                Ok(found.map(|o| o.size))
+            }
+            Err(list_err) => {
+                tracing::error!(key = %key, "S3 LIST fallback failed: {list_err}");
+                Err(StorageError::Backend(list_err.to_string()))
+            }
+        }
+    }
 }
 
 #[cfg(feature = "s3")]
@@ -97,25 +180,47 @@ impl super::StorageBackend for S3Storage {
 
     async fn get(&self, key: &str) -> Result<ByteStream, StorageError> {
         let bucket = self.build_bucket()?;
-        let resp = bucket
-            .get_object(key.to_string())
-            .await
-            .map_err(|e| StorageError::NotFound(e.to_string()))?;
+        let mut resp_stream = match bucket.get_object_stream(key.to_string()).await {
+            Ok(s) => s,
+            Err(s3::error::S3Error::HttpFailWithBody(404, _)) => {
+                return Err(StorageError::NotFound(key.to_string()));
+            }
+            Err(e) => {
+                tracing::error!(key = %key, "S3 GET request failed: {e}");
+                return Err(StorageError::Backend(e.to_string()));
+            }
+        };
 
-        if resp.status_code() == 404 {
+        if resp_stream.status_code == 404 {
             return Err(StorageError::NotFound(key.to_string()));
         }
-        if resp.status_code() >= 400 {
+        if resp_stream.status_code >= 400 {
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp_stream.bytes.next().await {
+                let Ok(bytes) = chunk else { break };
+                let remaining = 4096usize.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+            }
+            let err_body = String::from_utf8_lossy(&buf);
+            tracing::error!(
+                key = %key,
+                status = resp_stream.status_code,
+                body = %err_body,
+                "S3 GET returned error status"
+            );
             return Err(StorageError::Backend(format!(
-                "S3 GET {} returned HTTP {}",
-                key,
-                resp.status_code()
+                "S3 GET {} returned HTTP {}: {}",
+                key, resp_stream.status_code, err_body
             )));
         }
 
-        let bytes = resp.into_bytes();
-        let stream = stream::once(async move { Ok(bytes) });
-        Ok(Box::pin(stream))
+        let mapped_stream = resp_stream
+            .bytes
+            .map_err(|e| StorageError::Backend(e.to_string()));
+        Ok(Box::pin(mapped_stream))
     }
 
     async fn delete(&self, key: &str) -> Result<(), StorageError> {
@@ -138,22 +243,13 @@ impl super::StorageBackend for S3Storage {
     }
 
     async fn exists(&self, key: &str) -> Result<bool, StorageError> {
-        match self.build_bucket()?.head_object(key.to_string()).await {
-            Ok((_, status)) => Ok(status == 200),
-            Err(_) => Ok(false),
-        }
+        Ok(self.probe_size(key).await?.is_some())
     }
 
     async fn size(&self, key: &str) -> Result<u64, StorageError> {
-        let (meta, status) = self
-            .build_bucket()?
-            .head_object(key.to_string())
-            .await
-            .map_err(|_| StorageError::NotFound(key.to_string()))?;
-        if status != 200 {
-            return Err(StorageError::NotFound(key.to_string()));
-        }
-        Ok(meta.content_length.unwrap_or(0) as u64)
+        self.probe_size(key)
+            .await?
+            .ok_or_else(|| StorageError::NotFound(key.to_string()))
     }
 
     async fn list(
@@ -270,9 +366,35 @@ impl S3Storage {
         _access_key: &str,
         _secret_key: &str,
         _region: &str,
+        _path_style: Option<bool>,
     ) -> Result<Self, StorageError> {
         Err(StorageError::Backend(
             "S3 support not compiled in (enable the `s3` feature)".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_s3_endpoint_and_bucket;
+
+    #[test]
+    fn normalizes_trailing_bucket_path_from_endpoint() {
+        let (ep, bkt) = normalize_s3_endpoint_and_bucket(
+            " https://s3.example.com/shipyard-registry/ ",
+            " shipyard-registry/ ",
+        );
+        assert_eq!(ep, "https://s3.example.com");
+        assert_eq!(bkt, "shipyard-registry");
+    }
+
+    #[test]
+    fn preserves_clean_endpoint_and_subdomain_style() {
+        let (ep, bkt) = normalize_s3_endpoint_and_bucket(
+            "https://shipyard-registry.s3.example.com/",
+            "shipyard-registry",
+        );
+        assert_eq!(ep, "https://shipyard-registry.s3.example.com");
+        assert_eq!(bkt, "shipyard-registry");
     }
 }

@@ -66,13 +66,22 @@ pub trait StorageBackend: Send + Sync {
     async fn list(&self, prefix: &str, delimiter: &str) -> Result<StorageListResult, StorageError>;
 }
 
+/// Returns `true` iff `digest` is a valid `sha256:<64-hex-chars>` digest.
+pub fn is_valid_sha256_digest(digest: &str) -> bool {
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Canonical storage key for a content-addressed blob.
 /// Format: `blobs/<algo>/<first2>/<hex>`
 /// The first2 prefix shards large local directories.
 pub fn blob_key(digest: &str) -> String {
     // digest is "sha256:<hex>" — strip the algo prefix
     let hex = digest.splitn(2, ':').nth(1).unwrap_or(digest);
-    format!("blobs/sha256/{}/{}", &hex[..2], hex)
+    let prefix = hex.get(..2).unwrap_or(hex);
+    format!("blobs/sha256/{}/{}", prefix, hex)
 }
 
 /// Temporary key for an in-progress chunked upload session.
@@ -103,14 +112,21 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
-    fn blob_key_panics_on_hex_shorter_than_two_chars() {
-        // Documents current behavior: a malformed/truncated digest panics on the
-        // `&hex[..2]` slice rather than erroring gracefully. Every real caller
-        // passes a digest produced by `compute_digest` (always 64 hex chars) or
-        // already validated on the way in, so this is reachable only via a bug
-        // elsewhere — but it's worth pinning down explicitly.
-        blob_key("sha256:a");
+    fn blob_key_handles_short_digest_without_panicking() {
+        assert_eq!(blob_key("sha256:a"), "blobs/sha256/a/a");
+        assert_eq!(blob_key("sha256:"), "blobs/sha256//");
+        assert_eq!(blob_key(""), "blobs/sha256//");
+    }
+
+    #[test]
+    fn validates_sha256_digests() {
+        let valid = "sha256:c006b9f61294d288bbcbcc49afd610d6dbf50f445aec5894c38de8e0eb8b3895";
+        assert!(is_valid_sha256_digest(valid));
+        assert!(is_valid_sha256_digest(&valid.to_uppercase().replace("SHA256:", "sha256:")));
+        assert!(!is_valid_sha256_digest("sha256:c006b9f6"));
+        assert!(!is_valid_sha256_digest("md5:c006b9f61294d288bbcbcc49afd610d6dbf50f445aec5894c38de8e0eb8b3895"));
+        assert!(!is_valid_sha256_digest("sha256:g006b9f61294d288bbcbcc49afd610d6dbf50f445aec5894c38de8e0eb8b3895"));
+        assert!(!is_valid_sha256_digest("latest"));
     }
 
     #[test]
