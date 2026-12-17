@@ -22,6 +22,10 @@
 		image: string;
 		status: string;
 		state: string;
+		cpu_pct?: number | null;
+		mem_used_mb?: number | null;
+		mem_limit_mb?: number | null;
+		mem_pct?: number | null;
 	}
 	interface ContainerRes { cpu_pct: number; mem_used_mb: number; mem_limit_mb: number; mem_pct: number; }
 	interface NodeMetricsSnapshot {
@@ -108,8 +112,31 @@
 		return state === 'ready' ? 'running' : 'stopped';
 	}
 
+	function resolveCoreStats(svc: CoreServiceStats): ContainerRes | null {
+		const live = coreResStats[svc.name];
+		if (live) return live;
+		if (svc.cpu_pct != null || svc.mem_used_mb != null) {
+			return {
+				cpu_pct: svc.cpu_pct ?? 0,
+				mem_used_mb: svc.mem_used_mb ?? 0,
+				mem_limit_mb: svc.mem_limit_mb ?? 0,
+				mem_pct: svc.mem_pct ?? 0
+			};
+		}
+		return null;
+	}
+
 	let coreTableItems = $derived(
-		coreServices.map((svc) => ({ ...svc, name: svc.name.replace(/^\//, '') }))
+		coreServices
+			.map((svc) => ({ ...svc, name: svc.name.replace(/^\//, '') }))
+			.sort((a, b) => {
+				const aRun = a.state === 'running' ? 1 : 0;
+				const bRun = b.state === 'running' ? 1 : 0;
+				if (aRun !== bRun) return bRun - aRun;
+				const aCpu = resolveCoreStats(a)?.cpu_pct ?? -1;
+				const bCpu = resolveCoreStats(b)?.cpu_pct ?? -1;
+				return bCpu - aCpu;
+			})
 	);
 
 	interface NodeRow {
@@ -206,7 +233,7 @@
 				emptyMessage="No core service containers detected."
 			>
 				{#snippet row(svc)}
-					{@const res = coreResStats[svc.name]}
+					{@const res = resolveCoreStats(svc)}
 					<tr>
 						<td class="mono">{svc.name}</td>
 						<td><StatusDot status={svc.state === 'running' ? 'running' : 'stopped'} /> {svc.state}</td>

@@ -162,6 +162,7 @@ pub fn routes() -> Router<AppState> {
         .route("/admin/mqtt/topics", get(mqtt_topics))
         .route("/admin/system", get(system_info))
         .route("/admin/system/stream", get(system_info_stream))
+        .route("/admin/system/resource-breakdown", get(system_resource_breakdown))
         .route("/admin/system/metrics-agent/reconcile", post(reconcile_metrics_agent))
         .route("/admin/docker/containers", get(docker_containers))
         .route("/admin/docker/containers/prune", post(docker_prune_containers))
@@ -1441,7 +1442,7 @@ async fn system_info(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<SystemInfo>>, ApiAppError> {
     let local_report = tokio::task::spawn_blocking(|| {
-        let mut sys = sysinfo::System::new_all();
+        let mut sys = sysinfo::System::new();
         let hostname = sysinfo::System::host_name().unwrap_or_else(|| "manager".to_string());
         crate::node_metrics::collect_local_metrics(&mut sys, hostname.clone(), hostname)
     })
@@ -1504,7 +1505,7 @@ async fn system_info_stream(
     let node_metrics = state.node_metrics.clone();
 
     tokio::spawn(async move {
-        let mut sys = sysinfo::System::new_all();
+        let mut sys = sysinfo::System::new();
         let local_hostname = sysinfo::System::host_name().unwrap_or_else(|| "manager".to_string());
 
         loop {
@@ -1519,7 +1520,7 @@ async fn system_info_stream(
                 Ok((ns, report)) => (ns, Ok(report)),
                 Err(e) => {
                     tracing::warn!("system_info_stream: spawn_blocking panicked: {e}");
-                    (sysinfo::System::new_all(), Err(e))
+                    (sysinfo::System::new(), Err(e))
                 }
             };
 
@@ -1550,28 +1551,36 @@ async fn system_info_stream(
                         nodes,
                     };
 
-                    // Collect per-container resource stats for core services.
+                    // Collect per-container resource stats for running core services.
                     if let Ok(containers) = docker.list_all_containers().await {
-                        let core_containers: Vec<String> = containers.into_iter()
-                            .filter_map(|c| c.names.into_iter().next())
-                            .filter(|n| {
-                                let t = n.to_lowercase();
-                                let t = t.trim_start_matches('/');
-                                t.starts_with("shipyard-") || t.starts_with("shipyard_")
+                        use futures::stream::{self, StreamExt};
+
+                        let core_containers: Vec<(String, String)> = containers.into_iter()
+                            .filter(|c| c.state.eq_ignore_ascii_case("running"))
+                            .filter_map(|c| {
+                                let name = c.names.into_iter().next()?;
+                                let clean = name.trim_start_matches('/').to_string();
+                                let lower = clean.to_lowercase();
+                                if lower.starts_with("shipyard-") || lower.starts_with("shipyard_") {
+                                    Some((c.id, clean))
+                                } else {
+                                    None
+                                }
                             })
-                            .map(|n| n.trim_start_matches('/').to_string())
                             .collect();
 
-                        let futs: Vec<_> = core_containers.iter().map(|name| {
+                        let results: Vec<(String, _)> = stream::iter(core_containers.into_iter().map(|(id, name)| {
                             let docker = docker.clone();
-                            let name = name.clone();
                             async move {
-                                let stats = docker.container_resource_stats(&name).await;
+                                let stats = docker.container_resource_stats(&id).await;
                                 (name, stats)
                             }
-                        }).collect();
+                        }))
+                        .buffer_unordered(12)
+                        .collect()
+                        .await;
 
-                        for (name, result) in futures::future::join_all(futs).await {
+                        for (name, result) in results {
                             if let Ok(Some(s)) = result {
                                 info.container_stats.insert(name, s);
                             }
@@ -1596,6 +1605,506 @@ async fn system_info_stream(
 
     Sse::new(ReceiverStream::new(rx))
         .keep_alive(KeepAlive::new().interval(tokio::time::Duration::from_secs(15)))
+}
+
+// ── Resource breakdown (per project, per app/service, core Shipyard) ─────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CoreContainerUsage {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub status: String,
+    pub cpu_pct: f64,
+    pub cpu_host_pct: f64,
+    pub mem_used_mb: f64,
+    pub mem_limit_mb: f64,
+    pub mem_pct: f64,
+    pub blkio_read_bytes: u64,
+    pub blkio_write_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceResourceUsage {
+    pub service_id: uuid::Uuid,
+    pub service_name: String,
+    pub service_slug: String,
+    pub service_type: String,
+    pub project_id: uuid::Uuid,
+    pub project_name: String,
+    pub project_slug: String,
+    pub org_id: uuid::Uuid,
+    pub org_name: String,
+    pub org_slug: String,
+    pub container_count: usize,
+    pub cpu_pct: f64,
+    pub cpu_host_pct: f64,
+    pub mem_used_mb: f64,
+    pub mem_limit_mb: f64,
+    pub mem_pct: f64,
+    pub blkio_read_bytes: u64,
+    pub blkio_write_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectResourceUsage {
+    pub project_id: uuid::Uuid,
+    pub project_name: String,
+    pub project_slug: String,
+    pub org_id: uuid::Uuid,
+    pub org_name: String,
+    pub org_slug: String,
+    pub service_count: usize,
+    pub container_count: usize,
+    pub cpu_pct: f64,
+    pub cpu_host_pct: f64,
+    pub mem_used_mb: f64,
+    pub top_service_name: Option<String>,
+    pub services: Vec<ServiceResourceUsage>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct ResourceBreakdownTotals {
+    pub apps_cpu_pct: f64,
+    pub apps_cpu_host_pct: f64,
+    pub apps_mem_used_mb: f64,
+    pub apps_container_count: usize,
+    pub core_cpu_pct: f64,
+    pub core_cpu_host_pct: f64,
+    pub core_mem_used_mb: f64,
+    pub core_container_count: usize,
+    pub other_cpu_pct: f64,
+    pub other_cpu_host_pct: f64,
+    pub other_mem_used_mb: f64,
+    pub other_container_count: usize,
+    pub total_cpu_pct: f64,
+    pub total_cpu_host_pct: f64,
+    pub total_mem_used_mb: f64,
+    pub total_container_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResourceBreakdownResponse {
+    pub sampled_at: DateTime<Utc>,
+    pub host_cpu_cores: usize,
+    pub totals: ResourceBreakdownTotals,
+    pub core_services: Vec<CoreContainerUsage>,
+    pub projects: Vec<ProjectResourceUsage>,
+    pub services: Vec<ServiceResourceUsage>,
+    pub other_containers: Vec<CoreContainerUsage>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BreakdownServiceMeta {
+    pub service_id: uuid::Uuid,
+    pub service_name: String,
+    pub service_slug: String,
+    pub service_type: String,
+    pub project_id: uuid::Uuid,
+    pub project_name: String,
+    pub project_slug: String,
+    pub org_id: uuid::Uuid,
+    pub org_name: String,
+    pub org_slug: String,
+}
+
+fn round2(val: f64) -> f64 {
+    (val * 100.0).round() / 100.0
+}
+
+fn resolve_container_service_id(
+    c: &ContainerSummary,
+    label_prefix: &str,
+    container_to_service: &std::collections::HashMap<String, uuid::Uuid>,
+    services_by_id: &std::collections::HashMap<uuid::Uuid, BreakdownServiceMeta>,
+) -> Option<uuid::Uuid> {
+    if let Some(&sid) = container_to_service.get(&c.id) {
+        if services_by_id.contains_key(&sid) {
+            return Some(sid);
+        }
+    }
+
+    let prefix_key = format!("{label_prefix}.service_id");
+    for key in [prefix_key.as_str(), "shipyard.service_id", "service_id"] {
+        if let Some(raw) = c.labels.get(key) {
+            if let Ok(sid) = uuid::Uuid::parse_str(raw.trim()) {
+                if services_by_id.contains_key(&sid) {
+                    return Some(sid);
+                }
+            }
+        }
+    }
+
+    let swarm_prefix = format!("{label_prefix}-");
+    if let Some(svc_name) = c.labels.get("com.docker.swarm.service.name") {
+        let candidate = svc_name
+            .strip_prefix(&swarm_prefix)
+            .or_else(|| svc_name.strip_prefix("shipyard-"));
+        if let Some(raw_uuid) = candidate {
+            if let Ok(sid) = uuid::Uuid::parse_str(raw_uuid.trim()) {
+                if services_by_id.contains_key(&sid) {
+                    return Some(sid);
+                }
+            }
+        }
+    }
+
+    if let Some(compose_proj) = c.labels.get("com.docker.compose.project") {
+        let candidate = compose_proj
+            .strip_prefix("shipyard-")
+            .or_else(|| compose_proj.strip_prefix(&swarm_prefix));
+        if let Some(raw_uuid) = candidate {
+            if let Ok(sid) = uuid::Uuid::parse_str(raw_uuid.trim()) {
+                if services_by_id.contains_key(&sid) {
+                    return Some(sid);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub(crate) fn aggregate_resource_breakdown(
+    containers: Vec<(ContainerSummary, Option<shipyard_docker::ContainerResourceStats>)>,
+    services_by_id: &std::collections::HashMap<uuid::Uuid, BreakdownServiceMeta>,
+    container_to_service: &std::collections::HashMap<String, uuid::Uuid>,
+    label_prefix: &str,
+    host_cpu_cores: usize,
+) -> ResourceBreakdownResponse {
+    use std::collections::HashMap;
+
+    let cores = host_cpu_cores.max(1) as f64;
+    let mut service_acc: HashMap<uuid::Uuid, ServiceResourceUsage> = HashMap::new();
+    let mut core_services: Vec<CoreContainerUsage> = Vec::new();
+    let mut other_containers: Vec<CoreContainerUsage> = Vec::new();
+
+    let mut totals = ResourceBreakdownTotals::default();
+
+    for (c, stats_opt) in containers {
+        let stats = stats_opt.unwrap_or(shipyard_docker::ContainerResourceStats {
+            cpu_pct: 0.0,
+            mem_used_mb: 0.0,
+            mem_limit_mb: 0.0,
+            mem_pct: 0.0,
+            blkio_read_bytes: 0,
+            blkio_write_bytes: 0,
+        });
+        let cpu_pct = stats.cpu_pct.max(0.0);
+        let cpu_host_pct = (cpu_pct / cores).clamp(0.0, 100.0);
+        let mem_used_mb = stats.mem_used_mb.max(0.0);
+        let mem_limit_mb = stats.mem_limit_mb.max(0.0);
+        let clean_name = c
+            .names
+            .first()
+            .map(|n| n.trim_start_matches('/').to_string())
+            .unwrap_or_else(|| c.id.chars().take(12).collect());
+
+        totals.total_cpu_pct += cpu_pct;
+        totals.total_mem_used_mb += mem_used_mb;
+        totals.total_container_count += 1;
+
+        if let Some(sid) =
+            resolve_container_service_id(&c, label_prefix, container_to_service, services_by_id)
+        {
+            if let Some(meta) = services_by_id.get(&sid) {
+                totals.apps_cpu_pct += cpu_pct;
+                totals.apps_mem_used_mb += mem_used_mb;
+                totals.apps_container_count += 1;
+
+                let entry = service_acc.entry(sid).or_insert_with(|| ServiceResourceUsage {
+                    service_id: meta.service_id,
+                    service_name: meta.service_name.clone(),
+                    service_slug: meta.service_slug.clone(),
+                    service_type: meta.service_type.clone(),
+                    project_id: meta.project_id,
+                    project_name: meta.project_name.clone(),
+                    project_slug: meta.project_slug.clone(),
+                    org_id: meta.org_id,
+                    org_name: meta.org_name.clone(),
+                    org_slug: meta.org_slug.clone(),
+                    container_count: 0,
+                    cpu_pct: 0.0,
+                    cpu_host_pct: 0.0,
+                    mem_used_mb: 0.0,
+                    mem_limit_mb: 0.0,
+                    mem_pct: 0.0,
+                    blkio_read_bytes: 0,
+                    blkio_write_bytes: 0,
+                });
+                entry.container_count += 1;
+                entry.cpu_pct += cpu_pct;
+                entry.mem_used_mb += mem_used_mb;
+                entry.mem_limit_mb += mem_limit_mb;
+                entry.blkio_read_bytes += stats.blkio_read_bytes;
+                entry.blkio_write_bytes += stats.blkio_write_bytes;
+                continue;
+            }
+        }
+
+        let item = CoreContainerUsage {
+            id: c.id,
+            name: clean_name.clone(),
+            image: c.image,
+            state: c.state,
+            status: c.status,
+            cpu_pct: round2(cpu_pct),
+            cpu_host_pct: round2(cpu_host_pct),
+            mem_used_mb: round2(mem_used_mb),
+            mem_limit_mb: round2(mem_limit_mb),
+            mem_pct: round2(stats.mem_pct.clamp(0.0, 100.0)),
+            blkio_read_bytes: stats.blkio_read_bytes,
+            blkio_write_bytes: stats.blkio_write_bytes,
+        };
+
+        let lower = clean_name.to_lowercase();
+        if lower.starts_with("shipyard-") || lower.starts_with("shipyard_") {
+            totals.core_cpu_pct += cpu_pct;
+            totals.core_mem_used_mb += mem_used_mb;
+            totals.core_container_count += 1;
+            core_services.push(item);
+        } else {
+            totals.other_cpu_pct += cpu_pct;
+            totals.other_mem_used_mb += mem_used_mb;
+            totals.other_container_count += 1;
+            other_containers.push(item);
+        }
+    }
+
+    let mut services: Vec<ServiceResourceUsage> = service_acc
+        .into_values()
+        .map(|mut s| {
+            s.cpu_host_pct = round2((s.cpu_pct / cores).clamp(0.0, 100.0));
+            s.cpu_pct = round2(s.cpu_pct);
+            s.mem_pct = if s.mem_limit_mb > 0.0 {
+                round2((s.mem_used_mb / s.mem_limit_mb * 100.0).clamp(0.0, 100.0))
+            } else {
+                0.0
+            };
+            s.mem_used_mb = round2(s.mem_used_mb);
+            s.mem_limit_mb = round2(s.mem_limit_mb);
+            s
+        })
+        .collect();
+
+    services.sort_by(|a, b| {
+        b.cpu_pct
+            .partial_cmp(&a.cpu_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.mem_used_mb
+                    .partial_cmp(&a.mem_used_mb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    let mut project_map: HashMap<uuid::Uuid, ProjectResourceUsage> = HashMap::new();
+    for svc in &services {
+        let p = project_map
+            .entry(svc.project_id)
+            .or_insert_with(|| ProjectResourceUsage {
+                project_id: svc.project_id,
+                project_name: svc.project_name.clone(),
+                project_slug: svc.project_slug.clone(),
+                org_id: svc.org_id,
+                org_name: svc.org_name.clone(),
+                org_slug: svc.org_slug.clone(),
+                service_count: 0,
+                container_count: 0,
+                cpu_pct: 0.0,
+                cpu_host_pct: 0.0,
+                mem_used_mb: 0.0,
+                top_service_name: None,
+                services: Vec::new(),
+            });
+        p.service_count += 1;
+        p.container_count += svc.container_count;
+        p.cpu_pct += svc.cpu_pct;
+        p.mem_used_mb += svc.mem_used_mb;
+        p.services.push(svc.clone());
+    }
+
+    let mut projects: Vec<ProjectResourceUsage> = project_map
+        .into_values()
+        .map(|mut p| {
+            p.services.sort_by(|a, b| {
+                b.cpu_pct
+                    .partial_cmp(&a.cpu_pct)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        b.mem_used_mb
+                            .partial_cmp(&a.mem_used_mb)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            p.top_service_name = p.services.first().map(|s| s.service_name.clone());
+            p.cpu_host_pct = round2((p.cpu_pct / cores).clamp(0.0, 100.0));
+            p.cpu_pct = round2(p.cpu_pct);
+            p.mem_used_mb = round2(p.mem_used_mb);
+            p
+        })
+        .collect();
+
+    projects.sort_by(|a, b| {
+        b.cpu_pct
+            .partial_cmp(&a.cpu_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.mem_used_mb
+                    .partial_cmp(&a.mem_used_mb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+
+    let sort_containers = |list: &mut Vec<CoreContainerUsage>| {
+        list.sort_by(|a, b| {
+            b.cpu_pct
+                .partial_cmp(&a.cpu_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    b.mem_used_mb
+                        .partial_cmp(&a.mem_used_mb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+    };
+    sort_containers(&mut core_services);
+    sort_containers(&mut other_containers);
+
+    totals.apps_cpu_host_pct = round2((totals.apps_cpu_pct / cores).clamp(0.0, 100.0));
+    totals.apps_cpu_pct = round2(totals.apps_cpu_pct);
+    totals.apps_mem_used_mb = round2(totals.apps_mem_used_mb);
+
+    totals.core_cpu_host_pct = round2((totals.core_cpu_pct / cores).clamp(0.0, 100.0));
+    totals.core_cpu_pct = round2(totals.core_cpu_pct);
+    totals.core_mem_used_mb = round2(totals.core_mem_used_mb);
+
+    totals.other_cpu_host_pct = round2((totals.other_cpu_pct / cores).clamp(0.0, 100.0));
+    totals.other_cpu_pct = round2(totals.other_cpu_pct);
+    totals.other_mem_used_mb = round2(totals.other_mem_used_mb);
+
+    totals.total_cpu_host_pct = round2((totals.total_cpu_pct / cores).clamp(0.0, 100.0));
+    totals.total_cpu_pct = round2(totals.total_cpu_pct);
+    totals.total_mem_used_mb = round2(totals.total_mem_used_mb);
+
+    ResourceBreakdownResponse {
+        sampled_at: Utc::now(),
+        host_cpu_cores: host_cpu_cores.max(1),
+        totals,
+        core_services,
+        projects,
+        services,
+        other_containers,
+    }
+}
+
+/// GET /admin/system/resource-breakdown
+///
+/// Samples live CPU/RAM/I/O stats for all running containers on the manager host
+/// and attributes them to Shipyard Projects/Apps, Core Shipyard services, and
+/// any unmanaged containers so admins can pinpoint what is driving high CPU.
+async fn system_resource_breakdown(
+    auth: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<ApiResponse<ResourceBreakdownResponse>>, ApiAppError> {
+    use futures::stream::{self, StreamExt};
+    use std::collections::HashMap;
+
+    crate::admin::require_admin_access(&state.db, auth.user_id, "shipyard:admin:infra:view")
+        .await?;
+
+    let all_containers = state
+        .docker
+        .list_all_containers()
+        .await
+        .map_err(|e| ApiAppError(AppError::Internal(e.to_string())))?;
+
+    let running_containers: Vec<ContainerSummary> = all_containers
+        .into_iter()
+        .filter(|c| c.state.eq_ignore_ascii_case("running"))
+        .collect();
+
+    #[derive(sqlx::FromRow)]
+    struct ServiceMetaRow {
+        service_id: uuid::Uuid,
+        service_name: String,
+        service_slug: String,
+        service_type: String,
+        project_id: uuid::Uuid,
+        project_name: String,
+        project_slug: String,
+        org_id: uuid::Uuid,
+        org_name: String,
+        org_slug: String,
+    }
+
+    let svc_rows: Vec<ServiceMetaRow> = sqlx::query_as(
+        "SELECT s.id AS service_id, s.name AS service_name, s.slug AS service_slug, s.type::text AS service_type,
+                p.id AS project_id, p.name AS project_name, p.slug AS project_slug,
+                o.id AS org_id, o.name AS org_name, o.slug AS org_slug
+         FROM services s
+         JOIN projects p ON s.project_id = p.id
+         JOIN organizations o ON p.org_id = o.id",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    let services_by_id: HashMap<uuid::Uuid, BreakdownServiceMeta> = svc_rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.service_id,
+                BreakdownServiceMeta {
+                    service_id: r.service_id,
+                    service_name: r.service_name,
+                    service_slug: r.service_slug,
+                    service_type: r.service_type,
+                    project_id: r.project_id,
+                    project_name: r.project_name,
+                    project_slug: r.project_slug,
+                    org_id: r.org_id,
+                    org_name: r.org_name,
+                    org_slug: r.org_slug,
+                },
+            )
+        })
+        .collect();
+
+    let container_rows: Vec<(String, uuid::Uuid)> =
+        sqlx::query_as("SELECT docker_container_id, service_id FROM containers")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+    let container_to_service: HashMap<String, uuid::Uuid> = container_rows.into_iter().collect();
+
+    let sampled: Vec<(ContainerSummary, Option<shipyard_docker::ContainerResourceStats>)> =
+        stream::iter(running_containers.into_iter().map(|c| {
+            let docker = state.docker.clone();
+            async move {
+                let stats = docker.container_resource_stats(&c.id).await.ok().flatten();
+                (c, stats)
+            }
+        }))
+        .buffer_unordered(16)
+        .collect()
+        .await;
+
+    let host_cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+
+    let breakdown = aggregate_resource_breakdown(
+        sampled,
+        &services_by_id,
+        &container_to_service,
+        &state.config.docker.label_prefix,
+        host_cpu_cores,
+    );
+
+    Ok(Json(ApiResponse::ok(breakdown)))
 }
 
 // ── Docker engine routes ──────────────────────────────────────────────────────
@@ -3760,5 +4269,138 @@ mod release_tests {
                 "log_entries_y2026m10d31".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn aggregate_resource_breakdown_classifies_and_ranks_correctly() {
+        use std::collections::HashMap;
+        use shipyard_docker::ContainerResourceStats;
+
+        let org_id = uuid::Uuid::new_v4();
+        let proj_a = uuid::Uuid::new_v4();
+        let proj_b = uuid::Uuid::new_v4();
+        let svc_web = uuid::Uuid::new_v4();
+        let svc_worker = uuid::Uuid::new_v4();
+        let svc_db = uuid::Uuid::new_v4();
+
+        let mut services_by_id = HashMap::new();
+        services_by_id.insert(
+            svc_web,
+            BreakdownServiceMeta {
+                service_id: svc_web,
+                service_name: "web-api".into(),
+                service_slug: "web-api".into(),
+                service_type: "docker".into(),
+                project_id: proj_a,
+                project_name: "Project Alpha".into(),
+                project_slug: "alpha".into(),
+                org_id,
+                org_name: "Acme".into(),
+                org_slug: "acme".into(),
+            },
+        );
+        services_by_id.insert(
+            svc_worker,
+            BreakdownServiceMeta {
+                service_id: svc_worker,
+                service_name: "queue-worker".into(),
+                service_slug: "queue-worker".into(),
+                service_type: "git".into(),
+                project_id: proj_a,
+                project_name: "Project Alpha".into(),
+                project_slug: "alpha".into(),
+                org_id,
+                org_name: "Acme".into(),
+                org_slug: "acme".into(),
+            },
+        );
+        services_by_id.insert(
+            svc_db,
+            BreakdownServiceMeta {
+                service_id: svc_db,
+                service_name: "postgres-db".into(),
+                service_slug: "postgres-db".into(),
+                service_type: "database".into(),
+                project_id: proj_b,
+                project_name: "Project Beta".into(),
+                project_slug: "beta".into(),
+                org_id,
+                org_name: "Acme".into(),
+                org_slug: "acme".into(),
+            },
+        );
+
+        let mut container_to_service = HashMap::new();
+        container_to_service.insert("c-web-1".into(), svc_web);
+
+        let make_container = |id: &str, name: &str, labels: HashMap<String, String>| ContainerSummary {
+            id: id.into(),
+            names: vec![format!("/{name}")],
+            image: "img:latest".into(),
+            status: "Up 2 hours".into(),
+            state: "running".into(),
+            created: 0,
+            ports: vec![],
+            labels,
+        };
+        let make_stats = |cpu: f64, mem: f64| Some(ContainerResourceStats {
+            cpu_pct: cpu,
+            mem_used_mb: mem,
+            mem_limit_mb: 1024.0,
+            mem_pct: mem / 1024.0 * 100.0,
+            blkio_read_bytes: 10,
+            blkio_write_bytes: 20,
+        });
+
+        let mut swarm_labels = HashMap::new();
+        swarm_labels.insert(
+            "com.docker.swarm.service.name".into(),
+            format!("platform-{svc_worker}"),
+        );
+        let mut label_id = HashMap::new();
+        label_id.insert("platform.service_id".into(), svc_db.to_string());
+
+        let inputs = vec![
+            (make_container("c-web-1", "platform-web.1.abc", HashMap::new()), make_stats(40.0, 200.0)),
+            (make_container("c-web-2", "platform-web.2.def", {
+                let mut m = HashMap::new();
+                m.insert("shipyard.service_id".into(), svc_web.to_string());
+                m
+            }), make_stats(30.0, 150.0)),
+            (make_container("c-wrk-1", "platform-wrk.1.xyz", swarm_labels), make_stats(90.0, 300.0)),
+            (make_container("c-db-1", "platform-db.1.xyz", label_id), make_stats(20.0, 500.0)),
+            (make_container("c-core-1", "shipyard-backend", HashMap::new()), make_stats(12.0, 180.0)),
+            (make_container("c-core-2", "shipyard-traefik", HashMap::new()), make_stats(4.0, 64.0)),
+            (make_container("c-other-1", "watchtower", HashMap::new()), make_stats(6.0, 32.0)),
+        ];
+
+        let res = aggregate_resource_breakdown(inputs, &services_by_id, &container_to_service, "platform", 4);
+
+        assert_eq!(res.host_cpu_cores, 4);
+        assert_eq!(res.core_services.len(), 2);
+        assert_eq!(res.core_services[0].name, "shipyard-backend");
+        assert!((res.core_services[0].cpu_host_pct - 3.0).abs() < 0.01);
+        assert_eq!(res.other_containers.len(), 1);
+        assert_eq!(res.other_containers[0].name, "watchtower");
+
+        assert_eq!(res.services.len(), 3);
+        assert_eq!(res.services[0].service_name, "queue-worker");
+        assert_eq!(res.services[1].service_name, "web-api");
+        assert_eq!(res.services[1].container_count, 2);
+        assert!((res.services[1].cpu_pct - 70.0).abs() < 0.01);
+        assert!((res.services[1].cpu_host_pct - 17.5).abs() < 0.01);
+
+        assert_eq!(res.projects.len(), 2);
+        assert_eq!(res.projects[0].project_name, "Project Alpha");
+        assert_eq!(res.projects[0].service_count, 2);
+        assert_eq!(res.projects[0].container_count, 3);
+        assert!((res.projects[0].cpu_pct - 160.0).abs() < 0.01);
+        assert!((res.projects[0].cpu_host_pct - 40.0).abs() < 0.01);
+        assert_eq!(res.projects[0].top_service_name.as_deref(), Some("queue-worker"));
+
+        assert!((res.totals.apps_cpu_pct - 180.0).abs() < 0.01);
+        assert!((res.totals.apps_cpu_host_pct - 45.0).abs() < 0.01);
+        assert!((res.totals.core_cpu_pct - 16.0).abs() < 0.01);
+        assert!((res.totals.other_cpu_pct - 6.0).abs() < 0.01);
     }
 }

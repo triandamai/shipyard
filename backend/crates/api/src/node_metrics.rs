@@ -126,8 +126,10 @@ pub fn collect_local_metrics(
 ) -> NodeMetricsReport {
     use sysinfo::{Networks, System};
 
-    sys.refresh_all();
-    std::thread::sleep(Duration::from_millis(200));
+    if sys.cpus().is_empty() {
+        sys.refresh_cpu_all();
+        std::thread::sleep(Duration::from_millis(250));
+    }
     sys.refresh_cpu_all();
     sys.refresh_memory();
 
@@ -539,7 +541,7 @@ pub async fn run_metrics_agent() {
         .build()
         .expect("reqwest client");
 
-    let mut sys = sysinfo::System::new_all();
+    let mut sys = sysinfo::System::new();
     let mut consecutive_failures: u32 = 0;
 
     loop {
@@ -555,7 +557,7 @@ pub async fn run_metrics_agent() {
             Ok(pair) => pair,
             Err(e) => {
                 tracing::warn!("metrics-agent sampler panicked: {e}");
-                (sysinfo::System::new_all(), NodeMetricsReport {
+                (sysinfo::System::new(), NodeMetricsReport {
                     node_id: node_id.clone(),
                     hostname: hostname.clone(),
                     cpu_cores: 0,
