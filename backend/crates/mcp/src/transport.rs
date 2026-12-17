@@ -15,21 +15,29 @@ use crate::protocol::{
     ToolsCapability, HEADER_PROTOCOL_VERSION, HEADER_SESSION_ID, LATEST_PROTOCOL_VERSION,
     SUPPORTED_PROTOCOL_VERSIONS,
 };
-use crate::session::SessionStore;
+use crate::session::{SessionStore, SseBroker};
+
+pub struct JsonRpcOutcome {
+    pub status: StatusCode,
+    pub payload: Option<Value>,
+    pub session_id: Option<String>,
+    pub protocol_version: Option<String>,
+}
 
 struct DispatchMeta {
     created_session: Option<String>,
     protocol_version: Option<String>,
 }
 
-/// Handle a JSON-RPC `POST` request (single object or batch array).
-pub async fn handle_post<H, C>(
+/// Process a JSON-RPC 2.0 `POST` payload (single object or batch array) and
+/// return the structured outcome for either Streamable HTTP or Legacy HTTP+SSE.
+pub async fn process_json_rpc_payload<H, C>(
     handler: &H,
     sessions: &SessionStore,
     caller: &C,
     headers: &HeaderMap,
     body: Bytes,
-) -> Response
+) -> JsonRpcOutcome
 where
     H: McpHandler<C>,
     C: Send + Sync + Clone + 'static,
@@ -48,15 +56,15 @@ where
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
-            return json_rpc_response(
-                StatusCode::OK,
-                json!(JsonRpcResponse::err(
+            return JsonRpcOutcome {
+                status: StatusCode::OK,
+                payload: Some(json!(JsonRpcResponse::err(
                     Value::Null,
                     JsonRpcError::parse_error(format!("Invalid JSON payload: {e}"))
-                )),
-                incoming_session.as_deref(),
-                None,
-            );
+                ))),
+                session_id: incoming_session,
+                protocol_version: None,
+            };
         }
     };
 
@@ -75,15 +83,15 @@ where
 
     if let Some(arr) = parsed.as_array() {
         if arr.is_empty() {
-            return json_rpc_response(
-                StatusCode::OK,
-                json!(JsonRpcResponse::err(
+            return JsonRpcOutcome {
+                status: StatusCode::OK,
+                payload: Some(json!(JsonRpcResponse::err(
                     Value::Null,
                     JsonRpcError::invalid_request("Empty JSON-RPC batch")
-                )),
-                incoming_session.as_deref(),
-                meta.protocol_version.as_deref(),
-            );
+                ))),
+                session_id: incoming_session,
+                protocol_version: meta.protocol_version,
+            };
         }
 
         let mut replies = Vec::with_capacity(arr.len());
@@ -93,38 +101,138 @@ where
             }
         }
 
-        let session_header = meta.created_session.as_deref().or(incoming_session.as_deref());
+        let session_header = meta.created_session.or(incoming_session);
         if replies.is_empty() {
-            return empty_accepted(session_header, meta.protocol_version.as_deref());
+            return JsonRpcOutcome {
+                status: StatusCode::ACCEPTED,
+                payload: None,
+                session_id: session_header,
+                protocol_version: meta.protocol_version,
+            };
         }
-        return json_rpc_response(
-            StatusCode::OK,
-            Value::Array(
-                replies
-                    .into_iter()
-                    .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
-                    .collect(),
-            ),
-            session_header,
-            meta.protocol_version.as_deref(),
+        let arr_val = Value::Array(
+            replies
+                .into_iter()
+                .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+                .collect(),
         );
+        return JsonRpcOutcome {
+            status: StatusCode::OK,
+            payload: Some(arr_val),
+            session_id: session_header,
+            protocol_version: meta.protocol_version,
+        };
     }
 
     match dispatch_value(handler, sessions, caller, parsed, &mut meta).await {
         Some(resp) => {
-            let session_header = meta.created_session.as_deref().or(incoming_session.as_deref());
-            json_rpc_response(
-                StatusCode::OK,
-                serde_json::to_value(resp).unwrap_or(Value::Null),
-                session_header,
-                meta.protocol_version.as_deref(),
-            )
+            let session_header = meta.created_session.or(incoming_session);
+            JsonRpcOutcome {
+                status: StatusCode::OK,
+                payload: Some(serde_json::to_value(resp).unwrap_or(Value::Null)),
+                session_id: session_header,
+                protocol_version: meta.protocol_version,
+            }
         }
         None => {
-            let session_header = meta.created_session.as_deref().or(incoming_session.as_deref());
-            empty_accepted(session_header, meta.protocol_version.as_deref())
+            let session_header = meta.created_session.or(incoming_session);
+            JsonRpcOutcome {
+                status: StatusCode::ACCEPTED,
+                payload: None,
+                session_id: session_header,
+                protocol_version: meta.protocol_version,
+            }
         }
     }
+}
+
+/// Handle a Streamable HTTP JSON-RPC `POST` request (single object or batch array).
+pub async fn handle_post<H, C>(
+    handler: &H,
+    sessions: &SessionStore,
+    caller: &C,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    H: McpHandler<C>,
+    C: Send + Sync + Clone + 'static,
+{
+    let outcome = process_json_rpc_payload(handler, sessions, caller, headers, body).await;
+    let Some(payload) = outcome.payload else {
+        return empty_accepted(
+            outcome.session_id.as_deref(),
+            outcome.protocol_version.as_deref(),
+        );
+    };
+
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let wants_sse_only = accept.contains("text/event-stream")
+        && !accept.contains("application/json")
+        && !accept.contains("*/*");
+
+    if wants_sse_only {
+        return sse_json_rpc_response(
+            outcome.status,
+            payload,
+            outcome.session_id.as_deref(),
+            outcome.protocol_version.as_deref(),
+        );
+    }
+
+    json_rpc_response(
+        outcome.status,
+        payload,
+        outcome.session_id.as_deref(),
+        outcome.protocol_version.as_deref(),
+    )
+}
+
+/// Handle a Legacy HTTP+SSE (`2024-11-05`) `POST /messages?sessionId=...` request:
+/// executes the JSON-RPC request and delivers the response onto the session's SSE stream.
+pub async fn handle_sse_message<H, C>(
+    handler: &H,
+    sessions: &SessionStore,
+    broker: &SseBroker,
+    session_id: &str,
+    caller: &C,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response
+where
+    H: McpHandler<C>,
+    C: Send + Sync + Clone + 'static,
+{
+    if !broker.contains(session_id) {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"error":"Unknown or closed MCP SSE session"}"#,
+        )
+            .into_response();
+    }
+
+    sessions.touch(session_id);
+    let outcome = process_json_rpc_payload(handler, sessions, caller, headers, body).await;
+
+    if let Some(payload) = outcome.payload {
+        let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        let ev = Event::default().event("message").data(data);
+        if !broker.send(session_id, ev).await {
+            return (
+                StatusCode::GONE,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"error":"MCP SSE session closed"}"#,
+            )
+                .into_response();
+        }
+    }
+
+    empty_accepted(Some(session_id), outcome.protocol_version.as_deref())
 }
 
 /// Handle `DELETE` session termination.
@@ -304,6 +412,7 @@ where
             }
         }
         "logging/setLevel" => Ok(json!({})),
+        "completion/complete" => Ok(json!({ "completion": { "values": [], "hasMore": false } })),
         other => Err(JsonRpcError::method_not_found(other)),
     };
 
@@ -357,6 +466,27 @@ fn json_rpc_response(
         status,
         [(header::CONTENT_TYPE, "application/json")],
         serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()),
+    )
+        .into_response();
+    attach_mcp_headers(resp.headers_mut(), session_id, protocol_version);
+    resp
+}
+
+fn sse_json_rpc_response(
+    status: StatusCode,
+    payload: Value,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+) -> Response {
+    let data = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    let body = format!("event: message\ndata: {data}\n\n");
+    let mut resp = (
+        status,
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        body,
     )
         .into_response();
     attach_mcp_headers(resp.headers_mut(), session_id, protocol_version);

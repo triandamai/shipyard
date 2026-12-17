@@ -12,8 +12,11 @@ pub use protocol::{
     ServerInfo, ToolAnnotations, ToolDefinition, HEADER_PROTOCOL_VERSION, HEADER_SESSION_ID,
     LATEST_PROTOCOL_VERSION,
 };
-pub use session::SessionStore;
-pub use transport::{handle_delete, handle_post, sse_notification_event};
+pub use session::{SessionStore, SseBroker};
+pub use transport::{
+    handle_delete, handle_post, handle_sse_message, process_json_rpc_payload,
+    sse_notification_event, JsonRpcOutcome,
+};
 
 #[cfg(test)]
 mod tests {
@@ -315,5 +318,103 @@ mod tests {
         let raw = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         let val: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(val["error"]["code"], -32700);
+    }
+
+    #[tokio::test]
+    async fn negotiates_newer_protocol_versions_and_completion() {
+        let sessions = SessionStore::new();
+        for version in ["2025-11-25", "2025-06-18"] {
+            let (status, _, body) = post_json(
+                &sessions,
+                HeaderMap::new(),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": version }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["result"]["protocolVersion"], version);
+        }
+
+        let (status, _, comp) = post_json(
+            &sessions,
+            HeaderMap::new(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "completion/complete",
+                "params": {}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(comp["result"]["completion"]["values"], json!([]));
+        assert_eq!(comp["result"]["completion"]["hasMore"], false);
+    }
+
+    #[tokio::test]
+    async fn post_returns_sse_when_client_requests_event_stream_only() {
+        let sessions = SessionStore::new();
+        let caller = TestCaller {
+            name: "hermes".into(),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::ACCEPT, "text/event-stream".parse().unwrap());
+        let bytes = Bytes::from(
+            serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 7, "method": "ping" })).unwrap(),
+        );
+        let resp = handle_post(&EchoHandler, &sessions, &caller, &headers, bytes).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
+        );
+        let raw = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8(raw.to_vec()).unwrap();
+        assert!(text.contains("event: message\n"));
+        assert!(text.contains("\"id\":7"));
+    }
+
+    #[tokio::test]
+    async fn legacy_sse_broker_delivers_json_rpc_responses() {
+        let sessions = SessionStore::new();
+        let broker = SseBroker::new();
+        let caller = TestCaller {
+            name: "openbot".into(),
+        };
+
+        // Unknown session -> 404
+        let missing = handle_sse_message(
+            &EchoHandler,
+            &sessions,
+            &broker,
+            "missing-sid",
+            &caller,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Registered session -> 202 + delivers SSE Event onto channel
+        let sid = sessions.create("2024-11-05");
+        let mut rx = broker.register(sid.clone());
+        let accepted = handle_sse_message(
+            &EchoHandler,
+            &sessions,
+            &broker,
+            &sid,
+            &caller,
+            &HeaderMap::new(),
+            Bytes::from_static(br#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#),
+        )
+        .await;
+        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
+        assert!(rx.try_recv().is_ok());
     }
 }

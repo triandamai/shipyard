@@ -84,6 +84,7 @@ export const handle: Handle = async ({ event, resolve }) => {
 
     const pathname = event.url.pathname;
     const isFnInvoke = pathname.startsWith('/fn/');
+    const isMcp = pathname === '/mcp' || pathname.startsWith('/mcp/');
     const isOpenApi = pathname.startsWith('/openapi');
     const isAppsPreview = pathname.startsWith('/apps/preview/');
     const isApi = pathname.startsWith('/api');
@@ -99,12 +100,12 @@ export const handle: Handle = async ({ event, resolve }) => {
 
     const isIntegration = isIntegrationPath;
 
-    if (!isApi && !isOpenApi && !isIntegration && !isFnInvoke && !isAppsPreview) {
+    if (!isApi && !isOpenApi && !isIntegration && !isFnInvoke && !isAppsPreview && !isMcp) {
         return resolve(event);
     }
 
-    // /fn/{org_slug}/... → backend /fn/{org_slug}/... (no auth injection)
-    if (isFnInvoke) {
+    // /fn/{org_slug}/... and /mcp* → backend directly (streaming pass-through)
+    if (isFnInvoke || isMcp) {
         const method = event.request.method;
         const targetUrl = `${BACKEND_URL}${event.url.pathname}${event.url.search}`;
         const forwardHeaders = new Headers();
@@ -126,8 +127,8 @@ export const handle: Handle = async ({ event, resolve }) => {
                 headers: buildResponseHeaders(res),
             });
         } catch (err) {
-            console.error('[fn-proxy] runtime unreachable at', targetUrl, err);
-            return new Response('edge runtime unavailable', { status: 502 });
+            console.error('[proxy] backend unreachable at', targetUrl, err);
+            return new Response(isMcp ? 'mcp server unavailable' : 'edge runtime unavailable', { status: 502 });
         }
     }
 
