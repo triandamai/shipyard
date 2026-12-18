@@ -275,6 +275,12 @@
     return [...seen.values()].sort((a, b) => a.mount.localeCompare(b.mount));
   }
 
+  function fmtCores(cpuPct: number): string {
+    const cores = Math.max(0, cpuPct) / 100;
+    if (cores > 0 && cores < 0.01) return '<0.01 vCPU';
+    return `${cores.toFixed(2)} vCPU`;
+  }
+
   const HIDE_IFACES = new Set(["lo", "docker0", "docker_gwbridge"]);
   function visibleNets(nets: NetInfo[]): NetInfo[] {
     return nets.filter(
@@ -516,14 +522,14 @@
                       <span class="core-metric-label">CPU</span>
                       <div class="core-gauge">
                         <ProgressBar
-                          value={stats.cpu_pct}
-                          tone={gaugeTone(stats.cpu_pct)}
+                          value={Math.min(100, stats.cpu_pct)}
+                          tone={gaugeTone(Math.min(100, stats.cpu_pct))}
                         />
                       </div>
                       <span
                         class="core-metric-val"
-                        style="color:{gaugeColor(stats.cpu_pct)}"
-                        >{stats.cpu_pct.toFixed(1)}%</span
+                        style="color:{gaugeColor(Math.min(100, stats.cpu_pct))}"
+                        >{fmtCores(stats.cpu_pct)}</span
                       >
                     </div>
                     <!-- Memory -->

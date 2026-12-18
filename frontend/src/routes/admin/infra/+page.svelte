@@ -108,6 +108,12 @@
 		return `${mb.toFixed(0)} MB`;
 	}
 
+	function fmtCores(cpuPct: number): string {
+		const cores = Math.max(0, cpuPct) / 100;
+		if (cores > 0 && cores < 0.01) return '<0.01 vCPU';
+		return `${cores.toFixed(2)} vCPU`;
+	}
+
 	function nodeStatusDot(state: string): 'running' | 'stopped' {
 		return state === 'ready' ? 'running' : 'stopped';
 	}
@@ -237,7 +243,7 @@
 					<tr>
 						<td class="mono">{svc.name}</td>
 						<td><StatusDot status={svc.state === 'running' ? 'running' : 'stopped'} /> {svc.state}</td>
-						<td>{#if res}<span class="res-val">{res.cpu_pct.toFixed(1)}%</span>{:else}<span class="muted">—</span>{/if}</td>
+						<td>{#if res}<span class="res-val">{fmtCores(res.cpu_pct)}</span>{:else}<span class="muted">—</span>{/if}</td>
 						<td>{#if res}<span class="res-val">{res.mem_used_mb.toFixed(0)} <span class="muted">MB</span></span>{:else}<span class="muted">—</span>{/if}</td>
 						<td class="muted">{svc.status}</td>
 					</tr>

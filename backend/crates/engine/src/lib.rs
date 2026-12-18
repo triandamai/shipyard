@@ -2266,6 +2266,7 @@ impl DeploymentEngine {
         &self,
         org_id: Uuid,
         project_id: Uuid,
+        service_id: Uuid,
         directory_path: &str,
         compose_file: &str,
     ) -> AppResult<String> {
@@ -2286,6 +2287,29 @@ impl DeploymentEngine {
         } else {
             false
         };
+
+        // Inject DB-configured CPU / memory limits into matching compose services.
+        let limit_rows: Vec<(String, String, Option<f64>, Option<i64>)> = sqlx::query_as(
+            "SELECT name, slug, cpu_limit, memory_limit_mb
+             FROM services
+             WHERE (id = $1 OR service_parent_id = $1)
+               AND (cpu_limit IS NOT NULL OR memory_limit_mb IS NOT NULL)",
+        )
+        .bind(service_id)
+        .fetch_all(&self.db)
+        .await
+        .unwrap_or_default();
+
+        if !limit_rows.is_empty() {
+            let mut limits_map: HashMap<String, (Option<f64>, Option<i64>)> = HashMap::new();
+            for (name, slug, cpu, mem) in limit_rows {
+                limits_map.insert(name, (cpu, mem));
+                limits_map.insert(slug, (cpu, mem));
+            }
+            if apply_compose_resource_limits(&mut doc, &limits_map) {
+                modified = true;
+            }
+        }
 
         // Join the project network so compose services and regular services
         // in the same project reach each other by service name.
@@ -2658,9 +2682,9 @@ impl DeploymentEngine {
             self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "info", msg).await;
         }
 
-        // Preprocess: overlay networks need attachable:true for standalone compose containers.
+        // Preprocess: overlay networks need attachable:true and resource limits for compose services.
         let effective_file = self
-            .preprocess_compose_for_deploy(org_id, project_id, directory_path, compose_file)
+            .preprocess_compose_for_deploy(org_id, project_id, service_id, directory_path, compose_file)
             .await?;
 
         let msg = format!("Running: docker compose -f {effective_file} up -d --remove-orphans");
@@ -4584,6 +4608,12 @@ impl DeploymentEngine {
         let swarm_ports = if self.port_proxy { vec![] } else { ports };
 
         let resources = if effective_cpu.is_some() || effective_mem.is_some() {
+            tracing::info!(
+                %service_id,
+                cpu_limit = ?effective_cpu,
+                memory_limit_mb = ?effective_mem,
+                "Configured resource limits for service"
+            );
             Some(ResourceSpec {
                 cpu_limit: effective_cpu,
                 memory_limit_mb: effective_mem.map(|m| m as u64),
@@ -4653,6 +4683,33 @@ impl DeploymentEngine {
         match update_result {
             Ok(()) => {
                 tracing::info!("Updated existing swarm service: {docker_svc_name}");
+                // Swarm updates asynchronously and can roll back within monitor window (5s)
+                // if the container crashes or OOM-kills under new resource limits.
+                for attempt in 0..15 {
+                    match self.docker.service_update_status(&docker_svc_name).await {
+                        Ok(Some((state, message))) => match state.as_str() {
+                            "rollback_completed" | "rollback_paused" | "paused" => {
+                                return Err(AppError::Docker(format!(
+                                    "Docker Swarm rolled back or paused update for {docker_svc_name} (state={state}): {message}. The container may have crashed or exceeded its memory limit."
+                                )));
+                            }
+                            "completed" => break,
+                            "updating" | "rollback_started" => {
+                                if attempt == 14 {
+                                    tracing::warn!(
+                                        service = %docker_svc_name,
+                                        state = %state,
+                                        "Swarm update still in progress after 15s"
+                                    );
+                                    break;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            }
+                            _ => break,
+                        },
+                        Ok(None) | Err(_) => break,
+                    }
+                }
             }
             Err(e) if {
                 let s = e.to_string().to_ascii_lowercase();
@@ -5158,7 +5215,7 @@ impl DeploymentEngine {
             }
 
             let effective_file = self
-                .preprocess_compose_for_deploy(org_id, project_id, &directory_path, &compose_file)
+                .preprocess_compose_for_deploy(org_id, project_id, service_id, &directory_path, &compose_file)
                 .await?;
 
             let output = tokio::process::Command::new("docker")
@@ -5649,7 +5706,78 @@ fn is_convenience_domain(hostname: &str) -> bool {
     hostname.ends_with(".nip.io") || hostname.ends_with(".traefik.me")
 }
 
-/// Map a `docker compose ps` State/Status string to a `container_status` enum value.
+/// Inject DB-configured `cpu_limit` and `memory_limit_mb` into a Docker Compose YAML
+/// document (`cpus` and `mem_limit`, plus `deploy.resources.limits` if `deploy` is already present).
+fn apply_compose_resource_limits(
+    doc: &mut serde_yaml::Value,
+    limits: &HashMap<String, (Option<f64>, Option<i64>)>,
+) -> bool {
+    let Some(services) = doc.get_mut("services").and_then(|v| v.as_mapping_mut()) else {
+        return false;
+    };
+    let mut modified = false;
+    for (svc_key, svc_val) in services.iter_mut() {
+        let Some(svc_name) = svc_key.as_str() else {
+            continue;
+        };
+        let Some(&(cpu_opt, mem_opt)) = limits.get(svc_name) else {
+            continue;
+        };
+        let Some(svc_map) = svc_val.as_mapping_mut() else {
+            continue;
+        };
+
+        let valid_cpu = cpu_opt.filter(|c| c.is_finite() && *c > 0.0);
+        let valid_mem = mem_opt.filter(|m| *m > 0);
+
+        if let Some(cpus) = valid_cpu {
+            svc_map.insert(
+                serde_yaml::Value::String("cpus".to_string()),
+                serde_yaml::Value::Number(serde_yaml::Number::from(cpus)),
+            );
+            modified = true;
+        }
+        if let Some(mem_mb) = valid_mem {
+            svc_map.insert(
+                serde_yaml::Value::String("mem_limit".to_string()),
+                serde_yaml::Value::String(format!("{mem_mb}m")),
+            );
+            modified = true;
+        }
+
+        // Mirror into `deploy.resources.limits` when a `deploy` block is present.
+        if let Some(serde_yaml::Value::Mapping(deploy_map)) =
+            svc_map.get_mut(&serde_yaml::Value::String("deploy".to_string()))
+        {
+            if valid_cpu.is_some() || valid_mem.is_some() {
+                let resources_val = deploy_map
+                    .entry(serde_yaml::Value::String("resources".to_string()))
+                    .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+                if let serde_yaml::Value::Mapping(res_map) = resources_val {
+                    let limits_val = res_map
+                        .entry(serde_yaml::Value::String("limits".to_string()))
+                        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+                    if let serde_yaml::Value::Mapping(lim_map) = limits_val {
+                        if let Some(cpus) = valid_cpu {
+                            lim_map.insert(
+                                serde_yaml::Value::String("cpus".to_string()),
+                                serde_yaml::Value::String(format!("{cpus}")),
+                            );
+                        }
+                        if let Some(mem_mb) = valid_mem {
+                            lim_map.insert(
+                                serde_yaml::Value::String("memory".to_string()),
+                                serde_yaml::Value::String(format!("{mem_mb}M")),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    modified
+}
+
 /// Remove ANSI escape sequences from a string (colour codes, cursor moves, etc.).
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -6696,6 +6824,35 @@ mod persistent_volume_tests {
             & 0o777;
         assert_eq!(dst_sub_mode, 0o750);
         assert_eq!(dst_file_mode, 0o640);
+    }
+
+    #[test]
+    fn apply_compose_resource_limits_sets_cpus_and_mem_limit() {
+        let yaml = r#"
+services:
+  api:
+    image: my-api:latest
+  worker:
+    image: my-worker:latest
+    deploy:
+      replicas: 1
+"#;
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        let mut limits = HashMap::new();
+        limits.insert("api".to_string(), (Some(0.5), Some(512)));
+        limits.insert("worker".to_string(), (Some(1.5), Some(1024)));
+
+        assert!(apply_compose_resource_limits(&mut doc, &limits));
+
+        let api = doc["services"]["api"].as_mapping().unwrap();
+        assert_eq!(api["cpus"].as_f64(), Some(0.5));
+        assert_eq!(api["mem_limit"].as_str(), Some("512m"));
+
+        let worker = doc["services"]["worker"].as_mapping().unwrap();
+        assert_eq!(worker["cpus"].as_f64(), Some(1.5));
+        assert_eq!(worker["mem_limit"].as_str(), Some("1024m"));
+        assert_eq!(worker["deploy"]["resources"]["limits"]["cpus"].as_str(), Some("1.5"));
+        assert_eq!(worker["deploy"]["resources"]["limits"]["memory"].as_str(), Some("1024M"));
     }
 }
 
