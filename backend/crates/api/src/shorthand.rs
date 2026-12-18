@@ -500,6 +500,9 @@ async fn restart_service(
         Ok(Json(ApiResponse::ok(serde_json::json!({ "message": "Service restarted" }))))
     } else {
         apply_current_env(&state, service_id).await?;
+        if let Err(e) = apply_current_resources(&state, service_id).await {
+            tracing::warn!(%service_id, "restart_service: failed to sync resource limits: {e:?}");
+        }
 
         sqlx::query(
             "UPDATE services SET status = 'running', replicas = 1, updated_at = NOW() WHERE id = $1",
@@ -541,6 +544,70 @@ pub(crate) async fn apply_current_env(state: &AppState, service_id: Uuid) -> Res
         .collect();
 
     state.docker.apply_envs_to_service(&svc_name, env_vars).await.map_err(ApiAppError)
+}
+
+/// Sync a service's DB `cpu_limit` and `memory_limit_mb` (respecting free-tier caps)
+/// directly to its running Swarm service, if one exists.
+pub(crate) async fn apply_current_resources(state: &AppState, service_id: Uuid) -> Result<(), ApiAppError> {
+    let svc_name = docker_service_name(state, service_id);
+
+    let limits: Option<(Option<f64>, Option<i64>)> = sqlx::query_as(
+        "SELECT cpu_limit, memory_limit_mb FROM services WHERE id = $1",
+    )
+    .bind(service_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    let Some((db_cpu_limit, db_mem_limit)) = limits else {
+        return Ok(());
+    };
+
+    let billing_tier: Option<String> = sqlx::query_scalar(
+        "SELECT ob.tier::text
+         FROM services s
+         JOIN projects p ON p.id = s.project_id
+         LEFT JOIN org_billing ob ON ob.org_id = p.org_id
+         WHERE s.id = $1",
+    )
+    .bind(service_id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+
+    let is_free_tier = billing_tier.as_deref() == Some("free");
+    let (effective_cpu, effective_mem): (Option<f64>, Option<i64>) = if is_free_tier {
+        (
+            Some(db_cpu_limit.map(|c| c.min(0.5_f64)).unwrap_or(0.5_f64)),
+            Some(db_mem_limit.map(|m| m.min(512)).unwrap_or(512)),
+        )
+    } else {
+        (db_cpu_limit, db_mem_limit)
+    };
+
+    let resources = if effective_cpu.is_some() || effective_mem.is_some() {
+        Some(shipyard_docker::ResourceSpec {
+            cpu_limit: effective_cpu,
+            memory_limit_mb: effective_mem.and_then(|m| u64::try_from(m).ok()),
+            cpu_reservation: None,
+            memory_reservation_mb: None,
+        })
+    } else {
+        None
+    };
+
+    match state.docker.apply_resources_to_service(&svc_name, resources).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let msg = e.to_string().to_ascii_lowercase();
+            if msg.contains("not found") || msg.contains("no such service") {
+                Ok(())
+            } else {
+                Err(ApiAppError(e))
+            }
+        }
+    }
 }
 
 async fn redeploy_service(

@@ -88,6 +88,14 @@ fn default_branch() -> String { "main".to_string() }
 
 fn default_replicas() -> i32 { 1 }
 
+fn double_option<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdateServiceRequest {
     pub name: Option<String>,
@@ -95,8 +103,10 @@ pub struct UpdateServiceRequest {
     pub replicas: Option<i32>,
     pub ports: Option<Vec<String>>,
     pub image: Option<String>,
-    pub cpu_limit: Option<f64>,
-    pub memory_limit_mb: Option<i64>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub cpu_limit: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub memory_limit_mb: Option<Option<i64>>,
     pub git_branch: Option<String>,
     pub auto_deploy: Option<bool>,
     pub git_deploy_strategy: Option<String>,
@@ -516,12 +526,36 @@ async fn update_service(
         }
     }
 
+    if let Some(Some(cpu)) = body.cpu_limit {
+        if !cpu.is_finite() || cpu <= 0.0 {
+            return Err(ApiAppError(AppError::Validation(
+                "cpu_limit must be greater than 0".to_string(),
+            )));
+        }
+    }
+    if let Some(Some(mem)) = body.memory_limit_mb {
+        if mem <= 0 {
+            return Err(ApiAppError(AppError::Validation(
+                "memory_limit_mb must be greater than 0".to_string(),
+            )));
+        }
+    }
+
+    let prev_cpu       = current.cpu_limit;
+    let prev_mem       = current.memory_limit_mb;
+    let prev_svc_type  = current.service_type.clone();
     let new_name       = body.name.unwrap_or(current.name);
     let new_status     = body.status.unwrap_or(current.status);
     let new_ports      = body.ports.map(|p| serde_json::to_value(p).unwrap_or(current.ports.clone())).unwrap_or(current.ports);
     let new_image      = body.image.clone().unwrap_or(current.image);
-    let new_cpu        = body.cpu_limit.or(current.cpu_limit);
-    let new_mem        = body.memory_limit_mb.or(current.memory_limit_mb);
+    let new_cpu        = match body.cpu_limit {
+        Some(val) => val,
+        None => prev_cpu,
+    };
+    let new_mem        = match body.memory_limit_mb {
+        Some(val) => val,
+        None => prev_mem,
+    };
     let new_git_branch = body.git_branch.unwrap_or(current.git_branch);
     let new_auto_deploy = body.auto_deploy.unwrap_or(current.auto_deploy);
     let new_git_strategy = body.git_deploy_strategy.unwrap_or(current.git_deploy_strategy);
@@ -611,6 +645,17 @@ async fn update_service(
         .bind(service_id)
         .execute(&state.db)
         .await;
+    }
+
+    // Best-effort sync of resource limits to a live Swarm service when limits changed
+    // without an image change (which will typically be followed by a full redeploy).
+    if (new_cpu != prev_cpu || new_mem != prev_mem)
+        && body.image.is_none()
+        && !matches!(prev_svc_type.as_str(), "docker_compose" | "static")
+    {
+        if let Err(e) = crate::shorthand::apply_current_resources(&state, service_id).await {
+            tracing::warn!(%service_id, "Failed to sync updated resource limits to Swarm: {e:?}");
+        }
     }
 
     // Auto-register webhook when auto_deploy is switched on and a git provider is configured.

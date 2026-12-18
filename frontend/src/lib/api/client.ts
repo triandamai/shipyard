@@ -397,6 +397,8 @@ class ApiClient {
 			replicas: number;
 			ports: string[];
 			image: string;
+			cpu_limit: number | null;
+			memory_limit_mb: number | null;
 			git_branch: string;
 			auto_deploy: boolean;
 			git_deploy_strategy: 'push' | 'tag' | 'pull_request';

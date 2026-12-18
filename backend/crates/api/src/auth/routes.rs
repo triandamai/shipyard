@@ -161,7 +161,7 @@ async fn register(
     }
 
     let existing: Option<User> = sqlx::query_as::<_, User>(
-        "SELECT id, email, password_hash, is_superadmin, staff_permissions, created_at, updated_at FROM users WHERE email = $1",
+        "SELECT id, email, password_hash, COALESCE(is_superadmin, false) AS is_superadmin, COALESCE(staff_permissions, ARRAY[]::text[]) AS staff_permissions, created_at, updated_at FROM users WHERE email = $1",
     )
     .bind(&body.email)
     .fetch_optional(&state.db)
@@ -225,7 +225,7 @@ async fn login(
     }
 
     let user: User = sqlx::query_as::<_, User>(
-        "SELECT id, email, password_hash, is_superadmin, staff_permissions, created_at, updated_at FROM users WHERE email = $1",
+        "SELECT id, email, password_hash, COALESCE(is_superadmin, false) AS is_superadmin, COALESCE(staff_permissions, ARRAY[]::text[]) AS staff_permissions, created_at, updated_at FROM users WHERE email = $1",
     )
     .bind(&body.email)
     .fetch_optional(&state.db)
@@ -418,7 +418,7 @@ async fn me(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<MeResponse>>, ApiAppError> {
     let user: User = sqlx::query_as::<_, User>(
-        "SELECT id, email, password_hash, is_superadmin, staff_permissions, created_at, updated_at FROM users WHERE id = $1",
+        "SELECT id, email, password_hash, COALESCE(is_superadmin, false) AS is_superadmin, COALESCE(staff_permissions, ARRAY[]::text[]) AS staff_permissions, created_at, updated_at FROM users WHERE id = $1",
     )
     .bind(auth_user.user_id)
     .fetch_optional(&state.db)
@@ -455,7 +455,7 @@ async fn change_password(
     }
 
     let user: User = sqlx::query_as::<_, User>(
-        "SELECT id, email, password_hash, is_superadmin, staff_permissions, created_at, updated_at FROM users WHERE id = $1",
+        "SELECT id, email, password_hash, COALESCE(is_superadmin, false) AS is_superadmin, COALESCE(staff_permissions, ARRAY[]::text[]) AS staff_permissions, created_at, updated_at FROM users WHERE id = $1",
     )
     .bind(auth_user.user_id)
     .fetch_optional(&state.db)

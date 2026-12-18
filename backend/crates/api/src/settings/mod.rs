@@ -1638,6 +1638,7 @@ pub struct ServiceResourceUsage {
     pub org_name: String,
     pub org_slug: String,
     pub container_count: usize,
+    pub cpu_limit: Option<f64>,
     pub cpu_pct: f64,
     pub cpu_host_pct: f64,
     pub mem_used_mb: f64,
@@ -1707,6 +1708,7 @@ pub(crate) struct BreakdownServiceMeta {
     pub org_id: uuid::Uuid,
     pub org_name: String,
     pub org_slug: String,
+    pub cpu_limit: Option<f64>,
 }
 
 fn round2(val: f64) -> f64 {
@@ -1825,6 +1827,7 @@ pub(crate) fn aggregate_resource_breakdown(
                     org_name: meta.org_name.clone(),
                     org_slug: meta.org_slug.clone(),
                     container_count: 0,
+                    cpu_limit: meta.cpu_limit,
                     cpu_pct: 0.0,
                     cpu_host_pct: 0.0,
                     mem_used_mb: 0.0,
@@ -2037,12 +2040,14 @@ async fn system_resource_breakdown(
         org_id: uuid::Uuid,
         org_name: String,
         org_slug: String,
+        cpu_limit: Option<f64>,
     }
 
     let svc_rows: Vec<ServiceMetaRow> = sqlx::query_as(
         "SELECT s.id AS service_id, s.name AS service_name, s.slug AS service_slug, s.type::text AS service_type,
                 p.id AS project_id, p.name AS project_name, p.slug AS project_slug,
-                o.id AS org_id, o.name AS org_name, o.slug AS org_slug
+                o.id AS org_id, o.name AS org_name, o.slug AS org_slug,
+                s.cpu_limit
          FROM services s
          JOIN projects p ON s.project_id = p.id
          JOIN organizations o ON p.org_id = o.id",
@@ -2067,6 +2072,7 @@ async fn system_resource_breakdown(
                     org_id: r.org_id,
                     org_name: r.org_name,
                     org_slug: r.org_slug,
+                    cpu_limit: r.cpu_limit,
                 },
             )
         })
@@ -4297,6 +4303,7 @@ mod release_tests {
                 org_id,
                 org_name: "Acme".into(),
                 org_slug: "acme".into(),
+                cpu_limit: None,
             },
         );
         services_by_id.insert(
@@ -4312,6 +4319,7 @@ mod release_tests {
                 org_id,
                 org_name: "Acme".into(),
                 org_slug: "acme".into(),
+                cpu_limit: None,
             },
         );
         services_by_id.insert(
@@ -4327,6 +4335,7 @@ mod release_tests {
                 org_id,
                 org_name: "Acme".into(),
                 org_slug: "acme".into(),
+                cpu_limit: None,
             },
         );
 

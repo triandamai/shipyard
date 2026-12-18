@@ -88,6 +88,7 @@
 		org_name: string;
 		org_slug: string;
 		container_count: number;
+		cpu_limit?: number | null;
 		cpu_pct: number;
 		cpu_host_pct: number;
 		mem_used_mb: number;
@@ -327,6 +328,12 @@
 		const attributed = breakdown.totals.apps_cpu_host_pct + breakdown.totals.core_cpu_host_pct;
 		return Math.max(0, hostCpu - attributed);
 	});
+
+	function fmtCores(cpuPct: number): string {
+		const cores = Math.max(0, cpuPct) / 100;
+		if (cores > 0 && cores < 0.01) return '<0.01 vCPU';
+		return `${cores.toFixed(2)} vCPU`;
+	}
 
 	onMount(() => {
 		openStream();
@@ -692,7 +699,7 @@
 					</StatCard>
 					<div class="metric-foot">
 						<ProgressBar value={t.apps_cpu_host_pct} tone={barTone(t.apps_cpu_host_pct)} />
-						<span class="metric-sub">{t.apps_cpu_pct.toFixed(1)}% core · {fmtMemMb(t.apps_mem_used_mb)} RAM · {t.apps_container_count} containers</span>
+						<span class="metric-sub">{fmtCores(t.apps_cpu_pct)} · {fmtMemMb(t.apps_mem_used_mb)} RAM · {t.apps_container_count} containers</span>
 					</div>
 				</div>
 				<div class="metric-card">
@@ -701,7 +708,7 @@
 					</StatCard>
 					<div class="metric-foot">
 						<ProgressBar value={t.core_cpu_host_pct} tone={barTone(t.core_cpu_host_pct)} />
-						<span class="metric-sub">{t.core_cpu_pct.toFixed(1)}% core · {fmtMemMb(t.core_mem_used_mb)} RAM · {t.core_container_count} containers</span>
+						<span class="metric-sub">{fmtCores(t.core_cpu_pct)} · {fmtMemMb(t.core_mem_used_mb)} RAM · {t.core_container_count} containers</span>
 					</div>
 				</div>
 				<div class="metric-card">
@@ -735,7 +742,7 @@
 									<th>Project</th>
 									<th>Org</th>
 									<th>Apps</th>
-									<th>CPU (Host / Core)</th>
+									<th>CPU (Host % / vCPU)</th>
 									<th>Memory</th>
 									<th>Top App</th>
 								</tr>
@@ -765,7 +772,7 @@
 												<div class="cpu-bar-cell">
 													<div class="cpu-bar-track"><ProgressBar value={proj.cpu_host_pct} tone={barTone(proj.cpu_host_pct)} /></div>
 													<span class="mono res-val">{proj.cpu_host_pct.toFixed(1)}%</span>
-													<span class="muted cpu-sub">({proj.cpu_pct.toFixed(1)}% core)</span>
+													<span class="muted cpu-sub">({fmtCores(proj.cpu_pct)})</span>
 												</div>
 											</td>
 											<td class="mono cell">{fmtMemMb(proj.mem_used_mb)}</td>
@@ -784,7 +791,7 @@
 														<div class="cpu-bar-cell">
 															<div class="cpu-bar-track"><ProgressBar value={child.cpu_host_pct} tone={barTone(child.cpu_host_pct)} /></div>
 															<span class="mono res-val">{child.cpu_host_pct.toFixed(1)}%</span>
-															<span class="muted cpu-sub">({child.cpu_pct.toFixed(1)}% core)</span>
+															<span class="muted cpu-sub">({fmtCores(child.cpu_pct)}{#if child.cpu_limit != null && child.cpu_limit > 0} / {child.cpu_limit} vCPU limit{/if})</span>
 														</div>
 													</td>
 													<td class="mono cell">{fmtMemMb(child.mem_used_mb)}</td>
@@ -813,7 +820,7 @@
 								<tr>
 									<th>App / Service</th>
 									<th>Project / Org</th>
-									<th>CPU (Host / Core)</th>
+									<th>CPU (Host % / vCPU)</th>
 									<th>Memory</th>
 									<th>Disk I/O</th>
 								</tr>
@@ -838,7 +845,7 @@
 												<div class="cpu-bar-cell">
 													<div class="cpu-bar-track"><ProgressBar value={svc.cpu_host_pct} tone={barTone(svc.cpu_host_pct)} /></div>
 													<span class="mono res-val">{svc.cpu_host_pct.toFixed(1)}%</span>
-													<span class="muted cpu-sub">({svc.cpu_pct.toFixed(1)}% core)</span>
+													<span class="muted cpu-sub">({fmtCores(svc.cpu_pct)}{#if svc.cpu_limit != null && svc.cpu_limit > 0} / {svc.cpu_limit} vCPU limit{/if})</span>
 												</div>
 											</td>
 											<td class="mono cell">
@@ -868,7 +875,7 @@
 								<tr>
 									<th>Service</th>
 									<th>State</th>
-									<th>CPU (Host / Core)</th>
+									<th>CPU (Host % / vCPU)</th>
 									<th>Memory</th>
 									<th>Status</th>
 								</tr>
@@ -885,7 +892,7 @@
 												<div class="cpu-bar-cell">
 													<div class="cpu-bar-track"><ProgressBar value={core.cpu_host_pct} tone={barTone(core.cpu_host_pct)} /></div>
 													<span class="mono res-val">{core.cpu_host_pct.toFixed(1)}%</span>
-													<span class="muted cpu-sub">({core.cpu_pct.toFixed(1)}% core)</span>
+													<span class="muted cpu-sub">({fmtCores(core.cpu_pct)})</span>
 												</div>
 											</td>
 											<td class="mono cell">
@@ -916,7 +923,7 @@
 									<tr>
 										<th>Container</th>
 										<th>Image</th>
-										<th>CPU (Host / Core)</th>
+										<th>CPU (Host % / vCPU)</th>
 										<th>Memory</th>
 										<th>Status</th>
 									</tr>
@@ -930,7 +937,7 @@
 												<div class="cpu-bar-cell">
 													<div class="cpu-bar-track"><ProgressBar value={c.cpu_host_pct} tone={barTone(c.cpu_host_pct)} /></div>
 													<span class="mono res-val">{c.cpu_host_pct.toFixed(1)}%</span>
-													<span class="muted cpu-sub">({c.cpu_pct.toFixed(1)}% core)</span>
+													<span class="muted cpu-sub">({fmtCores(c.cpu_pct)})</span>
 												</div>
 											</td>
 											<td class="mono cell">{fmtMemMb(c.mem_used_mb)}</td>

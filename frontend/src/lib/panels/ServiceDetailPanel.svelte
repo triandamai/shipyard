@@ -847,8 +847,8 @@
 			replicas: editReplicas as number, // null when the field is cleared (pre-migration behavior)
 			ports,
 			...(image ? { image } : {}),
-			...(editCpuLimit !== null ? { cpu_limit: editCpuLimit } : {}),
-			...(editMemLimit !== null ? { memory_limit_mb: editMemLimit } : {}),
+			cpu_limit: editCpuLimit,
+			memory_limit_mb: editMemLimit,
 		});
 		if (res.error) {
 			settingsSaveError = res.error.message;

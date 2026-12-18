@@ -436,7 +436,7 @@ async fn list_orgs(
 ) -> Result<Json<ApiResponse<Vec<OrgResponse>>>, ApiAppError> {
     let orgs: Vec<Organization> = if crate::admin::is_admin_or_superadmin(&state.db, auth.user_id).await {
         sqlx::query_as::<_, Organization>(
-            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, o.labels
+            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, COALESCE(o.labels, '{}'::jsonb) AS labels
              FROM organizations o
              LEFT JOIN integrations i ON i.id = o.integration_id
              ORDER BY o.name ASC",
@@ -446,7 +446,7 @@ async fn list_orgs(
         .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?
     } else {
         sqlx::query_as::<_, Organization>(
-            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, o.labels
+            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, COALESCE(o.labels, '{}'::jsonb) AS labels
              FROM organizations o
              LEFT JOIN integrations i ON i.id = o.integration_id
              INNER JOIN org_members m ON m.org_id = o.id

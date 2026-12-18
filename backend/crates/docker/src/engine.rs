@@ -52,6 +52,22 @@ pub trait DockerEngine: Send + Sync {
     /// unchanged.  All other spec fields are preserved from the current service.
     async fn apply_envs_to_service(&self, id: &str, envs: Vec<String>) -> AppResult<()>;
 
+    /// Replace the resource limits/reservations of an existing Swarm service in-place
+    /// and increment `force_update` so tasks restart with the updated cgroup limits.
+    async fn apply_resources_to_service(
+        &self,
+        _id: &str,
+        _resources: Option<ResourceSpec>,
+    ) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// Return the current Swarm service `(update_status.state, update_status.message)`
+    /// in lowercase, if any update status has been recorded by Docker Swarm.
+    async fn service_update_status(&self, _id: &str) -> AppResult<Option<(String, String)>> {
+        Ok(None)
+    }
+
     /// List all tasks (container instances) belonging to a service.
     async fn list_tasks(&self, service_id: &str) -> AppResult<Vec<TaskInfo>>;
 
@@ -419,24 +435,7 @@ impl BollardDockerEngine {
             .collect();
 
         // Resources
-        let resources = spec.resources.as_ref().map(|r| {
-            // 1 CPU = 1e9 nano-CPUs
-            let cpu_to_nano = |cpus: f64| -> i64 { (cpus * 1_000_000_000.0) as i64 };
-            let mb_to_bytes = |mb: u64| -> i64 { (mb * 1024 * 1024) as i64 };
-
-            TaskSpecResources {
-                limits: Some(Limit {
-                    nano_cpus: r.cpu_limit.map(cpu_to_nano),
-                    memory_bytes: r.memory_limit_mb.map(mb_to_bytes),
-                    pids: None,
-                }),
-                reservations: Some(ResourceObject {
-                    nano_cpus: r.cpu_reservation.map(cpu_to_nano),
-                    memory_bytes: r.memory_reservation_mb.map(mb_to_bytes),
-                    generic_resources: None,
-                }),
-            }
-        });
+        let resources = build_task_resources(spec.resources.as_ref());
 
         // Task template
         let task_template = TaskSpec {
@@ -655,6 +654,51 @@ impl BollardDockerEngine {
     }
 }
 
+/// Build Swarm `TaskSpecResources` from our `ResourceSpec`, omitting zero/negative/non-finite limits
+/// and omitting `reservations` entirely when neither reservation field is set.
+fn build_task_resources(spec: Option<&ResourceSpec>) -> Option<TaskSpecResources> {
+    let r = spec?;
+    let cpu_to_nano = |cpus: f64| -> Option<i64> {
+        (cpus.is_finite() && cpus > 0.0).then(|| (cpus * 1_000_000_000.0).round() as i64)
+    };
+    let mb_to_bytes = |mb: u64| -> Option<i64> {
+        (mb > 0).then(|| mb.saturating_mul(1024 * 1024).min(i64::MAX as u64) as i64)
+    };
+
+    let limit_cpus = r.cpu_limit.and_then(cpu_to_nano);
+    let limit_mem = r.memory_limit_mb.and_then(mb_to_bytes);
+    let limits = if limit_cpus.is_some() || limit_mem.is_some() {
+        Some(Limit {
+            nano_cpus: limit_cpus,
+            memory_bytes: limit_mem,
+            pids: None,
+        })
+    } else {
+        None
+    };
+
+    let res_cpus = r.cpu_reservation.and_then(cpu_to_nano);
+    let res_mem = r.memory_reservation_mb.and_then(mb_to_bytes);
+    let reservations = if res_cpus.is_some() || res_mem.is_some() {
+        Some(ResourceObject {
+            nano_cpus: res_cpus,
+            memory_bytes: res_mem,
+            generic_resources: None,
+        })
+    } else {
+        None
+    };
+
+    if limits.is_none() && reservations.is_none() {
+        None
+    } else {
+        Some(TaskSpecResources {
+            limits,
+            reservations,
+        })
+    }
+}
+
 /// Build a bollard container `Config` from our domain `ContainerSpec` — pure
 /// and unit-testable, used by `create_container`.
 fn build_container_config(spec: &ContainerSpec) -> ContainerConfig<String> {
@@ -674,15 +718,19 @@ fn build_container_config(spec: &ContainerSpec) -> ContainerConfig<String> {
         })
         .collect();
 
-    let cpu_to_nano = |cpus: f64| -> i64 { (cpus * 1_000_000_000.0) as i64 };
-    let mb_to_bytes = |mb: u64| -> i64 { (mb * 1024 * 1024) as i64 };
+    let cpu_to_nano = |cpus: f64| -> Option<i64> {
+        (cpus.is_finite() && cpus > 0.0).then(|| (cpus * 1_000_000_000.0).round() as i64)
+    };
+    let mb_to_bytes = |mb: u64| -> Option<i64> {
+        (mb > 0).then(|| mb.saturating_mul(1024 * 1024).min(i64::MAX as u64) as i64)
+    };
 
     let host_config = HostConfig {
         mounts: Some(mounts),
         runtime: spec.runtime_class.clone(),
         network_mode: spec.network.clone(),
-        nano_cpus: spec.resources.as_ref().and_then(|r| r.cpu_limit.map(cpu_to_nano)),
-        memory: spec.resources.as_ref().and_then(|r| r.memory_limit_mb.map(mb_to_bytes)),
+        nano_cpus: spec.resources.as_ref().and_then(|r| r.cpu_limit.and_then(cpu_to_nano)),
+        memory: spec.resources.as_ref().and_then(|r| r.memory_limit_mb.and_then(mb_to_bytes)),
         ..Default::default()
     };
 
@@ -779,6 +827,31 @@ mod container_spec_tests {
         let host_config = config.host_config.expect("host_config must be set");
         assert_eq!(host_config.memory, Some(1024 * 1024 * 1024));
         assert_eq!(host_config.nano_cpus, Some(500_000_000));
+    }
+
+    #[test]
+    fn build_task_resources_sets_positive_limits_and_skips_invalid_values() {
+        assert!(build_task_resources(None).is_none());
+
+        let zero_spec = ResourceSpec {
+            cpu_limit: Some(0.0),
+            memory_limit_mb: Some(0),
+            cpu_reservation: Some(-1.0),
+            memory_reservation_mb: None,
+        };
+        assert!(build_task_resources(Some(&zero_spec)).is_none());
+
+        let valid_spec = ResourceSpec {
+            cpu_limit: Some(0.3),
+            memory_limit_mb: Some(512),
+            cpu_reservation: None,
+            memory_reservation_mb: None,
+        };
+        let res = build_task_resources(Some(&valid_spec)).expect("resources must be set");
+        let limits = res.limits.expect("limits must be set");
+        assert_eq!(limits.nano_cpus, Some(300_000_000));
+        assert_eq!(limits.memory_bytes, Some(512 * 1024 * 1024));
+        assert!(res.reservations.is_none());
     }
 
     #[test]
@@ -1148,6 +1221,67 @@ impl DockerEngine for BollardDockerEngine {
             .map_err(|e| AppError::Docker(format!("update_service_image failed: {e}")))?;
 
         Ok(())
+    }
+
+    async fn apply_resources_to_service(
+        &self,
+        id: &str,
+        resources: Option<ResourceSpec>,
+    ) -> AppResult<()> {
+        let current = self
+            .client
+            .inspect_service(id, None::<InspectServiceOptions>)
+            .await
+            .map_err(|e| AppError::Docker(format!("inspect_service failed: {e}")))?;
+
+        let version = current
+            .version
+            .and_then(|v| v.index)
+            .ok_or_else(|| AppError::Docker("Could not read service version".into()))?;
+
+        let mut bollard_spec: BollardServiceSpec = current.spec.unwrap_or_default();
+        let tt = bollard_spec.task_template.get_or_insert_with(Default::default);
+        tt.resources = build_task_resources(resources.as_ref());
+        let current_force = tt.force_update.unwrap_or(0);
+        tt.force_update = Some(current_force.wrapping_add(1));
+
+        self.client
+            .update_service(
+                id,
+                bollard_spec,
+                UpdateServiceOptions {
+                    version,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .map_err(|e| AppError::Docker(format!("apply_resources_to_service failed: {e}")))?;
+
+        Ok(())
+    }
+
+    async fn service_update_status(&self, id: &str) -> AppResult<Option<(String, String)>> {
+        let current = self
+            .client
+            .inspect_service(id, None::<InspectServiceOptions>)
+            .await
+            .map_err(|e| AppError::Docker(format!("inspect_service failed: {e}")))?;
+
+        let Some(us) = current.update_status else {
+            return Ok(None);
+        };
+        let Some(state) = us.state else {
+            return Ok(None);
+        };
+        let state_str = serde_json::to_value(&state)
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if state_str.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((state_str, us.message.unwrap_or_default())))
     }
 
     // ── Task inspection ───────────────────────────────────────────────────────
