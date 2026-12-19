@@ -1,10 +1,13 @@
 import { allDocs, docAsMarkdown } from '$lib/docs';
 
-export const prerender = true;
-
-export function GET() {
-	const body = allDocs()
-		.map((d) => docAsMarkdown(d))
+export function GET({ url }) {
+	const body = allDocs(url.origin)
+		.map((d) => docAsMarkdown(d, url.origin))
 		.join('\n\n');
-	return new Response(body, { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+	return new Response(body, {
+		headers: {
+			'Content-Type': 'text/plain; charset=utf-8',
+			'Cache-Control': 'public, max-age=300'
+		}
+	});
 }

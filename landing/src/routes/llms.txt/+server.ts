@@ -1,9 +1,8 @@
-import { SITE_URL, allDocs } from '$lib/docs';
-
-export const prerender = true;
+import { allDocs } from '$lib/docs';
 
 // https://llmstxt.org — an index a model can read to find the right page.
-export function GET() {
+export function GET({ url }) {
+	const siteUrl = url.origin.replace(/\/+$/, '');
 	const lines = [
 		'# Shipyard',
 		'',
@@ -13,17 +12,22 @@ export function GET() {
 		'',
 		'## Docs',
 		'',
-		...allDocs().map((d) => `- [${d.title}](${SITE_URL}${d.mdPath}): ${d.description}`),
+		...allDocs(siteUrl).map((d) => `- [${d.title}](${siteUrl}${d.mdPath}): ${d.description}`),
 		'',
 		'## For coding agents',
 		'',
-		`- [Nomi integration](${SITE_URL}/docs/nomi.md): implementing a platform on top of Shipyard (org provisioning, dev databases, secrets, publish, environments, webhooks). Read it whole before writing integration code.`,
+		`- [Nomi integration](${siteUrl}/docs/nomi.md): implementing a platform on top of Shipyard (org provisioning, dev databases, secrets, publish, environments, webhooks). Read it whole before writing integration code.`,
 		'',
 		'## Optional',
 		'',
-		`- [Full documentation](${SITE_URL}/llms-full.txt): every page concatenated`,
+		`- [Full documentation](${siteUrl}/llms-full.txt): every page concatenated`,
 		'- [Source code](https://github.com/triandamai/shipyard): Rust backend, SvelteKit dashboard',
 		''
 	];
-	return new Response(lines.join('\n'), { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+	return new Response(lines.join('\n'), {
+		headers: {
+			'Content-Type': 'text/plain; charset=utf-8',
+			'Cache-Control': 'public, max-age=300'
+		}
+	});
 }

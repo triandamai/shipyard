@@ -73,7 +73,7 @@ curl https://ship.example.com/openapi/v1/ \
 {
   "name": "Shipyard Open API",
   "version": "v1",
-  "docs": "https://shipyard.trian.space/docs/api"
+  "docs": "{{SITE_URL}}/docs/api"
 }
 ```
 

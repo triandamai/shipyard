@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shipyard Worker Node Setup
 # Installs Docker and joins this VPS to your Shipyard swarm as a worker node.
-# Usage: curl -fsSL https://shipyard.trian.space/worker-setup.sh | sudo bash
+# Usage: curl -fsSL https://<your-shipyard>/worker-setup.sh | sudo bash
 set -euo pipefail
 
 BOLD='\033[1m'
@@ -14,7 +14,7 @@ NC='\033[0m'
 # ── Anonymous Install Telemetry ───────────────────────────────────────────────
 # Sends anonymous worker install outcome (succeeded / failed, OS, arch, step)
 # to Shipyard for install analytics. Opt out by setting SHIPYARD_NO_TELEMETRY=1.
-SHIPYARD_TELEMETRY_URL="${SHIPYARD_TELEMETRY_URL:-https://shipyard.trian.space/api/telemetry/install}"
+SHIPYARD_TELEMETRY_URL="${SHIPYARD_TELEMETRY_URL:-https://trian.space/api/shipyard/metrics}"
 SHIPYARD_NO_TELEMETRY="${SHIPYARD_NO_TELEMETRY:-}"
 TELEMETRY_INSTALL_TYPE="worker_install"
 TELEMETRY_STEP="init"

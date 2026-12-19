@@ -1,15 +1,16 @@
-export const prerender = true;
+import { PAGES } from '$lib/docs';
 
-export async function GET() {
+export function GET({ url }) {
+	const siteUrl = url.origin.replace(/\/+$/, '');
 	const pages = [
-		{ path: '', changefreq: 'daily', priority: '1.0' },
-		{ path: 'docs', changefreq: 'weekly', priority: '0.8' },
-		{ path: 'docs/api', changefreq: 'weekly', priority: '0.7' },
-		{ path: 'docs/edge-functions', changefreq: 'weekly', priority: '0.7' },
-		{ path: 'docs/registry', changefreq: 'weekly', priority: '0.7' },
-		{ path: 'docs/sandbox', changefreq: 'weekly', priority: '0.7' },
-		{ path: 'llms.txt', changefreq: 'weekly', priority: '0.5' },
-		{ path: 'llms-full.txt', changefreq: 'weekly', priority: '0.5' }
+		{ path: '/', changefreq: 'daily', priority: '1.0' },
+		...PAGES.map((p) => ({
+			path: p.slug ? `/docs/${p.slug}` : '/docs',
+			changefreq: 'weekly',
+			priority: p.slug ? '0.7' : '0.8'
+		})),
+		{ path: '/llms.txt', changefreq: 'weekly', priority: '0.5' },
+		{ path: '/llms-full.txt', changefreq: 'weekly', priority: '0.5' }
 	];
 
 	const sitemap = `<?xml version="1.0" encoding="UTF-8"?>
@@ -18,7 +19,7 @@ export async function GET() {
 		.map(
 			(page) => `
 	<url>
-		<loc>https://shipyard.trian.space/${page.path}</loc>
+		<loc>${siteUrl}${page.path}</loc>
 		<changefreq>${page.changefreq}</changefreq>
 		<priority>${page.priority}</priority>
 	</url>`
@@ -28,7 +29,7 @@ export async function GET() {
 
 	return new Response(sitemap, {
 		headers: {
-			'Content-Type': 'application/xml',
+			'Content-Type': 'application/xml; charset=utf-8',
 			'Cache-Control': 'max-age=0, s-maxage=3600'
 		}
 	});

@@ -1,4 +1,15 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+function escapeXml(value: string): string {
+	return value
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;')
+		.replace(/'/g, '&apos;');
+}
+
+export function GET({ url }) {
+	const host = escapeXml(url.host);
+	const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
   <!-- Drydock: graphite ground, one signal orange, IBM Plex with system fallbacks. -->
   <rect width="1200" height="630" fill="#141619"/>
   <!-- Concrete slab on the right with a 24px dot grid: the topology canvas. -->
@@ -27,5 +38,13 @@
   <text x="76" y="340" font-family="'IBM Plex Sans', -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="104" font-weight="600" fill="#ECEDEE" letter-spacing="-3">Shipyard</text>
   <text x="80" y="398" font-family="'IBM Plex Sans', -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="26" fill="#C3C6CA">Self-hosted container orchestration for your VPS</text>
   <text x="80" y="440" font-family="'IBM Plex Sans', -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" fill="#8B9097">Git deploys, automatic HTTPS, a live topology canvas.</text>
-  <text x="80" y="574" font-family="'IBM Plex Mono', ui-monospace, Menlo, monospace" font-size="18" fill="#8B9097">shipyard.trian.space</text>
+  <text x="80" y="574" font-family="'IBM Plex Mono', ui-monospace, Menlo, monospace" font-size="18" fill="#8B9097">${host}</text>
 </svg>
+`;
+	return new Response(svg, {
+		headers: {
+			'Content-Type': 'image/svg+xml; charset=utf-8',
+			'Cache-Control': 'public, max-age=3600'
+		}
+	});
+}

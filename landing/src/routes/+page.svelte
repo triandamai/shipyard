@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { page } from '$app/state';
 	import { SHIPYARD_VERSION } from '$lib/version';
 	import '$lib/styles/tokens.css';
 
@@ -7,7 +8,8 @@
 	const DESCRIPTION =
 		'Shipyard is an open-source platform you install on your own server. Deploy from Git or any Docker image, get HTTPS on your domain, roll back in one click, and see every service on a live canvas.';
 
-	let installCmd = $state('curl -fsSL https://shipyard.trian.space/install.sh | sudo bash');
+	const origin = $derived(page.url.origin);
+	const installCmd = $derived(`curl -fsSL ${origin}/install.sh | sudo bash`);
 	let copied = $state(false);
 
 	// Hero: one deploy plays out on the canvas once, then rests in its final state.
@@ -20,8 +22,6 @@
 	let scale = $state(1);
 
 	onMount(() => {
-		installCmd = `curl -fsSL ${location.origin}/install.sh | sudo bash`;
-
 		const ro = new ResizeObserver(([entry]) => {
 			scale = Math.min(1, entry.contentRect.width / 600);
 		});
@@ -90,8 +90,8 @@
 <svelte:head>
 	<title>Shipyard · Deploy apps to servers you own</title>
 	<meta name="description" content={DESCRIPTION} />
-	<link rel="canonical" href="https://shipyard.trian.space/" />
-	<meta property="og:url" content="https://shipyard.trian.space/" />
+	<link rel="canonical" href="{origin}/" />
+	<meta property="og:url" content="{origin}/" />
 	<meta property="og:title" content="Shipyard · Deploy apps to servers you own" />
 	<meta property="og:description" content={DESCRIPTION} />
 	<meta name="twitter:title" content="Shipyard · Deploy apps to servers you own" />
@@ -322,7 +322,7 @@
 				</div>
 				<div class="frag term term-lg" aria-hidden="true">
 					<div class="term-bar">ship.acme.io: install.sh</div>
-					<pre><span class="dim">$</span> curl -fsSL https://shipyard.trian.space/install.sh | sudo bash
+					<pre><span class="dim">$</span> curl -fsSL {origin}/install.sh | sudo bash
 <span class="ok">✔</span> Docker 26.1.4 found
 <span class="ok">✔</span> Docker Compose v2.27 found
 <span class="dim">?</span> Domain (e.g. shipyard.example.com): ship.acme.io

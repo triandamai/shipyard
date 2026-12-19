@@ -9,7 +9,7 @@ BLUE='\033[0;34m'; BOLD='\033[1m'; RESET='\033[0m'
 # Sends anonymous install outcome (fresh_install / reinstall, succeeded / failed,
 # OS, arch, version, failing step) to Shipyard for install analytics.
 # Opt out by setting SHIPYARD_NO_TELEMETRY=1.
-SHIPYARD_TELEMETRY_URL="${SHIPYARD_TELEMETRY_URL:-https://shipyard.trian.space/api/telemetry/install}"
+SHIPYARD_TELEMETRY_URL="${SHIPYARD_TELEMETRY_URL:-https://trian.space/api/shipyard/metrics}"
 SHIPYARD_NO_TELEMETRY="${SHIPYARD_NO_TELEMETRY:-}"
 TELEMETRY_INSTALL_TYPE="fresh_install"
 TELEMETRY_STEP="init"
