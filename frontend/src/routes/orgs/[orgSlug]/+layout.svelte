@@ -59,6 +59,11 @@
 			}
 
 			orgStore.setActiveOrg(found);
+			try {
+				localStorage.setItem('shipyard_last_org', found.slug);
+			} catch {
+				// storage unavailable
+			}
 			projectStore.setLoading(true);
 
 			const [projectsRes, membershipRes] = await Promise.all([
