@@ -24,6 +24,7 @@ Thumbs.db
 /static/worker-setup.sh
 /static/update.sh
 /static/patch.sh
+/static/uninstall.sh
 
 # Vite
 vite.config.js.timestamp-*

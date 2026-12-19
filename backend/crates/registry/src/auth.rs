@@ -77,7 +77,33 @@ pub async fn issue_token(
     };
 
     // Determine subject and allowed actions based on token kind.
-    let (subject, allowed_actions) = if token.starts_with("ship_") {
+    let (subject, allowed_actions) = if token.starts_with("ship_int_") {
+        let hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let row: Option<(uuid::Uuid, Vec<String>)> = sqlx::query_as(
+            "SELECT id, scopes FROM integration_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+        )
+        .bind(&hash)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| RegistryError::Internal(e.to_string()))?;
+
+        let (key_id, scopes) = row.ok_or(RegistryError::Unauthorized)?;
+        let actions = if scopes.iter().any(|s| s == "integration:manage") {
+            vec!["pull".to_string(), "push".to_string()]
+        } else {
+            vec!["pull".to_string()]
+        };
+
+        let db = state.db.clone();
+        tokio::spawn(async move {
+            let _ = sqlx::query("UPDATE integration_keys SET last_used_at = NOW() WHERE id = $1")
+                .bind(key_id)
+                .execute(&db)
+                .await;
+        });
+
+        (format!("integration_key:{key_id}"), Some(actions))
+    } else if token.starts_with("ship_") {
         // API key path — look up by hash, check registry scopes.
         let hash = hex::encode(Sha256::digest(token.as_bytes()));
         let row: Option<(uuid::Uuid, uuid::Uuid, Vec<String>, Option<chrono::DateTime<Utc>>)> =

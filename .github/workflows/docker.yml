@@ -225,4 +225,4 @@ jobs:
           case "$GITHUB_REF_NAME" in *-*) flags="--prerelease" ;; esac
           gh release create "$GITHUB_REF_NAME" $flags --generate-notes \
             --title "Shipyard ${GITHUB_REF_NAME#v}" \
-            scripts/install.sh scripts/update.sh scripts/worker-setup.sh
+            scripts/install.sh scripts/update.sh scripts/patch.sh scripts/worker-setup.sh scripts/uninstall.sh

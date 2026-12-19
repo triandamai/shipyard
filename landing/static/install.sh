@@ -740,11 +740,13 @@ if [[ "${PROTOCOL}" == "https" ]]; then
     ROUTER_TLS=$'\n      tls:\n        certResolver: letsencrypt'
     STATIC_SITE_TLS="      tls: {}"
     STATIC_SITE_ENTRYPOINTS="[websecure]"
+    ANYHOST_ROUTERS=$'    shipyard-integration-anyhost:\n      rule: "PathPrefix(`/openapi/v1/`) || Path(`/openapi/v1`) || Path(`/internal/node-metrics`) || Path(`/api/internal/node-metrics`) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_(int_)?[A-Za-z0-9_-]+`)"\n      priority: 5\n      entryPoints: [websecure]\n      service: shipyard-backend\n      tls: {}\n\n    shipyard-integration-anyhost-http:\n      rule: "PathPrefix(`/openapi/v1/`) || Path(`/openapi/v1`) || Path(`/internal/node-metrics`) || Path(`/api/internal/node-metrics`) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_(int_)?[A-Za-z0-9_-]+`)"\n      priority: 5\n      entryPoints: [web]\n      service: shipyard-backend\n\n'
 else
     ROUTER_ENTRYPOINTS="[web]"
     ROUTER_TLS=""
     STATIC_SITE_TLS=""
     STATIC_SITE_ENTRYPOINTS="[web]"
+    ANYHOST_ROUTERS=$'    shipyard-integration-anyhost:\n      rule: "PathPrefix(`/openapi/v1/`) || Path(`/openapi/v1`) || Path(`/internal/node-metrics`) || Path(`/api/internal/node-metrics`) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_(int_)?[A-Za-z0-9_-]+`)"\n      priority: 5\n      entryPoints: [web]\n      service: shipyard-backend\n\n'
 fi
 
 cat > "${INSTALL_DIR}/traefik/dynamic/shipyard.yml" <<DYNAMIC
@@ -791,7 +793,7 @@ http:
       middlewares:
         - shipyard-mqtt-strip${ROUTER_TLS}
 
-    # Catch-all for static sites — any domain not matched above is forwarded to
+${ANYHOST_ROUTERS}    # Catch-all for static sites — any domain not matched above is forwarded to
     # the nginx-static container which handles server_name routing per-site.
     # Priority 1 ensures this never wins over explicit Shipyard app routes.
     static-sites:

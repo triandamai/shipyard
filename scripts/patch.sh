@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shipyard patch script — safe to run on a live installation.
-# Updates update.sh and fills in any missing .env vars without touching
-# running containers, volumes, or compose configuration.
+# Preserves live domains from Traefik config, adds missing .env vars & routers,
+# refreshes update.sh, and optionally upgrades images to the latest release.
 set -euo pipefail
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
@@ -15,6 +15,43 @@ error()   { echo -e "${RED}[ERROR]${RESET} $*" >&2; exit 1; }
 INSTALL_DIR="/opt/shipyard"
 ENV_FILE="${INSTALL_DIR}/.env"
 UPDATE_SCRIPT="${INSTALL_DIR}/update.sh"
+TRAEFIK_DYNAMIC="${INSTALL_DIR}/traefik/dynamic/shipyard.yml"
+
+TARGET_TAG=""
+RUN_IMAGE_UPDATE="true"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tag)
+            [[ $# -ge 2 ]] || error "--tag requires a value (e.g. 0.0.57, newest, edge)"
+            TARGET_TAG="$2"
+            shift 2
+            ;;
+        --tag=*)
+            TARGET_TAG="${1#*=}"
+            shift
+            ;;
+        --no-update|--config-only)
+            RUN_IMAGE_UPDATE="false"
+            shift
+            ;;
+        -h|--help)
+            cat <<'USAGE'
+Usage: sudo bash patch.sh [options]
+
+Options:
+  --tag <ver|newest|edge>   Pin Shipyard images to a specific tag (default: latest stable, or keep edge)
+  --no-update               Only patch .env, update.sh, and Traefik config; do not pull/restart images
+  --config-only             Alias for --no-update
+  -h, --help                Show this help message
+USAGE
+            exit 0
+            ;;
+        *)
+            error "Unknown option: $1 (try --help)"
+            ;;
+    esac
+done
 
 [[ $EUID -ne 0 ]] && error "Please run as root: sudo bash patch.sh"
 [[ -f "${ENV_FILE}" ]] || error "No .env found at ${ENV_FILE} — is Shipyard installed?"
@@ -96,6 +133,67 @@ append_if_missing() {
         info "${key} already set — skipping"
     fi
 }
+
+upsert_env() {
+    local key="$1"
+    local value="$2"
+    local tmp
+    tmp=$(mktemp)
+    if grep -qE "^${key}=" "${ENV_FILE}"; then
+        awk -v k="${key}" -v v="${value}" '
+            index($0, k "=") == 1 { print k "=" v; next }
+            { print }
+        ' "${ENV_FILE}" > "${tmp}"
+        mv "${tmp}" "${ENV_FILE}"
+    else
+        rm -f "${tmp}"
+        echo "${key}=${value}" >> "${ENV_FILE}"
+    fi
+}
+
+# Read Host(`...`) for a named router from an existing Traefik dynamic YAML file.
+extract_router_host() {
+    local file="$1"
+    local router="$2"
+    [[ -f "${file}" ]] || return 0
+    awk -v target="${router}:" '
+        /^[[:space:]]*routers:[[:space:]]*$/ { in_routers = 1; next }
+        in_routers && /^  [^[:space:]#]/ { in_routers = 0; in_target = 0 }
+        in_routers && $1 == target { in_target = 1; next }
+        in_target && /^    [^[:space:]#]/ { in_target = 0 }
+        in_target && /Host\(`/ {
+            s = $0
+            sub(/^.*Host\(`/, "", s)
+            sub(/`\).*$/, "", s)
+            if (s != "" && s !~ /[\*\+]/) {
+                print s
+                exit
+            }
+        }
+    ' "${file}"
+}
+
+# Prefer live hostnames from existing shipyard.yml so custom/migrated domains
+# are never overwritten by stale .env values.
+EXISTING_FRONTEND_DOMAIN=$(extract_router_host "${TRAEFIK_DYNAMIC}" "shipyard-frontend" || true)
+EXISTING_API_DOMAIN=$(extract_router_host "${TRAEFIK_DYNAMIC}" "shipyard-api" || true)
+EXISTING_REGISTRY_DOMAIN=$(extract_router_host "${TRAEFIK_DYNAMIC}" "shipyard-registry" || true)
+
+if [[ -n "${EXISTING_FRONTEND_DOMAIN}" && "${DOMAIN:-}" != "${EXISTING_FRONTEND_DOMAIN}" ]]; then
+    info "Preserving live DOMAIN='${EXISTING_FRONTEND_DOMAIN}' from ${TRAEFIK_DYNAMIC}"
+    upsert_env "DOMAIN" "${EXISTING_FRONTEND_DOMAIN}"
+    DOMAIN="${EXISTING_FRONTEND_DOMAIN}"
+fi
+if [[ -n "${EXISTING_API_DOMAIN}" && "${SHIPYARD__API_DOMAIN:-}" != "${EXISTING_API_DOMAIN}" ]]; then
+    info "Preserving live SHIPYARD__API_DOMAIN='${EXISTING_API_DOMAIN}' from ${TRAEFIK_DYNAMIC}"
+    upsert_env "SHIPYARD__API_DOMAIN" "${EXISTING_API_DOMAIN}"
+    SHIPYARD__API_DOMAIN="${EXISTING_API_DOMAIN}"
+fi
+if [[ -n "${EXISTING_REGISTRY_DOMAIN}" && "${SHIPYARD__REGISTRY__HOSTNAME:-}" != "${EXISTING_REGISTRY_DOMAIN}" ]]; then
+    info "Preserving live SHIPYARD__REGISTRY__HOSTNAME='${EXISTING_REGISTRY_DOMAIN}' from ${TRAEFIK_DYNAMIC}"
+    upsert_env "SHIPYARD__REGISTRY__HOSTNAME" "${EXISTING_REGISTRY_DOMAIN}"
+    SHIPYARD__REGISTRY__HOSTNAME="${EXISTING_REGISTRY_DOMAIN}"
+fi
 
 # Derive DOCKERHUB_USERNAME from existing BACKEND_IMAGE if available.
 EXISTING_BACKEND_IMAGE="${BACKEND_IMAGE:-}"
@@ -287,9 +385,13 @@ else
     fi
 fi
 
-# SHIPYARD__EDGE_FUNCTIONS__RUNTIME_API_URL: use the prompted API domain.
+# SHIPYARD__EDGE_FUNCTIONS__RUNTIME_API_URL: keep aligned with the live API domain.
 if [[ -n "${PATCH_API_DOMAIN}" ]]; then
-    append_if_missing "SHIPYARD__EDGE_FUNCTIONS__RUNTIME_API_URL" "${DETECTED_PROTOCOL}://${PATCH_API_DOMAIN}"
+    if [[ -n "${EXISTING_API_DOMAIN}" ]]; then
+        upsert_env "SHIPYARD__EDGE_FUNCTIONS__RUNTIME_API_URL" "${DETECTED_PROTOCOL}://${PATCH_API_DOMAIN}"
+    else
+        append_if_missing "SHIPYARD__EDGE_FUNCTIONS__RUNTIME_API_URL" "${DETECTED_PROTOCOL}://${PATCH_API_DOMAIN}"
+    fi
 else
     warn "API domain unknown — skipping SHIPYARD__EDGE_FUNCTIONS__RUNTIME_API_URL"
     warn "Add it manually: SHIPYARD__EDGE_FUNCTIONS__RUNTIME_API_URL=https://<api-domain>"
@@ -327,6 +429,16 @@ if [[ -n "${SCRIPTS_URL:-}" ]]; then
         chmod +x "${INSTALL_DIR}/update.sh.new"
         mv "${INSTALL_DIR}/update.sh.new" "${INSTALL_DIR}/update.sh"
         exec "${INSTALL_DIR}/update.sh"
+    fi
+fi
+
+# Check gVisor (runsc) is present if the config wants it
+if [[ "${SHIPYARD__SANDBOX__RUNTIME_CLASS:-runc}" == "runsc" ]]; then
+    if ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"runsc"'; then
+        echo "[shipyard] WARNING: SHIPYARD__SANDBOX__RUNTIME_CLASS=runsc but gVisor is not"
+        echo "[shipyard]          registered with Docker on this host. Sandbox apps will fail"
+        echo "[shipyard]          to start until you run 'sudo bash patch.sh' on the host"
+        echo "[shipyard]          (not inside this container) to install it."
     fi
 fi
 
@@ -445,38 +557,39 @@ if [[ -f "${TRAEFIK_STATIC}" ]] && awk '
 fi
 
 # ── Rewrite shipyard.yml with updated Traefik config ─────────────────────────
-# Changes in this release:
-#   • OCI registry is now nested at /registry in the backend — Traefik must prepend
-#     /registry with addPrefix middleware before forwarding to shipyard-backend.
-#   • A dedicated shipyard-registry router is added for the registry hostname.
-#   • shipyard-backend router is renamed to shipyard-api and covers all of api-domain
-#     (removes the old PathPrefix(/openapi/v1) restriction so the REST API is reachable).
-# We re-source .env first so the new vars set above are available.
+# Re-source .env first so the new/preserved vars set above are available.
 set -a; source "${ENV_FILE}"; set +a
 
-TRAEFIK_DYNAMIC="${INSTALL_DIR}/traefik/dynamic/shipyard.yml"
-
-# Gather the values we need — fall back to derived defaults if not set.
-T_DOMAIN="${DOMAIN:-}"
-T_API_DOMAIN="${PATCH_API_DOMAIN:-${SHIPYARD__API_DOMAIN:-}}"
+# Gather the values we need — prefer live values from existing shipyard.yml, then .env.
+T_DOMAIN="${EXISTING_FRONTEND_DOMAIN:-${DOMAIN:-}}"
+T_API_DOMAIN="${EXISTING_API_DOMAIN:-${PATCH_API_DOMAIN:-${SHIPYARD__API_DOMAIN:-}}}"
 [[ -z "${T_API_DOMAIN}" && -n "${T_DOMAIN}" ]] && T_API_DOMAIN="api-${T_DOMAIN}"
-T_REGISTRY_DOMAIN="${PATCH_REGISTRY_DOMAIN:-${SHIPYARD__REGISTRY__HOSTNAME:-}}"
+T_REGISTRY_DOMAIN="${EXISTING_REGISTRY_DOMAIN:-${PATCH_REGISTRY_DOMAIN:-${SHIPYARD__REGISTRY__HOSTNAME:-}}}"
 [[ -z "${T_REGISTRY_DOMAIN}" && -n "${T_DOMAIN}" ]] && T_REGISTRY_DOMAIN="registry.${T_DOMAIN}"
 T_ENTRYPOINT_HTTPS="${SHIPYARD__TRAEFIK__ENTRYPOINT_HTTPS:-websecure}"
 T_ENTRYPOINT_HTTP="${SHIPYARD__TRAEFIK__ENTRYPOINT_HTTP:-web}"
 T_CERT_RESOLVER="${SHIPYARD__TRAEFIK__CERT_RESOLVER:-letsencrypt}"
 T_PROTOCOL="${PROTOCOL:-https}"
-T_STATIC_EP="${T_ENTRYPOINT_HTTPS}"
-[[ "${T_PROTOCOL}" != "https" ]] && T_STATIC_EP="${T_ENTRYPOINT_HTTP}"
-T_STATIC_TLS=""
-[[ "${T_PROTOCOL}" == "https" ]] && T_STATIC_TLS="      tls: {}"
+if [[ "${T_PROTOCOL}" == "https" ]]; then
+    T_ROUTER_EP="${T_ENTRYPOINT_HTTPS}"
+    T_ROUTER_TLS=$'\n      tls:\n        certResolver: '"${T_CERT_RESOLVER}"
+    T_STATIC_EP="${T_ENTRYPOINT_HTTPS}"
+    T_STATIC_TLS="      tls: {}"
+    T_ANYHOST_ROUTERS=$'    shipyard-integration-anyhost:\n      rule: "PathPrefix(`/openapi/v1/`) || Path(`/openapi/v1`) || Path(`/internal/node-metrics`) || Path(`/api/internal/node-metrics`) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_(int_)?[A-Za-z0-9_-]+`)"\n      priority: 5\n      entryPoints: ['"${T_ENTRYPOINT_HTTPS}"$']\n      service: shipyard-backend\n      tls: {}\n\n    shipyard-integration-anyhost-http:\n      rule: "PathPrefix(`/openapi/v1/`) || Path(`/openapi/v1`) || Path(`/internal/node-metrics`) || Path(`/api/internal/node-metrics`) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_(int_)?[A-Za-z0-9_-]+`)"\n      priority: 5\n      entryPoints: ['"${T_ENTRYPOINT_HTTP}"$']\n      service: shipyard-backend\n'
+else
+    T_ROUTER_EP="${T_ENTRYPOINT_HTTP}"
+    T_ROUTER_TLS=""
+    T_STATIC_EP="${T_ENTRYPOINT_HTTP}"
+    T_STATIC_TLS=""
+    T_ANYHOST_ROUTERS=$'    shipyard-integration-anyhost:\n      rule: "PathPrefix(`/openapi/v1/`) || Path(`/openapi/v1`) || Path(`/internal/node-metrics`) || Path(`/api/internal/node-metrics`) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_(int_)?[A-Za-z0-9_-]+`)"\n      priority: 5\n      entryPoints: ['"${T_ENTRYPOINT_HTTP}"$']\n      service: shipyard-backend\n'
+fi
 
 if [[ -z "${T_DOMAIN}" ]]; then
     warn "DOMAIN not set — skipping shipyard.yml rewrite (Traefik config unchanged)"
 elif [[ -z "${T_API_DOMAIN}" || -z "${T_REGISTRY_DOMAIN}" ]]; then
     warn "Could not determine API/registry domain — skipping shipyard.yml rewrite"
 else
-    info "Rewriting ${TRAEFIK_DYNAMIC} with new registry + API routers..."
+    info "Rewriting ${TRAEFIK_DYNAMIC} with updated routers (exec-ws, integration, anyhost, registry, API)..."
     # Back up the existing file before overwriting.
     cp "${TRAEFIK_DYNAMIC}" "${TRAEFIK_DYNAMIC}.bak.$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
 
@@ -485,43 +598,46 @@ http:
   routers:
     shipyard-frontend:
       rule: "Host(\`${T_DOMAIN}\`)"
-      entryPoints: [${T_ENTRYPOINT_HTTPS}]
-      service: shipyard-frontend
-      tls:
-        certResolver: ${T_CERT_RESOLVER}
+      entryPoints: [${T_ROUTER_EP}]
+      service: shipyard-frontend${T_ROUTER_TLS}
+
+    shipyard-exec-ws:
+      rule: "Host(\`${T_DOMAIN}\`) && PathRegexp(\`^/api/projects/[^/]+/services/[^/]+/exec$\`)"
+      priority: 100
+      entryPoints: [${T_ROUTER_EP}]
+      service: shipyard-backend${T_ROUTER_TLS}
+
+    shipyard-integration:
+      rule: "Host(\`${T_DOMAIN}\`) && (PathPrefix(\`/mcp\`) || PathPrefix(\`/openapi\`) || PathPrefix(\`/integration\`) || PathPrefix(\`/integrations\`) || (PathPrefix(\`/orgs\`) && PathRegexp(\`/orgs/[^/]+/apps\`)) || HeadersRegexp(\`Authorization\`, \`(?i)^Bearer ship_int_\`))"
+      priority: 90
+      entryPoints: [${T_ROUTER_EP}]
+      service: shipyard-backend${T_ROUTER_TLS}
 
     shipyard-api:
       rule: "Host(\`${T_API_DOMAIN}\`)"
-      entryPoints: [${T_ENTRYPOINT_HTTPS}]
-      service: shipyard-backend
-      tls:
-        certResolver: ${T_CERT_RESOLVER}
+      entryPoints: [${T_ROUTER_EP}]
+      service: shipyard-backend${T_ROUTER_TLS}
 
     shipyard-registry:
       rule: "Host(\`${T_REGISTRY_DOMAIN}\`)"
-      entryPoints: [${T_ENTRYPOINT_HTTPS}]
+      entryPoints: [${T_ROUTER_EP}]
       service: shipyard-backend
       middlewares:
-        - shipyard-registry-prefix
-      tls:
-        certResolver: ${T_CERT_RESOLVER}
+        - shipyard-registry-prefix${T_ROUTER_TLS}
 
     shipyard-fn-invoke:
       rule: "Host(\`${T_DOMAIN}\`) && PathPrefix(\`/fn/\`)"
-      entryPoints: [${T_ENTRYPOINT_HTTPS}]
-      service: shipyard-backend
-      tls:
-        certResolver: ${T_CERT_RESOLVER}
+      entryPoints: [${T_ROUTER_EP}]
+      service: shipyard-backend${T_ROUTER_TLS}
 
     shipyard-mqtt:
       rule: "Host(\`${T_DOMAIN}\`) && PathPrefix(\`/mqtt\`)"
-      entryPoints: [${T_ENTRYPOINT_HTTPS}]
+      entryPoints: [${T_ROUTER_EP}]
       service: shipyard-mqtt
       middlewares:
-        - shipyard-mqtt-strip
-      tls:
-        certResolver: ${T_CERT_RESOLVER}
+        - shipyard-mqtt-strip${T_ROUTER_TLS}
 
+${T_ANYHOST_ROUTERS}
     static-sites:
       rule: "HostRegexp(\`.+\`)"
       priority: 1
@@ -579,15 +695,60 @@ ${T_STATIC_TLS}
 TRAEFIK_CONF
 
     success "shipyard.yml rewritten — Traefik will hot-reload automatically"
-    info "  API domain:      ${T_API_DOMAIN}"
-    info "  Registry domain: ${T_REGISTRY_DOMAIN}"
-    info "  Backup saved to: ${TRAEFIK_DYNAMIC}.bak.*"
+    info "  Dashboard domain: ${T_DOMAIN}"
+    info "  API domain:       ${T_API_DOMAIN}"
+    info "  Registry domain:  ${T_REGISTRY_DOMAIN}"
+    info "  Backup saved to:  ${TRAEFIK_DYNAMIC}.bak.*"
 fi
 
-# ── Pull edge runtime image now so it's ready for first deploy ─────────────────
-if [[ -n "${EDGE_RUNTIME_IMAGE:-}" ]]; then
-    info "Pulling edge runtime image: ${EDGE_RUNTIME_IMAGE}..."
-    docker pull "${EDGE_RUNTIME_IMAGE}" || warn "Pull failed — will retry on next update"
+# ── Upgrade Shipyard images & restart stack ──────────────────────────────────
+if [[ "${RUN_IMAGE_UPDATE}" == "true" ]]; then
+    RESOLVED_TAG=""
+    if [[ -n "${TARGET_TAG}" && "${TARGET_TAG}" != "newest" && "${TARGET_TAG}" != "latest" ]]; then
+        RESOLVED_TAG="${TARGET_TAG}"
+    elif [[ -z "${TARGET_TAG}" && "${TAG:-}" == "edge" ]]; then
+        RESOLVED_TAG="edge"
+    else
+        info "Resolving latest published Shipyard release from Docker Hub..."
+        RESOLVED_TAG=$(curl -fsS --max-time 10 \
+            "https://hub.docker.com/v2/repositories/${DOCKERHUB_USER}/shipyard-backend/tags/?page_size=100&ordering=last_updated" 2>/dev/null \
+            | grep -oE '"name": ?"[0-9]+\.[0-9]+\.[0-9]+"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' \
+            | sort -t. -k1,1n -k2,2n -k3,3n | tail -1 || true)
+        if [[ -z "${RESOLVED_TAG}" ]]; then
+            warn "Could not reach Docker Hub — keeping current TAG='${TAG:-edge}'"
+            RESOLVED_TAG="${TAG:-edge}"
+        fi
+    fi
+
+    info "Updating Shipyard images to tag '${RESOLVED_TAG}'..."
+    upsert_env "TAG" "${RESOLVED_TAG}"
+    upsert_env "BACKEND_IMAGE" "${DOCKERHUB_USER}/shipyard-backend:${RESOLVED_TAG}"
+    upsert_env "FRONTEND_IMAGE" "${DOCKERHUB_USER}/shipyard-frontend:${RESOLVED_TAG}"
+    upsert_env "EDGE_RUNTIME_IMAGE" "${DOCKERHUB_USER}/shipyard-edge-runtime:${RESOLVED_TAG}"
+    upsert_env "SHIPYARD__EDGE_FUNCTIONS__RUNTIME_IMAGE" "${DOCKERHUB_USER}/shipyard-edge-runtime:${RESOLVED_TAG}"
+
+    set -a; source "${ENV_FILE}"; set +a
+
+    info "Pulling images and restarting stack..."
+    (cd "${INSTALL_DIR}" && docker compose pull && docker compose up -d --remove-orphans)
+    if [[ -n "${EDGE_RUNTIME_IMAGE:-}" ]]; then
+        docker pull "${EDGE_RUNTIME_IMAGE}" || warn "Edge runtime pull failed — will retry on next update"
+        docker service ls --filter name=shipyard-edge- --format "{{.Name}}" 2>/dev/null \
+            | while read -r svc; do
+                if [[ -n "${svc}" ]]; then
+                    docker service update --image "${EDGE_RUNTIME_IMAGE}" --with-registry-auth "${svc}" \
+                        && success "Updated edge service ${svc}" \
+                        || warn "Could not update edge service ${svc}"
+                fi
+            done
+    fi
+    success "Stack updated to '${RESOLVED_TAG}'"
+else
+    info "Skipping image pull/restart (--no-update specified)"
+    if [[ -n "${EDGE_RUNTIME_IMAGE:-}" ]]; then
+        info "Pulling edge runtime image: ${EDGE_RUNTIME_IMAGE}..."
+        docker pull "${EDGE_RUNTIME_IMAGE}" || warn "Pull failed — will retry on next update"
+    fi
 fi
 
 # ── Done ──────────────────────────────────────────────────────────────────────
