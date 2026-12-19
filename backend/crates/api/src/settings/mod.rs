@@ -1450,12 +1450,21 @@ async fn system_info(
     .map_err(|e| ApiAppError(AppError::Internal(format!("system info error: {e}"))))?;
 
     let swarm_nodes = state.docker.list_nodes().await.unwrap_or_default();
-    let (cluster, nodes) = crate::node_metrics::build_cluster_and_node_metrics(
+    let (cluster, mut nodes) = crate::node_metrics::build_cluster_and_node_metrics(
         &swarm_nodes,
         &local_report,
         &state.node_metrics,
         std::time::Instant::now(),
     );
+    if !swarm_nodes.is_empty() {
+        if let Ok(task_states) = state
+            .docker
+            .list_service_node_tasks(crate::node_metrics::METRICS_AGENT_SERVICE_NAME)
+            .await
+        {
+            crate::node_metrics::attach_agent_task_states(&mut nodes, &task_states);
+        }
+    }
 
     let info = SystemInfo {
         cpu_usage_pct: local_report.cpu_usage_pct,
@@ -1482,7 +1491,7 @@ async fn reconcile_metrics_agent(
     if !superadmin_bypass(&state.db, auth.user_id).await {
         return Err(ApiAppError(AppError::Forbidden("Superadmin access required".into())));
     }
-    let deployed = crate::node_metrics::reconcile_global_metrics_service(&state.docker, &state.config)
+    let deployed = crate::node_metrics::reconcile_global_metrics_service(&state.docker, &state.config, true)
         .await
         .map_err(|e| ApiAppError(AppError::Internal(format!("Failed to reconcile metrics agent: {e}"))))?;
     Ok(Json(ApiResponse::ok(serde_json::json!({
@@ -1529,12 +1538,20 @@ async fn system_info_stream(
             match snapshot {
                 Ok(local_report) => {
                     let swarm_nodes = docker.list_nodes().await.unwrap_or_default();
-                    let (cluster, nodes) = crate::node_metrics::build_cluster_and_node_metrics(
+                    let (cluster, mut nodes) = crate::node_metrics::build_cluster_and_node_metrics(
                         &swarm_nodes,
                         &local_report,
                         &node_metrics,
                         std::time::Instant::now(),
                     );
+                    if !swarm_nodes.is_empty() {
+                        if let Ok(task_states) = docker
+                            .list_service_node_tasks(crate::node_metrics::METRICS_AGENT_SERVICE_NAME)
+                            .await
+                        {
+                            crate::node_metrics::attach_agent_task_states(&mut nodes, &task_states);
+                        }
+                    }
 
                     let mut info = SystemInfo {
                         cpu_usage_pct: local_report.cpu_usage_pct,

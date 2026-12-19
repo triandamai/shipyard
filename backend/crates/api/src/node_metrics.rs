@@ -82,6 +82,10 @@ pub struct NodeMetricsSnapshot {
     pub uptime_secs: Option<u64>,
     pub disks: Vec<DiskInfo>,
     pub networks: Vec<NetInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_task_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_task_error: Option<String>,
 }
 
 /// Aggregated cluster-wide resource usage across all live Swarm nodes.
@@ -273,6 +277,8 @@ pub fn build_cluster_and_node_metrics(
             uptime_secs: Some(local_manager_report.uptime_secs),
             disks: local_manager_report.disks.clone(),
             networks: local_manager_report.networks.clone(),
+            agent_task_state: None,
+            agent_task_error: None,
         });
     } else {
         for node in swarm_nodes {
@@ -312,6 +318,8 @@ pub fn build_cluster_and_node_metrics(
                     uptime_secs: Some(report.uptime_secs),
                     disks: report.disks,
                     networks: report.networks,
+                    agent_task_state: None,
+                    agent_task_error: None,
                 });
             } else if is_local_manager {
                 snapshots.push(NodeMetricsSnapshot {
@@ -336,6 +344,8 @@ pub fn build_cluster_and_node_metrics(
                     uptime_secs: Some(local_manager_report.uptime_secs),
                     disks: local_manager_report.disks.clone(),
                     networks: local_manager_report.networks.clone(),
+                    agent_task_state: None,
+                    agent_task_error: None,
                 });
             } else {
                 // Worker (or remote manager) without a fresh agent report yet — expose static Swarm capacity.
@@ -359,6 +369,8 @@ pub fn build_cluster_and_node_metrics(
                     uptime_secs: None,
                     disks: Vec::new(),
                     networks: Vec::new(),
+                    agent_task_state: None,
+                    agent_task_error: None,
                 });
             }
         }
@@ -437,11 +449,321 @@ pub fn build_cluster_and_node_metrics(
     (cluster, snapshots)
 }
 
+/// Attach latest per-node Swarm task state/error diagnostics for `shipyard-node-metrics`.
+pub fn attach_agent_task_states(
+    snapshots: &mut [NodeMetricsSnapshot],
+    tasks: &std::collections::HashMap<String, (String, Option<String>)>,
+) {
+    for snap in snapshots {
+        if let Some((state, err)) = tasks.get(&snap.node_id) {
+            snap.agent_task_state = Some(state.clone());
+            snap.agent_task_error = err.clone();
+        }
+    }
+}
+
+/// Extract a public domain hostname from `http(s)://host[:port]/...`.
+/// Returns `None` for IP literals and container-local hostnames.
+fn extract_url_domain(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let host_port = after_scheme.split('/').next().unwrap_or("");
+    if host_port.starts_with('[') {
+        return None;
+    }
+    let host = host_port.split(':').next().unwrap_or("").trim();
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower == "backend"
+        || lower == "shipyard-backend"
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    Some(host.to_string())
+}
+
+/// Internal router mounted under `/api/internal`.
+pub fn internal_routes() -> axum::Router<AppState> {
+    axum::Router::new().route("/node-metrics", axum::routing::post(ingest_node_metrics))
+}
+
+fn push_unique_url(out: &mut Vec<String>, candidate: String) {
+    let trimmed = candidate.trim().trim_end_matches('/').to_string();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == &trimmed) {
+        out.push(trimmed);
+    }
+}
+
+fn normalize_metrics_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.ends_with("/node-metrics") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{trimmed}/internal/node-metrics"))
+    }
+}
+
+fn is_container_local_url(url: &str, backend_container: &str) -> bool {
+    let after_scheme = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))
+        .unwrap_or(url.trim());
+    let host_port = after_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let h = host.to_ascii_lowercase();
+    h.is_empty()
+        || h == backend_container.to_ascii_lowercase()
+        || h == "shipyard-backend"
+        || h == "backend"
+        || h == "localhost"
+        || h == "127.0.0.1"
+        || h == "0.0.0.0"
+}
+
+/// Extract `(api_base_url, frontend_base_url)` from Traefik dynamic config `shipyard.yml`.
+fn extract_traefik_shipyard_urls(yaml_content: &str) -> (Option<String>, Option<String>) {
+    fn parse_router(block: &str) -> Option<String> {
+        let mut host: Option<String> = None;
+        let mut is_https = false;
+        for raw_line in block.lines() {
+            let line = raw_line.trim();
+            if line.starts_with('#') || line.is_empty() {
+                continue;
+            }
+            if line.starts_with("tls:") || line.contains("websecure") {
+                is_https = true;
+            }
+            if host.is_none() && line.contains("Host(`") {
+                if let Some(start) = line.find("Host(`") {
+                    let rest = &line[start + 6..];
+                    if let Some(end) = rest.find("`)") {
+                        let candidate = rest[..end].trim();
+                        if !candidate.is_empty()
+                            && !candidate.contains('*')
+                            && !candidate.contains('+')
+                        {
+                            host = Some(candidate.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let h = host?;
+        let scheme = if is_https { "https" } else { "http" };
+        Some(format!("{scheme}://{h}"))
+    }
+
+    let mut in_routers = false;
+    let mut routers_indent: Option<usize> = None;
+    let mut current_name: Option<String> = None;
+    let mut current_indent: Option<usize> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut api_url: Option<String> = None;
+    let mut frontend_url: Option<String> = None;
+
+    let flush = |name: Option<String>,
+                 lines: &[&str],
+                 api_url: &mut Option<String>,
+                 frontend_url: &mut Option<String>| {
+        let Some(n) = name else { return };
+        let joined = lines.join("\n");
+        if n == "shipyard-api" && api_url.is_none() {
+            *api_url = parse_router(&joined);
+        } else if n == "shipyard-frontend" && frontend_url.is_none() {
+            *frontend_url = parse_router(&joined);
+        }
+    };
+
+    for line in yaml_content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+
+        if !in_routers {
+            if trimmed == "routers:" {
+                in_routers = true;
+                routers_indent = Some(indent);
+            }
+            continue;
+        }
+
+        if let Some(ri) = routers_indent {
+            if indent <= ri {
+                flush(current_name.take(), &current_lines, &mut api_url, &mut frontend_url);
+                current_lines.clear();
+                in_routers = trimmed == "routers:";
+                routers_indent = if in_routers { Some(indent) } else { None };
+                current_indent = None;
+                continue;
+            }
+        }
+
+        let is_new_router = match current_indent {
+            None => trimmed.ends_with(':'),
+            Some(ci) => indent == ci && trimmed.ends_with(':'),
+        };
+
+        if is_new_router {
+            flush(current_name.take(), &current_lines, &mut api_url, &mut frontend_url);
+            current_lines.clear();
+            current_indent = Some(indent);
+            current_name = Some(trimmed.trim_end_matches(':').trim().to_string());
+        } else if current_name.is_some() {
+            current_lines.push(line);
+        }
+    }
+    flush(current_name.take(), &current_lines, &mut api_url, &mut frontend_url);
+
+    (api_url, frontend_url)
+}
+
+fn format_host_for_url(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+fn extract_manager_host(addr: &str) -> Option<String> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next()?.trim()
+    } else if let Some((h, _port)) = trimmed.rsplit_once(':') {
+        if h.contains(':') {
+            trimmed
+        } else {
+            h.trim()
+        }
+    } else {
+        trimmed
+    };
+    let lower = host.to_ascii_lowercase();
+    if lower.is_empty() || lower == "0.0.0.0" || lower == "127.0.0.1" || lower == "localhost" {
+        return None;
+    }
+    Some(format_host_for_url(host))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_candidate_metrics_urls(
+    explicit_env: Option<&str>,
+    overlay_ip: Option<&str>,
+    runtime_api_url: Option<&str>,
+    env_api_domain: Option<&str>,
+    traefik_api_base: Option<&str>,
+    traefik_frontend_base: Option<&str>,
+    swarm_manager_addr: Option<&str>,
+    backend_container: &str,
+    backend_port: u16,
+) -> Vec<String> {
+    let mut urls: Vec<String> = Vec::new();
+
+    // 1. Explicit override(s) from SHIPYARD_METRICS_AGENT_URL (comma-separated)
+    if let Some(raw) = explicit_env {
+        for part in raw.split(',') {
+            if let Some(ep) = normalize_metrics_endpoint(part) {
+                push_unique_url(&mut urls, ep);
+            }
+        }
+    }
+
+    // 2. Direct Swarm overlay IP of shipyard-backend on the shared overlay network
+    if let Some(ip) = overlay_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        let host = format_host_for_url(ip);
+        push_unique_url(&mut urls, format!("http://{host}:{backend_port}/internal/node-metrics"));
+    }
+
+    // 3. Configured runtime_api_url (when not a container-local hostname)
+    if let Some(api) = runtime_api_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_container_local_url(api, backend_container) {
+            if let Some(ep) = normalize_metrics_endpoint(api) {
+                push_unique_url(&mut urls, ep);
+            }
+        }
+    }
+
+    // 4. SHIPYARD__API_DOMAIN env var (scheme inferred from runtime_api_url / traefik_api_base / https)
+    if let Some(domain) = env_api_domain.map(str::trim).filter(|s| !s.is_empty()) {
+        if domain.starts_with("http://") || domain.starts_with("https://") {
+            if !is_container_local_url(domain, backend_container) {
+                if let Some(ep) = normalize_metrics_endpoint(domain) {
+                    push_unique_url(&mut urls, ep);
+                }
+            }
+        } else {
+            let non_local_runtime_api = runtime_api_url
+                .map(str::trim)
+                .filter(|u| !u.is_empty() && !is_container_local_url(u, backend_container));
+            let scheme = if non_local_runtime_api.is_some_and(|u| u.starts_with("http://"))
+                || traefik_api_base.is_some_and(|u| u.trim().starts_with("http://"))
+            {
+                "http"
+            } else {
+                "https"
+            };
+            let base = format!("{scheme}://{domain}");
+            if !is_container_local_url(&base, backend_container) {
+                if let Some(ep) = normalize_metrics_endpoint(&base) {
+                    push_unique_url(&mut urls, ep);
+                }
+            }
+        }
+    }
+
+    // 5. Traefik API router URL from shipyard.yml
+    if let Some(api_base) = traefik_api_base.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ep) = normalize_metrics_endpoint(api_base) {
+            push_unique_url(&mut urls, ep);
+        }
+    }
+
+    // 6. Traefik frontend router URL from shipyard.yml (proxied via /api/internal/node-metrics)
+    if let Some(fe_base) = traefik_frontend_base.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = fe_base.trim_end_matches('/');
+        push_unique_url(&mut urls, format!("{base}/api/internal/node-metrics"));
+    }
+
+    // 7. Swarm manager advertise IP fallback
+    if let Some(addr) = swarm_manager_addr {
+        if let Some(mgr_host) = extract_manager_host(addr) {
+            push_unique_url(&mut urls, format!("http://{mgr_host}/api/internal/node-metrics"));
+            push_unique_url(&mut urls, format!("http://{mgr_host}:3000/api/internal/node-metrics"));
+        }
+    }
+
+    // 8. Local Compose container DNS fallback (works on the manager node)
+    push_unique_url(
+        &mut urls,
+        format!("http://{backend_container}:{backend_port}/internal/node-metrics"),
+    );
+
+    urls
+}
+
 /// Ensure the `shipyard-node-metrics` global Swarm service is deployed when Swarm is active.
 /// Returns `Ok(true)` if created/updated, `Ok(false)` if skipped or already up to date.
 pub async fn reconcile_global_metrics_service(
     docker: &Arc<dyn DockerEngine>,
     config: &AppConfig,
+    force: bool,
 ) -> Result<bool, String> {
     let swarm = docker.swarm_info().await.map_err(|e| e.to_string())?;
     if !swarm.is_manager {
@@ -480,19 +802,63 @@ pub async fn reconcile_global_metrics_service(
         return Ok(false);
     };
 
-    let metrics_url = format!(
-        "http://{}:{}/internal/node-metrics",
-        config.docker.backend_container, config.server.port
+    let overlay_ip = docker
+        .inspect_container_network_ip(&config.docker.backend_container, &config.traefik.network)
+        .await
+        .ok()
+        .flatten();
+
+    let traefik_yaml = match config.traefik.dynamic_config_dir.as_deref() {
+        Some(dir) if !dir.trim().is_empty() => {
+            let traefik_yml_path = format!("{}/shipyard.yml", dir.trim_end_matches('/'));
+            tokio::fs::read_to_string(&traefik_yml_path).await.ok()
+        }
+        _ => None,
+    };
+    let (traefik_api_base, traefik_frontend_base) = traefik_yaml
+        .as_deref()
+        .map(extract_traefik_shipyard_urls)
+        .unwrap_or((None, None));
+
+    let explicit_env = std::env::var("SHIPYARD_METRICS_AGENT_URL").ok();
+    let env_api_domain = std::env::var("SHIPYARD__API_DOMAIN").ok();
+    let swarm_manager_addr = docker.get_join_tokens().await.ok().map(|t| t.addr);
+
+    let urls = build_candidate_metrics_urls(
+        explicit_env.as_deref(),
+        overlay_ip.as_deref(),
+        config.edge_functions.runtime_api_url.as_deref(),
+        env_api_domain.as_deref(),
+        traefik_api_base.as_deref(),
+        traefik_frontend_base.as_deref(),
+        swarm_manager_addr.as_deref(),
+        &config.docker.backend_container,
+        config.server.port,
     );
+
+    let primary_url = urls
+        .first()
+        .cloned()
+        .unwrap_or_else(|| format!("http://{}:{}/internal/node-metrics", config.docker.backend_container, config.server.port));
     let token = derive_metrics_token(&config.auth.jwt_secret);
 
-    let env = vec![
+    let mut env = vec![
         "NODE_ID={{.Node.ID}}".to_string(),
         "NODE_HOSTNAME={{.Node.Hostname}}".to_string(),
-        format!("SHIPYARD_METRICS_URL={metrics_url}"),
+        format!("SHIPYARD_METRICS_URL={primary_url}"),
+        format!("SHIPYARD_METRICS_URLS={}", urls.join(",")),
         format!("SHIPYARD_METRICS_TOKEN={token}"),
         "METRICS_INTERVAL_SECS=5".to_string(),
     ];
+
+    if let Some(mgr_host) = swarm_manager_addr.as_deref().and_then(extract_manager_host) {
+        let bare = mgr_host.trim_start_matches('[').trim_end_matches(']');
+        if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+            if !ip.is_unspecified() && !ip.is_loopback() {
+                env.push(format!("SHIPYARD_METRICS_DIRECT_IP={ip}"));
+            }
+        }
+    }
 
     docker
         .ensure_global_metrics_service(
@@ -500,6 +866,7 @@ pub async fn reconcile_global_metrics_service(
             &image,
             &config.traefik.network,
             env,
+            force,
         )
         .await
         .map_err(|e| e.to_string())
@@ -507,8 +874,21 @@ pub async fn reconcile_global_metrics_service(
 
 /// Entrypoint for `shipyard metrics-agent` — runs inside the global Swarm service on every node.
 pub async fn run_metrics_agent() {
-    let url = std::env::var("SHIPYARD_METRICS_URL")
-        .unwrap_or_else(|_| "http://shipyard-backend:3001/internal/node-metrics".to_string());
+    let mut urls: Vec<String> = Vec::new();
+    if let Ok(multi) = std::env::var("SHIPYARD_METRICS_URLS") {
+        for part in multi.split(',') {
+            push_unique_url(&mut urls, part.to_string());
+        }
+    }
+    if urls.is_empty() {
+        let single = std::env::var("SHIPYARD_METRICS_URL")
+            .unwrap_or_else(|_| "http://shipyard-backend:3001/internal/node-metrics".to_string());
+        push_unique_url(&mut urls, single);
+    }
+    if urls.is_empty() {
+        urls.push("http://shipyard-backend:3001/internal/node-metrics".to_string());
+    }
+
     let token = std::env::var("SHIPYARD_METRICS_TOKEN").unwrap_or_default();
     let node_id = std::env::var("NODE_ID")
         .ok()
@@ -528,21 +908,46 @@ pub async fn run_metrics_agent() {
         .unwrap_or(5)
         .clamp(2, 60);
 
+    let direct_ip: Option<std::net::IpAddr> = std::env::var("SHIPYARD_METRICS_DIRECT_IP")
+        .ok()
+        .and_then(|s| s.trim().parse::<std::net::IpAddr>().ok())
+        .filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+
+    let user_agent = concat!("shipyard-metrics-agent/", env!("CARGO_PKG_VERSION"));
+    let normal_client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(4))
+        .user_agent(user_agent)
+        .build()
+        .expect("reqwest client");
+
+    let mut attempts: Vec<(String, reqwest::Client, String)> = Vec::new();
+    for url in &urls {
+        if let (Some(ip), Some(domain)) = (direct_ip, extract_url_domain(url)) {
+            if let Ok(direct_client) = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(4))
+                .user_agent(user_agent)
+                .resolve(&domain, std::net::SocketAddr::new(ip, 0))
+                .build()
+            {
+                attempts.push((format!("{url} [direct-ip={ip}]"), direct_client, url.clone()));
+            }
+        }
+        attempts.push((url.clone(), normal_client.clone(), url.clone()));
+    }
+
     tracing::info!(
         node_id = %node_id,
         hostname = %hostname,
-        target = %url,
+        targets = %attempts.iter().map(|(label, _, _)| label.as_str()).collect::<Vec<_>>().join(", "),
         interval_secs,
         "Starting Shipyard Swarm node metrics agent"
     );
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-        .expect("reqwest client");
-
     let mut sys = sysinfo::System::new();
     let mut consecutive_failures: u32 = 0;
+    let mut preferred_idx: usize = 0;
 
     loop {
         let nid = node_id.clone();
@@ -575,39 +980,52 @@ pub async fn run_metrics_agent() {
         };
         sys = next_sys;
 
-        let res = client
-            .post(&url)
-            .bearer_auth(&token)
-            .json(&report)
-            .send()
-            .await;
+        let mut delivered = false;
+        let mut last_err = String::new();
+        let count = attempts.len();
 
-        match res {
-            Ok(resp) if resp.status().is_success() => {
-                if consecutive_failures > 0 {
-                    tracing::info!("metrics-agent reconnected to {url}");
+        for offset in 0..count {
+            let idx = (preferred_idx + offset) % count;
+            let (label, client, actual_url) = &attempts[idx];
+            match client
+                .post(actual_url)
+                .bearer_auth(&token)
+                .json(&report)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if offset > 0 {
+                        tracing::info!(
+                            previous = %attempts[preferred_idx].0,
+                            active = %label,
+                            "metrics-agent switched active ingestion endpoint"
+                        );
+                        preferred_idx = idx;
+                    } else if consecutive_failures > 0 {
+                        tracing::info!("metrics-agent reconnected to {label}");
+                    }
                     consecutive_failures = 0;
+                    delivered = true;
+                    break;
+                }
+                Ok(resp) => {
+                    last_err = format!("{label} returned HTTP {}", resp.status());
+                }
+                Err(e) => {
+                    last_err = format!("{label}: {e}");
                 }
             }
-            Ok(resp) => {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                if consecutive_failures == 1 || consecutive_failures % 12 == 0 {
-                    tracing::warn!(
-                        status = %resp.status(),
-                        failures = consecutive_failures,
-                        "metrics-agent failed to push snapshot to {url}"
-                    );
-                }
-            }
-            Err(e) => {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                if consecutive_failures == 1 || consecutive_failures % 12 == 0 {
-                    tracing::warn!(
-                        error = %e,
-                        failures = consecutive_failures,
-                        "metrics-agent request error posting to {url}"
-                    );
-                }
+        }
+
+        if !delivered {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            if consecutive_failures == 1 || consecutive_failures % 12 == 0 {
+                tracing::warn!(
+                    failures = consecutive_failures,
+                    last_error = %last_err,
+                    "metrics-agent failed to push snapshot to any configured endpoint"
+                );
             }
         }
 
@@ -728,5 +1146,83 @@ mod tests {
         assert!(!nodes[2].live);
         assert_eq!(nodes[2].cpu_cores, Some(2));
         assert_eq!(nodes[2].memory_total_mb, Some(4096));
+    }
+
+    #[test]
+    fn extracts_api_and_frontend_urls_from_traefik_shipyard_yml() {
+        let yaml = r#"
+http:
+  routers:
+    shipyard-frontend:
+      rule: "Host(`infra.nomi.build`)"
+      entryPoints: [websecure]
+      service: shipyard-frontend
+      tls:
+        certResolver: letsencrypt
+
+    shipyard-api:
+      rule: "Host(`api-infra.nomi.build`)"
+      entryPoints: [websecure]
+      service: shipyard-backend
+      tls:
+        certResolver: letsencrypt
+
+    static-sites:
+      rule: "HostRegexp(`.+`)"
+      priority: 1
+      entryPoints: [websecure]
+      service: nginx-static
+      tls: {}
+  services:
+    shipyard-frontend:
+      loadBalancer:
+        servers:
+          - url: "http://shipyard-frontend:3000"
+"#;
+        let (api_url, fe_url) = extract_traefik_shipyard_urls(yaml);
+        assert_eq!(api_url.as_deref(), Some("https://api-infra.nomi.build"));
+        assert_eq!(fe_url.as_deref(), Some("https://infra.nomi.build"));
+    }
+
+    #[test]
+    fn candidate_urls_prioritize_overlay_and_external_over_container_dns() {
+        let urls = build_candidate_metrics_urls(
+            None,
+            Some("10.0.1.5"),
+            Some("http://shipyard-backend:3001"),
+            Some("api-infra.nomi.build"),
+            Some("https://api-infra.nomi.build"),
+            Some("https://infra.nomi.build"),
+            Some("203.0.113.10:2377"),
+            "shipyard-backend",
+            3001,
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "http://10.0.1.5:3001/internal/node-metrics",
+                "https://api-infra.nomi.build/internal/node-metrics",
+                "https://infra.nomi.build/api/internal/node-metrics",
+                "http://203.0.113.10/api/internal/node-metrics",
+                "http://203.0.113.10:3000/api/internal/node-metrics",
+                "http://shipyard-backend:3001/internal/node-metrics",
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_url_domain_identifies_public_hostnames_only() {
+        assert_eq!(
+            extract_url_domain("https://api-infra.nomi.build/internal/node-metrics").as_deref(),
+            Some("api-infra.nomi.build")
+        );
+        assert_eq!(
+            extract_url_domain("http://infra.nomi.build:8080/api/internal/node-metrics").as_deref(),
+            Some("infra.nomi.build")
+        );
+        assert_eq!(extract_url_domain("http://10.0.1.5:3001/internal/node-metrics"), None);
+        assert_eq!(extract_url_domain("http://[::1]:3001/internal/node-metrics"), None);
+        assert_eq!(extract_url_domain("http://shipyard-backend:3001/internal/node-metrics"), None);
+        assert_eq!(extract_url_domain("http://localhost:3001/internal/node-metrics"), None);
     }
 }
