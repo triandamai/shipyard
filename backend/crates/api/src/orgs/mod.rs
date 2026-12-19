@@ -73,6 +73,8 @@ pub struct OrgResponse {
     /// Integration that manages this org (e.g. "nomi"); null for orgs created in the dashboard.
     pub integration: Option<String>,
     pub labels: shipyard_db::labels::Labels,
+    /// Calling user's direct membership role, or None when accessed via superadmin/staff privileges.
+    pub my_role: Option<String>,
 }
 
 impl From<Organization> for OrgResponse {
@@ -85,6 +87,7 @@ impl From<Organization> for OrgResponse {
             created_at: o.created_at,
             integration: o.integration,
             labels: o.labels.0,
+            my_role: o.my_role,
         }
     }
 }
@@ -436,17 +439,19 @@ async fn list_orgs(
 ) -> Result<Json<ApiResponse<Vec<OrgResponse>>>, ApiAppError> {
     let orgs: Vec<Organization> = if crate::admin::is_admin_or_superadmin(&state.db, auth.user_id).await {
         sqlx::query_as::<_, Organization>(
-            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, COALESCE(o.labels, '{}'::jsonb) AS labels
+            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, COALESCE(o.labels, '{}'::jsonb) AS labels, m.role::text AS my_role
              FROM organizations o
              LEFT JOIN integrations i ON i.id = o.integration_id
-             ORDER BY o.name ASC",
+             LEFT JOIN org_members m ON m.org_id = o.id AND m.user_id = $1
+             ORDER BY (m.user_id IS NOT NULL) DESC, o.name ASC",
         )
+        .bind(auth.user_id)
         .fetch_all(&state.db)
         .await
         .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?
     } else {
         sqlx::query_as::<_, Organization>(
-            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, COALESCE(o.labels, '{}'::jsonb) AS labels
+            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, COALESCE(o.labels, '{}'::jsonb) AS labels, m.role::text AS my_role
              FROM organizations o
              LEFT JOIN integrations i ON i.id = o.integration_id
              INNER JOIN org_members m ON m.org_id = o.id
@@ -620,7 +625,9 @@ async fn create_org(
         }));
     state.mqtt.publish_status(&topic, &payload).await.ok();
 
-    Ok((StatusCode::CREATED, Json(ApiResponse::ok(OrgResponse::from(org)))))
+    let mut resp = OrgResponse::from(org);
+    resp.my_role = Some("owner".to_string());
+    Ok((StatusCode::CREATED, Json(ApiResponse::ok(resp))))
 }
 
 async fn get_org(
@@ -630,19 +637,27 @@ async fn get_org(
 ) -> Result<Json<ApiResponse<OrgResponse>>, ApiAppError> {
     let org: Organization = if let Ok(id) = Uuid::parse_str(&id_or_slug) {
         sqlx::query_as::<_, Organization>(
-            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, o.labels
-             FROM organizations o LEFT JOIN integrations i ON i.id = o.integration_id WHERE o.id = $1",
+            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, COALESCE(o.labels, '{}'::jsonb) AS labels, m.role::text AS my_role
+             FROM organizations o
+             LEFT JOIN integrations i ON i.id = o.integration_id
+             LEFT JOIN org_members m ON m.org_id = o.id AND m.user_id = $2
+             WHERE o.id = $1",
         )
         .bind(id)
+        .bind(auth.user_id)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?
     } else {
         sqlx::query_as::<_, Organization>(
-            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, o.labels
-             FROM organizations o LEFT JOIN integrations i ON i.id = o.integration_id WHERE o.slug = $1",
+            "SELECT o.id, o.name, o.slug, o.plan_id, o.created_at, i.name AS integration, COALESCE(o.labels, '{}'::jsonb) AS labels, m.role::text AS my_role
+             FROM organizations o
+             LEFT JOIN integrations i ON i.id = o.integration_id
+             LEFT JOIN org_members m ON m.org_id = o.id AND m.user_id = $2
+             WHERE o.slug = $1",
         )
         .bind(&id_or_slug)
+        .bind(auth.user_id)
         .fetch_optional(&state.db)
         .await
         .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?

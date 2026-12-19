@@ -31,6 +31,10 @@ pub struct Organization {
     pub integration: Option<String>,
     #[sqlx(default)]
     pub labels: sqlx::types::Json<crate::labels::Labels>,
+    /// Calling user's direct membership role ("owner", "admin", "member", "viewer"),
+    /// or None when visible via superadmin/staff global access.
+    #[sqlx(default)]
+    pub my_role: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

@@ -13,6 +13,7 @@
 		PanelLeftClose, PanelLeftOpen, Search, ChevronRight, ArrowLeft
 	} from '@lucide/svelte';
 	import { NavRail, NavDrawer, Button } from '$lib/components/ui';
+	import OrgSwitcher from '$lib/components/OrgSwitcher.svelte';
 	import PanelContainer from '$lib/components/PanelContainer.svelte';
 
 	let { children } = $props();
@@ -233,6 +234,7 @@
 						<span class="cmd-label">Search admin…</span>
 						<kbd class="cmd-kbd">⌘K</kbd>
 					</button>
+					<OrgSwitcher variant="topbar" label="Jump to Org" />
 					<Button
 						variant="ghost"
 						size="icon"
