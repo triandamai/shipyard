@@ -4,7 +4,7 @@
 	"version": "0.0.1",
 	"type": "module",
 	"scripts": {
-		"sync-scripts": "node -e \"const fs=require('node:fs'),path=require('node:path');for(const f of ['install.sh','worker-setup.sh','update.sh','patch.sh']){const src=path.resolve('..','scripts',f);if(fs.existsSync(src))fs.copyFileSync(src,path.resolve('static',f));}\"",
+		"sync-scripts": "node -e \"const fs=require('node:fs'),path=require('node:path');for(const f of ['install.sh','worker-setup.sh','update.sh','patch.sh','uninstall.sh']){const src=path.resolve('..','scripts',f);if(fs.existsSync(src))fs.copyFileSync(src,path.resolve('static',f));}\"",
 		"dev": "npm run sync-scripts && vite dev",
 		"build": "npm run sync-scripts && vite build",
 		"preview": "npm run build && wrangler dev",

@@ -1132,6 +1132,7 @@ async fn write_shipyard_traefik_config(
     };
     let static_entrypoints = if is_https { entrypoint_https } else { entrypoint_http };
     let static_tls = if is_https { "      tls: {}" } else { "" };
+    let anyhost_routers = render_anyhost_integration_routers(is_https, entrypoint_http, entrypoint_https);
 
     let content = format!(
         r#"http:
@@ -1177,7 +1178,7 @@ async fn write_shipyard_traefik_config(
       middlewares:
         - shipyard-mqtt-strip{router_tls}
 
-    static-sites:
+{anyhost_routers}    static-sites:
       rule: "HostRegexp(`.+`)"
       priority: 1
       entryPoints: [{static_entrypoints}]
@@ -1244,12 +1245,12 @@ async fn write_shipyard_traefik_config(
         // If shipyard.yml already exists, ensure shipyard-error-pages does not intercept 404s
         // (while never leaving `errors.status:` empty, which causes Traefik v3 to reject the file).
         if let Ok(existing) = tokio::fs::read_to_string(&dest).await {
-            let updated = repair_existing_traefik_error_pages(&existing);
+            let updated = repair_existing_traefik_config(&existing, entrypoint_http, entrypoint_https);
             if updated != existing {
                 if let Err(e) = tokio::fs::write(&dest, updated).await {
-                    tracing::warn!("Could not update traefik error pages in '{dest}': {e}");
+                    tracing::warn!("Could not update traefik dynamic config '{dest}': {e}");
                 } else {
-                    tracing::info!("Updated Traefik dynamic config error pages in: {dest}");
+                    tracing::info!("Repaired Traefik dynamic config in: {dest}");
                 }
             }
         }
@@ -1260,6 +1261,67 @@ async fn write_shipyard_traefik_config(
         Ok(_) => tracing::info!("Traefik dynamic config written (bootstrap): {dest}"),
         Err(e) => tracing::warn!("Could not write traefik config '{dest}': {e}"),
     }
+}
+
+const ANYHOST_INTEGRATION_RULE: &str =
+    r#"PathPrefix(`/openapi/v1/`) || Path(`/openapi/v1`) || Path(`/internal/node-metrics`) || Path(`/api/internal/node-metrics`) || HeadersRegexp(`Authorization`, `(?i)^Bearer ship_(int_)?[A-Za-z0-9_-]+`)"#;
+
+fn render_anyhost_integration_routers(
+    is_https: bool,
+    entrypoint_http: &str,
+    entrypoint_https: &str,
+) -> String {
+    if is_https {
+        format!(
+            "    shipyard-integration-anyhost:\n      rule: \"{ANYHOST_INTEGRATION_RULE}\"\n      priority: 5\n      entryPoints: [{entrypoint_https}]\n      service: shipyard-backend\n      tls: {{}}\n\n    shipyard-integration-anyhost-http:\n      rule: \"{ANYHOST_INTEGRATION_RULE}\"\n      priority: 5\n      entryPoints: [{entrypoint_http}]\n      service: shipyard-backend\n\n"
+        )
+    } else {
+        format!(
+            "    shipyard-integration-anyhost:\n      rule: \"{ANYHOST_INTEGRATION_RULE}\"\n      priority: 5\n      entryPoints: [{entrypoint_http}]\n      service: shipyard-backend\n\n"
+        )
+    }
+}
+
+fn repair_existing_traefik_config(
+    existing: &str,
+    entrypoint_http: &str,
+    entrypoint_https: &str,
+) -> String {
+    let mut updated = repair_existing_traefik_error_pages(existing);
+
+    if !updated.contains("shipyard-error-backend:") && updated.contains("nginx-static:") {
+        if let Some(mw_idx) = updated.find("\n  middlewares:\n") {
+            let backend_svc = "\n    shipyard-error-backend:\n      loadBalancer:\n        servers:\n          - url: \"http://shipyard-backend:3001\"\n";
+            updated.insert_str(mw_idx, backend_svc);
+        }
+    }
+
+    if updated.contains("shipyard-error-backend:") && updated.contains("      errors:\n") {
+        if let Some(err_idx) = updated.find("      errors:\n") {
+            let prefix = &updated[..err_idx];
+            let suffix = &updated[err_idx..];
+            if suffix.contains("\n        service: nginx-static") {
+                let fixed_suffix = suffix.replacen(
+                    "\n        service: nginx-static",
+                    "\n        service: shipyard-error-backend",
+                    1,
+                );
+                updated = format!("{prefix}{fixed_suffix}");
+            }
+        }
+    }
+
+    if !updated.contains("shipyard-integration-anyhost:") && updated.contains("\n    static-sites:\n") {
+        let is_https = updated.contains("certResolver:") || updated.contains(entrypoint_https);
+        let routers = render_anyhost_integration_routers(is_https, entrypoint_http, entrypoint_https);
+        updated = updated.replacen(
+            "\n    static-sites:\n",
+            &format!("\n{routers}    static-sites:\n"),
+            1,
+        );
+    }
+
+    updated
 }
 
 fn repair_existing_traefik_error_pages(existing: &str) -> String {
@@ -1279,7 +1341,7 @@ fn repair_existing_traefik_error_pages(existing: &str) -> String {
 
 #[cfg(test)]
 mod traefik_repair_tests {
-    use super::repair_existing_traefik_error_pages;
+    use super::{repair_existing_traefik_config, repair_existing_traefik_error_pages};
 
     #[test]
     fn repairs_sole_404_or_empty_status_list() {
@@ -1300,6 +1362,79 @@ mod traefik_repair_tests {
             repair_existing_traefik_error_pages(with_502_and_404),
             "      errors:\n        status:\n          - \"502-504\"\n        service: shipyard-error-backend\n"
         );
+    }
+
+    #[test]
+    fn repairs_legacy_shipyard_yml_with_anyhost_integration_and_error_backend() {
+        let legacy = r#"http:
+  routers:
+    shipyard-frontend:
+      rule: "Host(`infra.nomi.build`)"
+      entryPoints: [websecure]
+      service: shipyard-frontend
+      tls:
+        certResolver: letsencrypt
+
+    shipyard-api:
+      rule: "Host(`api-infra.nomi.build`)"
+      entryPoints: [websecure]
+      service: shipyard-backend
+      tls:
+        certResolver: letsencrypt
+
+    shipyard-registry:
+      rule: "Host(`registry.nomi.build`)"
+      entryPoints: [websecure]
+      service: shipyard-backend
+      middlewares:
+        - shipyard-registry-prefix
+      tls:
+        certResolver: letsencrypt
+
+    static-sites:
+      rule: "HostRegexp(`.+`)"
+      priority: 1
+      entryPoints: [websecure]
+      service: nginx-static
+      tls: {}
+
+  services:
+    shipyard-frontend:
+      loadBalancer:
+        servers:
+          - url: "http://shipyard-frontend:3000"
+
+    shipyard-backend:
+      loadBalancer:
+        servers:
+          - url: "http://shipyard-backend:3001"
+
+    nginx-static:
+      loadBalancer:
+        servers:
+          - url: "http://shipyard-nginx-static:80"
+
+  middlewares:
+    shipyard-registry-prefix:
+      addPrefix:
+        prefix: "/registry"
+
+    shipyard-error-pages:
+      errors:
+        status:
+        service: nginx-static
+        query: "/_errors/{status}.html"
+"#;
+
+        let repaired_once = repair_existing_traefik_config(legacy, "web", "websecure");
+        assert!(repaired_once.contains("shipyard-integration-anyhost:"));
+        assert!(repaired_once.contains("shipyard-integration-anyhost-http:"));
+        assert!(repaired_once.contains("shipyard-error-backend:"));
+        assert!(repaired_once.contains("        status:\n          - \"502-504\"\n        service: shipyard-error-backend"));
+        assert!(repaired_once.find("shipyard-integration-anyhost:").unwrap() < repaired_once.find("    static-sites:").unwrap());
+
+        let repaired_twice = repair_existing_traefik_config(&repaired_once, "web", "websecure");
+        assert_eq!(repaired_twice, repaired_once);
     }
 }
 
