@@ -547,12 +547,12 @@ async fn async_main() {
             // Brief delay so the HTTP listener is ready before agents post their first snapshot.
             tokio::time::sleep(Duration::from_secs(3)).await;
             loop {
-                match node_metrics::reconcile_global_metrics_service(&nm_docker, &nm_config).await {
+                match node_metrics::reconcile_global_metrics_service(&nm_docker, &nm_config, false).await {
                     Ok(true) => tracing::info!("Reconciled global Swarm service '{}'", node_metrics::METRICS_AGENT_SERVICE_NAME),
                     Ok(false) => {}
                     Err(e) => tracing::debug!(error = %e, "Node metrics global service reconciliation skipped/failed"),
                 }
-                tokio::time::sleep(Duration::from_secs(300)).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
     }

@@ -251,6 +251,15 @@ pub trait DockerEngine: Send + Sync {
     /// Inspect a container by name or ID and return its configured image reference, if found.
     async fn inspect_container_image(&self, container_name: &str) -> AppResult<Option<String>>;
 
+    /// Inspect a container by name or ID and return its IPv4/IPv6 address on `network`, if attached.
+    async fn inspect_container_network_ip(
+        &self,
+        _container_name: &str,
+        _network: &str,
+    ) -> AppResult<Option<String>> {
+        Ok(None)
+    }
+
     /// Ensure a global-mode Swarm service exists (creating or updating it as needed)
     /// to run the Shipyard node metrics agent on every Swarm node.
     /// Returns `Ok(true)` if the service was created or updated, `Ok(false)` if already up to date.
@@ -260,7 +269,16 @@ pub trait DockerEngine: Send + Sync {
         image: &str,
         network: &str,
         env: Vec<String>,
+        force: bool,
     ) -> AppResult<bool>;
+
+    /// Return the most recent Swarm task `(state, error)` per `NodeID` for `service_name`.
+    async fn list_service_node_tasks(
+        &self,
+        _service_name: &str,
+    ) -> AppResult<std::collections::HashMap<String, (String, Option<String>)>> {
+        Ok(std::collections::HashMap::new())
+    }
 
     /// Return the swarm join tokens (worker + manager) and the advertise address.
     /// Returns an error if this node is not a swarm manager.
@@ -2136,14 +2154,41 @@ impl DockerEngine for BollardDockerEngine {
         }
     }
 
+    async fn inspect_container_network_ip(
+        &self,
+        container_name: &str,
+        network: &str,
+    ) -> AppResult<Option<String>> {
+        let path = format!("/v1.45/containers/{container_name}/json");
+        match BollardDockerEngine::raw_unix_request("GET", &path, None).await {
+            Ok(body) => {
+                let v: serde_json::Value = serde_json::from_str(&body)
+                    .map_err(|e| AppError::Docker(format!("Failed to parse container inspect: {e}")))?;
+                let ip = v["NetworkSettings"]["Networks"][network]["IPAddress"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                Ok(ip)
+            }
+            Err(AppError::Docker(msg))
+                if msg.contains("404") || msg.to_lowercase().contains("no such container") =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     async fn ensure_global_metrics_service(
         &self,
         service_name: &str,
         image: &str,
         network: &str,
         env: Vec<String>,
+        force: bool,
     ) -> AppResult<bool> {
-        let desired_spec = serde_json::json!({
+        let mut desired_spec = serde_json::json!({
             "Name": service_name,
             "Labels": {
                 "shipyard.managed": "true",
@@ -2195,6 +2240,7 @@ impl DockerEngine for BollardDockerEngine {
 
                 let existing_id = existing["ID"].as_str().unwrap_or(service_name);
                 let version = existing["Version"]["Index"].as_u64().unwrap_or(0);
+                let existing_force = existing["Spec"]["TaskTemplate"]["ForceUpdate"].as_u64().unwrap_or(0);
                 let existing_image = existing["Spec"]["TaskTemplate"]["ContainerSpec"]["Image"]
                     .as_str()
                     .unwrap_or("");
@@ -2208,24 +2254,117 @@ impl DockerEngine for BollardDockerEngine {
                 let existing_image_base = existing_image.split('@').next().unwrap_or(existing_image);
                 let desired_image_base = image.split('@').next().unwrap_or(image);
 
-                if is_global && existing_image_base == desired_image_base && existing_env == env {
+                if !force && is_global && existing_image_base == desired_image_base && existing_env == env {
                     return Ok(false);
                 }
+
+                desired_spec["TaskTemplate"]["ForceUpdate"] = serde_json::json!(if force {
+                    existing_force.saturating_add(1)
+                } else {
+                    existing_force
+                });
 
                 let update_path = format!("/v1.45/services/{existing_id}/update?version={version}");
                 let payload = serde_json::to_string(&desired_spec)
                     .map_err(|e| AppError::Docker(format!("Failed to serialize metrics service spec: {e}")))?;
-                BollardDockerEngine::raw_unix_request("POST", &update_path, Some(&payload)).await?;
-                Ok(true)
+                match BollardDockerEngine::raw_unix_request("POST", &update_path, Some(&payload)).await {
+                    Ok(_) => Ok(true),
+                    Err(AppError::Docker(msg))
+                        if msg.to_lowercase().contains("cannot be used with services") =>
+                    {
+                        desired_spec["TaskTemplate"]["Networks"] = serde_json::json!([]);
+                        let retry_payload = serde_json::to_string(&desired_spec)
+                            .map_err(|e| AppError::Docker(format!("Failed to serialize metrics service spec: {e}")))?;
+                        BollardDockerEngine::raw_unix_request("POST", &update_path, Some(&retry_payload)).await?;
+                        Ok(true)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(AppError::Docker(msg)) if msg.contains("404") || msg.to_lowercase().contains("not found") => {
                 let payload = serde_json::to_string(&desired_spec)
                     .map_err(|e| AppError::Docker(format!("Failed to serialize metrics service spec: {e}")))?;
-                BollardDockerEngine::raw_unix_request("POST", "/v1.45/services/create", Some(&payload)).await?;
-                Ok(true)
+                match BollardDockerEngine::raw_unix_request("POST", "/v1.45/services/create", Some(&payload)).await {
+                    Ok(_) => Ok(true),
+                    Err(AppError::Docker(msg))
+                        if msg.to_lowercase().contains("cannot be used with services") =>
+                    {
+                        desired_spec["TaskTemplate"]["Networks"] = serde_json::json!([]);
+                        let retry_payload = serde_json::to_string(&desired_spec)
+                            .map_err(|e| AppError::Docker(format!("Failed to serialize metrics service spec: {e}")))?;
+                        BollardDockerEngine::raw_unix_request("POST", "/v1.45/services/create", Some(&retry_payload)).await?;
+                        Ok(true)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(e),
         }
+    }
+
+    async fn list_service_node_tasks(
+        &self,
+        service_name: &str,
+    ) -> AppResult<std::collections::HashMap<String, (String, Option<String>)>> {
+        let mut out: std::collections::HashMap<String, (bool, String, String, Option<String>)> =
+            std::collections::HashMap::new();
+        let filters = serde_json::json!({ "service": [service_name] }).to_string();
+        let encoded = filters
+            .replace('%', "%25")
+            .replace('{', "%7B")
+            .replace('}', "%7D")
+            .replace('[', "%5B")
+            .replace(']', "%5D")
+            .replace('"', "%22")
+            .replace(':', "%3A")
+            .replace(',', "%2C")
+            .replace(' ', "%20");
+        let path = format!("/v1.45/tasks?filters={encoded}");
+        let body = match BollardDockerEngine::raw_unix_request("GET", &path, None).await {
+            Ok(b) => b,
+            Err(AppError::Docker(msg))
+                if msg.contains("404")
+                    || msg.contains("503")
+                    || msg.to_lowercase().contains("not a swarm manager")
+                    || msg.to_lowercase().contains("not found") =>
+            {
+                return Ok(std::collections::HashMap::new());
+            }
+            Err(e) => return Err(e),
+        };
+
+        let tasks: Vec<serde_json::Value> = serde_json::from_str(&body)
+            .map_err(|e| AppError::Docker(format!("Failed to parse task list: {e}")))?;
+
+        for task in tasks {
+            let node_id = task["NodeID"].as_str().unwrap_or("").trim();
+            if node_id.is_empty() {
+                continue;
+            }
+            let desired_running = task["DesiredState"].as_str().unwrap_or("") == "running";
+            let state = task["Status"]["State"].as_str().unwrap_or("unknown").to_string();
+            let updated_at = task["UpdatedAt"].as_str().unwrap_or("").to_string();
+            let err = task["Status"]["Err"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            let should_replace = match out.get(node_id) {
+                None => true,
+                Some((prev_running, prev_updated, _, _)) => {
+                    (desired_running, updated_at.as_str()) > (*prev_running, prev_updated.as_str())
+                }
+            };
+            if should_replace {
+                out.insert(node_id.to_string(), (desired_running, updated_at, state, err));
+            }
+        }
+
+        Ok(out
+            .into_iter()
+            .map(|(node_id, (_, _, state, err))| (node_id, (state, err)))
+            .collect())
     }
 
     async fn get_join_tokens(&self) -> AppResult<SwarmJoinTokens> {

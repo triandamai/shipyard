@@ -33,7 +33,11 @@ pub fn make_auth_rate_limiter() -> SharedRateLimiter {
 /// arrives from Traefik's IP and would otherwise share one bucket with the
 /// dashboard API and turn into 429 JSON instead of the page.
 pub fn is_exempt(path: &str) -> bool {
-    path == "/_dormant" || path.starts_with("/_errors/")
+    path == "/_dormant"
+        || path.starts_with("/_errors/")
+        || path == "/internal/node-metrics"
+        || path == "/api/internal/node-metrics"
+        || path == "/internal/mqtt/auth"
 }
 
 /// Axum middleware: rejects requests from IPs that exceed the rate limit.
@@ -70,6 +74,9 @@ mod tests {
     fn dormant_and_error_pages_are_exempt() {
         assert!(is_exempt("/_dormant"));
         assert!(is_exempt("/_errors/503.html"));
+        assert!(is_exempt("/internal/node-metrics"));
+        assert!(is_exempt("/api/internal/node-metrics"));
+        assert!(is_exempt("/internal/mqtt/auth"));
         assert!(!is_exempt("/api/projects"));
         assert!(!is_exempt("/_dormantx"));
         assert!(!is_exempt("/health"));

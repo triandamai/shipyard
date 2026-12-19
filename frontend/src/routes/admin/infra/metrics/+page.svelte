@@ -36,6 +36,8 @@
 		uptime_secs: number | null;
 		disks: DiskInfo[];
 		networks: NetInfo[];
+		agent_task_state?: string | null;
+		agent_task_error?: string | null;
 	}
 	interface ClusterMetricsSummary {
 		total_nodes: number;
@@ -498,7 +500,14 @@
 			</div>
 		{:else if selectedNode && !selectedNode.live}
 			<InlineAlert tone="warning">
-				No live metrics received from <strong>{selectedNode.hostname}</strong> yet. Shipyard runs a global Swarm service (<code>shipyard-node-metrics</code>) on every node — click <strong>Sync Metrics Agent</strong> if this worker just joined.
+				<div>
+					No live metrics received from <strong>{selectedNode.hostname}</strong> yet. Shipyard runs a global Swarm service (<code>shipyard-node-metrics</code>) on every node — click <strong>Sync Metrics Agent</strong> if this worker just joined.
+					{#if selectedNode.agent_task_state}
+						<div style="margin-top: 6px; font-size: 0.8125rem;">
+							Agent task status: <code>{selectedNode.agent_task_state}</code>{#if selectedNode.agent_task_error} — <code>{selectedNode.agent_task_error}</code>{/if}
+						</div>
+					{/if}
+				</div>
 			</InlineAlert>
 			<div class="metrics-grid">
 				<div class="metric-card">

@@ -118,6 +118,8 @@ pub fn api_router() -> Router<AppState> {
         .nest("/internal", edge_functions::internal_routes())
         // Internal: node agent callbacks — /internal/node-agent/...
         .nest("/internal", alerts::internal_routes())
+        // Internal: Swarm node metrics ingestion — /api/internal/node-metrics
+        .nest("/internal", crate::node_metrics::internal_routes())
         // Plans — GET /plans (public, no auth)
         .merge(plans::routes())
         // Artifactory — /orgs/:org_id/registry/...
