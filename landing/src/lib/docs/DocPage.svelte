@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { PAGES, SITE_URL, type Doc } from './index';
+	import { page } from '$app/state';
+	import { PAGES, type Doc } from './index';
 	import '$lib/styles/docs.css';
 
 	interface Props {
@@ -9,6 +10,9 @@
 		markdown: string;
 	}
 	let { doc, markdown }: Props = $props();
+
+	const origin = $derived(page.url.origin);
+	const host = $derived(page.url.host);
 
 	let active = $state('');
 	let copied = $state(false);
@@ -76,12 +80,12 @@
 <svelte:head>
 	<title>{doc.title} · Shipyard docs</title>
 	<meta name="description" content={doc.description} />
-	<link rel="canonical" href="{SITE_URL}{doc.path}" />
+	<link rel="canonical" href="{origin}{doc.path}" />
 	<link rel="alternate" type="text/markdown" href={doc.mdPath} title="{doc.title} (Markdown)" />
 	<link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt" />
 	<meta property="og:title" content="{doc.title} · Shipyard docs" />
 	<meta property="og:description" content={doc.description} />
-	<meta property="og:url" content="{SITE_URL}{doc.path}" />
+	<meta property="og:url" content="{origin}{doc.path}" />
 </svelte:head>
 
 {#snippet pageNav(withSections: boolean, onNavigate?: () => void)}
@@ -146,7 +150,7 @@
 			</details>
 
 			<header class="page-head">
-				<p class="page-path">shipyard.trian.space{doc.path}</p>
+				<p class="page-path">{host}{doc.path}</p>
 				<h1>{doc.title}</h1>
 				{#if doc.description}<p class="page-lead">{doc.description}</p>{/if}
 				<div class="machine-inline">

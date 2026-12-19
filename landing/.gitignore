@@ -17,6 +17,13 @@ Thumbs.db
 .env.*
 !.env.example
 !.env.test
+.dev.vars
+.dev.vars.*
+
+# Synced shell scripts (install.sh remains tracked)
+/static/worker-setup.sh
+/static/update.sh
+/static/patch.sh
 
 # Vite
 vite.config.js.timestamp-*

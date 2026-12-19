@@ -1,8 +1,6 @@
 import { getDoc, docAsMarkdown } from '$lib/docs';
 
-export const prerender = true;
-
-export function load() {
-	const doc = getDoc('')!;
-	return { doc, markdown: docAsMarkdown(doc) };
+export function load({ url }) {
+	const doc = getDoc('', url.origin)!;
+	return { doc, markdown: docAsMarkdown(doc, url.origin) };
 }

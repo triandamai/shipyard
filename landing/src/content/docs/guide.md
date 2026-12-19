@@ -19,7 +19,7 @@ Shipyard runs on any Linux VPS with Docker installed. One script sets everything
 ### Run the install script
 
 ```bash
-curl -fsSL https://shipyard.trian.space/install.sh | sudo bash
+curl -fsSL {{SITE_URL}}/install.sh | sudo bash
 ```
 
 The script will prompt you for:
@@ -497,7 +497,7 @@ Shipyard runs on Docker Swarm. You can add additional VPS nodes to distribute wo
 On the new VPS, run the guided setup script:
 
 ```bash
-curl -fsSL https://shipyard.trian.space/worker-setup.sh | sudo bash
+curl -fsSL {{SITE_URL}}/worker-setup.sh | sudo bash
 ```
 
 The script will:

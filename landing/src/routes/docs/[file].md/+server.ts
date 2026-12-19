@@ -1,15 +1,13 @@
 import { error } from '@sveltejs/kit';
-import { PAGES, getDocByFile, docAsMarkdown } from '$lib/docs';
-import type { EntryGenerator } from './$types';
+import { getDocByFile, docAsMarkdown } from '$lib/docs';
 
-export const prerender = true;
-
-export const entries: EntryGenerator = () => PAGES.map((p) => ({ file: p.file }));
-
-export function GET({ params }) {
-	const doc = getDocByFile(params.file);
+export function GET({ params, url }) {
+	const doc = getDocByFile(params.file, url.origin);
 	if (!doc) error(404, 'No docs page with this name');
-	return new Response(docAsMarkdown(doc), {
-		headers: { 'Content-Type': 'text/markdown; charset=utf-8' }
+	return new Response(docAsMarkdown(doc, url.origin), {
+		headers: {
+			'Content-Type': 'text/markdown; charset=utf-8',
+			'Cache-Control': 'public, max-age=300'
+		}
 	});
 }

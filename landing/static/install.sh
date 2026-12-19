@@ -9,7 +9,7 @@ BLUE='\033[0;34m'; BOLD='\033[1m'; RESET='\033[0m'
 # Sends anonymous install outcome (fresh_install / reinstall, succeeded / failed,
 # OS, arch, version, failing step) to Shipyard for install analytics.
 # Opt out by setting SHIPYARD_NO_TELEMETRY=1.
-SHIPYARD_TELEMETRY_URL="${SHIPYARD_TELEMETRY_URL:-https://shipyard.trian.space/api/telemetry/install}"
+SHIPYARD_TELEMETRY_URL="${SHIPYARD_TELEMETRY_URL:-https://trian.space/api/shipyard/metrics}"
 SHIPYARD_NO_TELEMETRY="${SHIPYARD_NO_TELEMETRY:-}"
 TELEMETRY_INSTALL_TYPE="fresh_install"
 TELEMETRY_STEP="init"
@@ -736,9 +736,13 @@ TRAEFIK
 # The catch-all uses a self-signed fallback cert (tls: {}) so it is always active —
 # per-domain routers handle real Let's Encrypt cert issuance.
 if [[ "${PROTOCOL}" == "https" ]]; then
+    ROUTER_ENTRYPOINTS="[websecure]"
+    ROUTER_TLS=$'\n      tls:\n        certResolver: letsencrypt'
     STATIC_SITE_TLS="      tls: {}"
     STATIC_SITE_ENTRYPOINTS="[websecure]"
 else
+    ROUTER_ENTRYPOINTS="[web]"
+    ROUTER_TLS=""
     STATIC_SITE_TLS=""
     STATIC_SITE_ENTRYPOINTS="[web]"
 fi
@@ -748,42 +752,44 @@ http:
   routers:
     shipyard-frontend:
       rule: "Host(\`${DOMAIN}\`)"
-      entryPoints: [websecure]
-      service: shipyard-frontend
-      tls:
-        certResolver: letsencrypt
+      entryPoints: ${ROUTER_ENTRYPOINTS}
+      service: shipyard-frontend${ROUTER_TLS}
 
     shipyard-exec-ws:
       rule: "Host(\`${DOMAIN}\`) && PathRegexp(\`^/api/projects/[^/]+/services/[^/]+/exec$\`)"
       priority: 100
-      entryPoints: [websecure]
-      service: shipyard-backend
-      tls:
-        certResolver: letsencrypt
+      entryPoints: ${ROUTER_ENTRYPOINTS}
+      service: shipyard-backend${ROUTER_TLS}
 
     shipyard-integration:
-      rule: "Host(\`${DOMAIN}\`) && (PathPrefix(\`/openapi\`) || PathPrefix(\`/integration\`) || PathPrefix(\`/integrations\`) || (PathPrefix(\`/orgs\`) && PathRegexp(\`/orgs/[^/]+/apps\`)) || HeadersRegexp(\`Authorization\`, \`(?i)^Bearer ship_int_\`))"
+      rule: "Host(\`${DOMAIN}\`) && (PathPrefix(\`/mcp\`) || PathPrefix(\`/openapi\`) || PathPrefix(\`/integration\`) || PathPrefix(\`/integrations\`) || (PathPrefix(\`/orgs\`) && PathRegexp(\`/orgs/[^/]+/apps\`)) || HeadersRegexp(\`Authorization\`, \`(?i)^Bearer ship_int_\`))"
       priority: 90
-      entryPoints: [websecure]
-      service: shipyard-backend
-      tls:
-        certResolver: letsencrypt
+      entryPoints: ${ROUTER_ENTRYPOINTS}
+      service: shipyard-backend${ROUTER_TLS}
 
-    shipyard-backend:
-      rule: "Host(\`api-${DOMAIN}\`)"
-      entryPoints: [websecure]
+    shipyard-fn-invoke:
+      rule: "Host(\`${DOMAIN}\`) && PathPrefix(\`/fn/\`)"
+      entryPoints: ${ROUTER_ENTRYPOINTS}
+      service: shipyard-backend${ROUTER_TLS}
+
+    shipyard-api:
+      rule: "Host(\`${API_DOMAIN}\`)"
+      entryPoints: ${ROUTER_ENTRYPOINTS}
+      service: shipyard-backend${ROUTER_TLS}
+
+    shipyard-registry:
+      rule: "Host(\`${REGISTRY_DOMAIN}\`)"
+      entryPoints: ${ROUTER_ENTRYPOINTS}
       service: shipyard-backend
-      tls:
-        certResolver: letsencrypt
+      middlewares:
+        - shipyard-registry-prefix${ROUTER_TLS}
 
     shipyard-mqtt:
       rule: "Host(\`${DOMAIN}\`) && PathPrefix(\`/mqtt\`)"
-      entryPoints: [websecure]
+      entryPoints: ${ROUTER_ENTRYPOINTS}
       service: shipyard-mqtt
       middlewares:
-        - shipyard-mqtt-strip
-      tls:
-        certResolver: letsencrypt
+        - shipyard-mqtt-strip${ROUTER_TLS}
 
     # Catch-all for static sites — any domain not matched above is forwarded to
     # the nginx-static container which handles server_name routing per-site.
@@ -825,6 +831,10 @@ ${STATIC_SITE_TLS}
           - url: "http://shipyard-backend:3001"
 
   middlewares:
+    shipyard-registry-prefix:
+      addPrefix:
+        prefix: "/registry"
+
     shipyard-mqtt-strip:
       stripPrefix:
         prefixes:

@@ -1,42 +1,29 @@
-# sv
+# Shipyard Landing
 
-Everything you need to build a Svelte project, powered by [`sv`](https://github.com/sveltejs/cli).
+Marketing site, docs, `llms.txt`, and install script host for Shipyard, deployed on **Cloudflare Workers** with `@sveltejs/adapter-cloudflare` and Workers Static Assets.
 
-## Creating a project
+All canonical links, docs URLs, `llms.txt`, `sitemap.xml`, `robots.txt`, and `og-image.svg` are resolved dynamically from the incoming request's host domain (`url.origin` / `url.host`).
 
-If you're seeing this, you've probably already done this step. Congrats!
-
-```sh
-# create a new project
-npx sv create my-app
-```
-
-To recreate this project with the same configuration:
+## Development
 
 ```sh
-# recreate this project
-npx sv@0.16.1 create --template minimal --types ts --install npm landing
-```
-
-## Developing
-
-Once you've created a project and installed dependencies with `npm install` (or `pnpm install` or `yarn`), start a development server:
-
-```sh
+npm install
 npm run dev
-
-# or start the server and open the app in a new browser tab
-npm run dev -- --open
 ```
 
-## Building
+`dev` and `build` automatically sync `install.sh`, `worker-setup.sh`, `update.sh`, and `patch.sh` from `../scripts/` into `static/`.
 
-To create a production version of your app:
+## Preview & Deploy (Cloudflare Workers)
 
 ```sh
 npm run build
+npm run preview   # runs wrangler dev locally
+npm run deploy    # builds and runs wrangler deploy
 ```
 
-You can preview the production build with `npm run preview`.
+## CI/CD
 
-> To deploy your app, you may need to install an [adapter](https://svelte.dev/docs/kit/adapters) for your target environment.
+Deploys are handled by `.github/workflows/deploy-landing.yml`. Configure these repository secrets in GitHub:
+
+- `CLOUDFLARE_API_TOKEN` (Workers Scripts Edit permission)
+- `CLOUDFLARE_ACCOUNT_ID`

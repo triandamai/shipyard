@@ -30,7 +30,7 @@ BLUE='\033[0;34m'; CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; RESET='\033
 # ── Anonymous Install Telemetry ───────────────────────────────────────────────
 # Sends anonymous worker install outcome (succeeded / failed, OS, arch, step)
 # to Shipyard for install analytics. Opt out by setting SHIPYARD_NO_TELEMETRY=1.
-SHIPYARD_TELEMETRY_URL="${SHIPYARD_TELEMETRY_URL:-https://shipyard.trian.space/api/telemetry/install}"
+SHIPYARD_TELEMETRY_URL="${SHIPYARD_TELEMETRY_URL:-https://trian.space/api/shipyard/metrics}"
 SHIPYARD_NO_TELEMETRY="${SHIPYARD_NO_TELEMETRY:-}"
 TELEMETRY_INSTALL_TYPE="worker_install"
 TELEMETRY_STEP="init"

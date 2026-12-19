@@ -3,7 +3,20 @@
 // files and /llms.txt + /llms-full.txt for language models.
 import { Marked, type Tokens } from 'marked';
 
-export const SITE_URL = 'https://shipyard.trian.space';
+function normalizeOrigin(origin: string): string {
+	return origin.replace(/\/+$/, '');
+}
+
+function applySiteUrl(doc: Doc, origin?: string): Doc {
+	if (!origin) return doc;
+	const siteUrl = normalizeOrigin(origin);
+	const escaped = escapeHtml(siteUrl);
+	return {
+		...doc,
+		markdown: doc.markdown.replaceAll('{{SITE_URL}}', siteUrl),
+		html: doc.html.replaceAll('{{SITE_URL}}', escaped)
+	};
+}
 
 /** Page order in the navigation. `slug` is the URL segment under /docs ('' = /docs). */
 export const PAGES = [
@@ -163,11 +176,11 @@ function render(markdown: string): { html: string; toc: TocEntry[] } {
 
 const cache = new Map<string, Doc>();
 
-export function getDoc(slug: string): Doc | undefined {
+export function getDoc(slug: string, origin?: string): Doc | undefined {
 	const meta = PAGES.find((p) => p.slug === slug);
 	if (!meta) return undefined;
 	const hit = cache.get(meta.file);
-	if (hit) return hit;
+	if (hit) return applySiteUrl(hit, origin);
 	const src = RAW[`/src/content/docs/${meta.file}.md`];
 	if (src === undefined) return undefined;
 	const { data, body } = parseFrontmatter(src);
@@ -185,24 +198,26 @@ export function getDoc(slug: string): Doc | undefined {
 		mdPath: `/docs/${meta.file}.md`
 	};
 	cache.set(meta.file, doc);
-	return doc;
+	return applySiteUrl(doc, origin);
 }
 
-export function getDocByFile(file: string): Doc | undefined {
+export function getDocByFile(file: string, origin?: string): Doc | undefined {
 	const meta = PAGES.find((p) => p.file === file);
-	return meta ? getDoc(meta.slug) : undefined;
+	return meta ? getDoc(meta.slug, origin) : undefined;
 }
 
-export function allDocs(): Doc[] {
-	return PAGES.map((p) => getDoc(p.slug)!).filter(Boolean);
+export function allDocs(origin?: string): Doc[] {
+	return PAGES.map((p) => getDoc(p.slug, origin)!).filter(Boolean);
 }
 
 /** The Markdown a model should read for one page: source text with absolute links. */
-export function docAsMarkdown(doc: Doc): string {
+export function docAsMarkdown(doc: Doc, origin: string): string {
+	const siteUrl = normalizeOrigin(origin);
 	const body = doc.markdown
 		// Live HTML specimens are for the rendered page only.
 		.replace(/\n?<!-- specimen -->[\s\S]*?<!-- \/specimen -->\n?/g, '\n')
 		.replace(/ \{#[\w-]+\}$/gm, '')
-		.replace(/\]\(\/(?!\/)/g, `](${SITE_URL}/`);
-	return `${body.trimEnd()}\n\n---\nSource: ${SITE_URL}${doc.path}\n`;
+		.replaceAll('{{SITE_URL}}', siteUrl)
+		.replace(/\]\(\/(?!\/)/g, `](${siteUrl}/`);
+	return `${body.trimEnd()}\n\n---\nSource: ${siteUrl}${doc.path}\n`;
 }
