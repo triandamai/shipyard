@@ -682,6 +682,29 @@ docker compose up -d
 > [!NOTE]
 > Database migrations run automatically on startup. No manual migration step is needed.
 
+## Uninstall Shipyard {#uninstall}
+
+Run the uninstall script as `root` on your manager VPS:
+
+```bash
+curl -fsSL {{SITE_URL}}/uninstall.sh | sudo bash
+```
+
+To uninstall a worker node only:
+
+```bash
+curl -fsSL {{SITE_URL}}/uninstall.sh | sudo bash -s -- --worker
+```
+
+Useful flags:
+
+- `--keep-data` — stop and remove containers/services/networks while preserving Docker volumes and `/opt/shipyard`
+- `--purge-data` — permanently delete Docker volumes and `/opt/shipyard`
+- `--leave-swarm` — leave Docker Swarm (`docker swarm leave --force`)
+- `--remove-images` — remove `triandamai827/shipyard-*` Docker images
+- `--remove-gvisor` — remove gVisor binaries from `/usr/local/bin/`
+- `--dry-run` — preview actions without making any changes
+
 ## Command palette {#command-palette}
 
 The command palette gives you keyboard-driven access to any page, service, or action in Shipyard without touching the mouse.
