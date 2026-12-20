@@ -135,6 +135,77 @@ impl StorageBackend for LocalStorage {
             common_prefixes,
         })
     }
+
+    async fn append_stream(&self, key: &str, mut stream: ByteStream) -> Result<u64, StorageError> {
+        let path = self.full_path(key);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await?;
+        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if !chunk.is_empty() {
+                writer.write_all(&chunk).await?;
+            }
+        }
+        writer.flush().await?;
+        let file = writer.into_inner();
+        let meta = file.metadata().await?;
+        Ok(meta.len())
+    }
+
+    async fn sha256_and_size(&self, key: &str) -> Result<(String, u64), StorageError> {
+        let path = self.full_path(key);
+        let key_owned = key.to_string();
+        tokio::task::spawn_blocking(move || {
+            use sha2::{Digest, Sha256};
+            use std::io::Read;
+
+            let mut file = std::fs::File::open(&path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    StorageError::NotFound(key_owned)
+                } else {
+                    StorageError::Io(e)
+                }
+            })?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                total += n as u64;
+            }
+            Ok((format!("sha256:{}", hex::encode(hasher.finalize())), total))
+        })
+        .await
+        .map_err(|e| StorageError::Backend(format!("sha256 task failed: {e}")))?
+    }
+
+    async fn move_object(&self, src: &str, dst: &str) -> Result<(), StorageError> {
+        let src_path = self.full_path(src);
+        let dst_path = self.full_path(dst);
+        if let Some(parent) = dst_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        match tokio::fs::rename(&src_path, &dst_path).await {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // Cross-filesystem fallback (EXDEV): stream copy then remove source.
+                tokio::fs::copy(&src_path, &dst_path).await?;
+                let _ = tokio::fs::remove_file(&src_path).await;
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -166,5 +237,34 @@ mod tests {
         let res_folder = storage.list("folder/", "").await.unwrap();
         let folder_keys: Vec<_> = res_folder.objects.into_iter().map(|o| o.key).collect();
         assert_eq!(folder_keys, vec!["folder/a.txt", "folder/sub/b.txt"]);
+    }
+
+    #[tokio::test]
+    async fn test_local_storage_streaming_append_digest_and_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = LocalStorage::new(dir.path());
+
+        let s1: ByteStream = Box::pin(futures::stream::iter(vec![
+            Ok(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"streaming ")),
+        ]));
+        let len1 = storage.append_stream("uploads/sess-1", s1).await.unwrap();
+        assert_eq!(len1, 16);
+
+        let s2: ByteStream = Box::pin(futures::stream::iter(vec![
+            Ok(Bytes::from_static(b"world!")),
+        ]));
+        let len2 = storage.append_stream("uploads/sess-1", s2).await.unwrap();
+        assert_eq!(len2, 22);
+
+        let (digest, size) = storage.sha256_and_size("uploads/sess-1").await.unwrap();
+        assert_eq!(size, 22);
+        assert_eq!(digest, crate::blobs::compute_digest(b"hello streaming world!"));
+
+        let dst = super::super::blob_key(&digest);
+        storage.move_object("uploads/sess-1", &dst).await.unwrap();
+        assert!(!storage.exists("uploads/sess-1").await.unwrap());
+        assert!(storage.exists(&dst).await.unwrap());
+        assert_eq!(storage.get_bytes(&dst).await.unwrap(), Bytes::from_static(b"hello streaming world!"));
     }
 }

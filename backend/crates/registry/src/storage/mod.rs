@@ -64,6 +64,55 @@ pub trait StorageBackend: Send + Sync {
 
     /// List objects/common prefixes under a prefix with delimiter.
     async fn list(&self, prefix: &str, delimiter: &str) -> Result<StorageListResult, StorageError>;
+
+    /// Append all bytes from `stream` to `key` (creating it if missing) and
+    /// return the resulting total size in bytes.
+    ///
+    /// Local filesystem backends override this to stream directly to disk in
+    /// constant memory instead of buffering the entire object in RAM.
+    async fn append_stream(&self, key: &str, mut stream: ByteStream) -> Result<u64, StorageError> {
+        use futures::StreamExt;
+        let existing = match self.get_bytes(key).await {
+            Ok(b) => b,
+            Err(StorageError::NotFound(_)) => Bytes::new(),
+            Err(e) => return Err(e),
+        };
+        let mut combined = bytes::BytesMut::from(existing.as_ref());
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            combined.extend_from_slice(&chunk);
+        }
+        let total = combined.len() as u64;
+        self.put(key, combined.freeze()).await?;
+        Ok(total)
+    }
+
+    /// Compute `("sha256:<hex>", size_bytes)` for `key` without loading the
+    /// entire object into memory.
+    async fn sha256_and_size(&self, key: &str) -> Result<(String, u64), StorageError> {
+        use futures::StreamExt;
+        use sha2::{Digest, Sha256};
+
+        let mut stream = self.get(key).await?;
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            total += chunk.len() as u64;
+            hasher.update(&chunk);
+        }
+        Ok((format!("sha256:{}", hex::encode(hasher.finalize())), total))
+    }
+
+    /// Move `src` to `dst` (overwriting `dst` if needed and removing `src`).
+    ///
+    /// Local filesystem backends override this to perform an O(1) atomic rename.
+    async fn move_object(&self, src: &str, dst: &str) -> Result<(), StorageError> {
+        let data = self.get_bytes(src).await?;
+        self.put(dst, data).await?;
+        let _ = self.delete(src).await;
+        Ok(())
+    }
 }
 
 /// Returns `true` iff `digest` is a valid `sha256:<64-hex-chars>` digest.
