@@ -1077,9 +1077,12 @@ impl DockerEngine for BollardDockerEngine {
             tt.force_update = Some(current_force.wrapping_add(1));
         }
 
+        // Keep `registry_auth_from: false` ("spec"), which reuses the current
+        // Spec's auth when `credentials` is None. Setting `true` sends
+        // `registryAuthFrom=previous-spec`, which Docker rejects with HTTP 500
+        // ("service does not have a previous spec") on a service's first update.
         let opts = UpdateServiceOptions {
             version,
-            registry_auth_from: credentials.is_none(),
             ..Default::default()
         };
 
