@@ -441,20 +441,21 @@ pub fn update_image_tag(current_image: &str, new_image: Option<&str>, new_tag: O
         return None;
     }
 
-    // Replace the tag part of trimmed_current.
-    // Docker image formats can have host:port, e.g. "localhost:5000/repo:tag" or "myorg/repo:tag" or "repo".
-    // We only want the colon after the last slash (if any).
-    let base = match trimmed_current.rfind('/') {
+    // Strip any digest suffix (`@sha256:...`) first, then replace the tag part.
+    // Docker image formats can have host:port, e.g. "localhost:5000/repo:tag",
+    // "myorg/repo@sha256:...", or "repo". We only strip a colon after the last slash.
+    let without_digest = trimmed_current.split('@').next().unwrap_or(trimmed_current);
+    let base = match without_digest.rfind('/') {
         Some(slash_pos) => {
-            let after_slash = &trimmed_current[slash_pos..];
+            let after_slash = &without_digest[slash_pos..];
             match after_slash.rfind(':') {
-                Some(colon_offset) => &trimmed_current[..slash_pos + colon_offset],
-                None => trimmed_current,
+                Some(colon_offset) => &without_digest[..slash_pos + colon_offset],
+                None => without_digest,
             }
         }
-        None => match trimmed_current.rfind(':') {
-            Some(colon_pos) => &trimmed_current[..colon_pos],
-            None => trimmed_current,
+        None => match without_digest.rfind(':') {
+            Some(colon_pos) => &without_digest[..colon_pos],
+            None => without_digest,
         },
     };
 
@@ -535,9 +536,15 @@ async fn deploy_webhook(
             .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
 
         // If service uses internal artifact source, update its tag
-        if let Some(tag) = req_tag.as_deref().or_else(|| {
-            new_img.rfind(':').map(|pos| &new_img[pos + 1..])
-        }) {
+        let extracted_tag = req_tag.as_deref().or_else(|| {
+            let without_digest = new_img.split('@').next().unwrap_or(new_img);
+            let last_slash = without_digest.rfind('/').unwrap_or(0);
+            without_digest[last_slash..]
+                .rfind(':')
+                .map(|offset| &without_digest[last_slash + offset + 1..])
+                .filter(|t| !t.is_empty())
+        });
+        if let Some(tag) = extracted_tag {
             let _ = sqlx::query("UPDATE service_artifact_sources SET tag = $1 WHERE service_id = $2")
                 .bind(tag)
                 .bind(service_id)
@@ -1009,6 +1016,26 @@ mod tests {
         assert_eq!(update_image_tag("", None, Some("v1")), None);
         assert_eq!(update_image_tag("nginx:latest", None, None), None);
         assert_eq!(update_image_tag("nginx:latest", None, Some("   ")), None);
+    }
+
+    #[test]
+    fn test_update_image_tag_strips_digest_pin() {
+        assert_eq!(
+            update_image_tag(
+                "registry.nomi.build/nomi/nomi-dock-production/backend@sha256:3d5f1ed2955c",
+                None,
+                Some("v0.1.45.patch5")
+            ),
+            Some("registry.nomi.build/nomi/nomi-dock-production/backend:v0.1.45.patch5".to_string())
+        );
+        assert_eq!(
+            update_image_tag(
+                "registry.example.com:5000/org/app:latest@sha256:abcdef",
+                None,
+                Some("v2.0.0")
+            ),
+            Some("registry.example.com:5000/org/app:v2.0.0".to_string())
+        );
     }
 
     #[test]

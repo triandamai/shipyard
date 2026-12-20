@@ -11,7 +11,7 @@ pub mod sandbox_probe;
 pub mod build_workspace;
 pub mod node_platform;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::artifact::{ArtifactStore, StaticArtifact};
@@ -19,7 +19,9 @@ use crate::artifact::{ArtifactStore, StaticArtifact};
 use shipyard_common::error::{AppError, AppResult};
 use shipyard_common::types::{LogLevel, MqttPayload};
 use shipyard_docker::engine::DockerEngine;
-use shipyard_docker::types::{MountSpec, MountType, PortSpec, ResourceSpec, ServiceSpec};
+use shipyard_docker::types::{
+    LogOpts, MountSpec, MountType, PortSpec, RegistryAuthSpec, ResourceSpec, ServiceSpec, TaskInfo,
+};
 use shipyard_db::events;
 use shipyard_db::labels;
 use shipyard_docker::isolation;
@@ -1409,7 +1411,15 @@ impl DeploymentEngine {
 
         let (step_id, _) = self.begin_step(org_id, project_id, service_id, deployment_id, 6).await?;
         let svc_result = self.step_create_or_update_service(
-            org_id, project_id, service_id, image_ref, env_vars, mounts, networks, traefik_labels,
+            org_id,
+            project_id,
+            service_id,
+            Some((deployment_id, step_id)),
+            image_ref,
+            env_vars,
+            mounts,
+            networks,
+            traefik_labels,
         ).await;
         self.finish_step(org_id, project_id, service_id, deployment_id, step_id, svc_result).await?;
 
@@ -1781,6 +1791,7 @@ impl DeploymentEngine {
                 org_id,
                 project_id,
                 service_id,
+                Some((deployment_id, step_id)),
                 &resolved_image_ref,
                 env_vars,
                 mounts,
@@ -3491,7 +3502,26 @@ impl DeploymentEngine {
                         self.insert_log(deployment_id, Some(step_id), "info", &pull_msg).await;
                         self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "info", &pull_msg).await;
 
-                        let lines = self.docker.pull_image(&image_ref, "", None).await?;
+                        let (registry, username, password) = self.load_registry_credentials(service_id).await;
+                        let auth = if !username.is_empty() && !password.is_empty() {
+                            let server = if registry.is_empty() {
+                                self.registry_hostname.clone()
+                            } else {
+                                registry
+                            };
+                            Some((username, password, server))
+                        } else {
+                            None
+                        };
+
+                        let lines = self
+                            .docker
+                            .pull_image(
+                                &image_base,
+                                tag,
+                                auth.as_ref().map(|(u, p, s)| (u.as_str(), p.as_str(), s.as_str())),
+                            )
+                            .await?;
                         for line in &lines {
                             if !line.trim().is_empty() {
                                 self.insert_log(deployment_id, Some(step_id), "info", line).await;
@@ -3501,8 +3531,12 @@ impl DeploymentEngine {
                         // Resolve to an immutable digest ref so Swarm sees a real
                         // change when a moving tag like `:latest` is re-pushed —
                         // otherwise the unchanged `:latest` ref won't restart the
-                        // running containers. Mirrors the `ImageSource::Registry` arm.
-                        let resolved = self.docker.resolve_image_digest(&image_base, tag).await?;
+                        // running containers. Fall back to the artifact's recorded
+                        // manifest_digest if Docker didn't report RepoDigests.
+                        let mut resolved = self.docker.resolve_image_digest(&image_base, tag).await?;
+                        if !resolved.contains("@sha256:") && manifest_digest.starts_with("sha256:") {
+                            resolved = format!("{image_base}@{manifest_digest}");
+                        }
                         let resolved_msg = format!("Resolved: {resolved}");
                         self.insert_log(deployment_id, Some(step_id), "info", &resolved_msg).await;
                         self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "info", &resolved_msg).await;
@@ -4492,6 +4526,7 @@ impl DeploymentEngine {
         org_id: Uuid,
         project_id: Uuid,
         service_id: Uuid,
+        deploy_ctx: Option<(Uuid, Uuid)>,
         image_ref: &str,
         env_vars: Vec<String>,
         mounts: Vec<MountSpec>,
@@ -4663,6 +4698,24 @@ impl DeploymentEngine {
             network_aliases.insert(project_net, vec![slug]);
         }
 
+        let (reg_server, reg_user, reg_pass) = self.load_registry_credentials(service_id).await;
+        let registry_auth = if !reg_user.is_empty() && !reg_pass.is_empty() {
+            let server_address = if !reg_server.is_empty() {
+                reg_server
+            } else if !self.registry_hostname.is_empty() && image_ref.starts_with(&self.registry_hostname) {
+                self.registry_hostname.clone()
+            } else {
+                "https://index.docker.io/v1/".to_string()
+            };
+            Some(RegistryAuthSpec {
+                username: reg_user,
+                password: reg_pass,
+                server_address,
+            })
+        } else {
+            None
+        };
+
         let spec = ServiceSpec {
             name: docker_svc_name.clone(),
             image: image_ref.to_string(),
@@ -4675,41 +4728,28 @@ impl DeploymentEngine {
             resources,
             constraints,
             network_aliases,
+            registry_auth,
         };
+
+        // Snapshot existing task IDs before updating so convergence verification
+        // only counts newly scheduled tasks with the target image/digest, never
+        // stale tasks or stale UpdateStatus from a previous deploy.
+        let pre_update_task_ids: HashSet<String> = self
+            .docker
+            .list_tasks(&docker_svc_name)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
 
         // Upsert: try update first; create when the service doesn't exist yet.
         // This avoids the name-vs-ID mismatch that plagued the old list+check approach.
         let update_result = self.docker.update_service(&docker_svc_name, spec.clone()).await;
-        match update_result {
+        let is_update = match update_result {
             Ok(()) => {
                 tracing::info!("Updated existing swarm service: {docker_svc_name}");
-                // Swarm updates asynchronously and can roll back within monitor window (5s)
-                // if the container crashes or OOM-kills under new resource limits.
-                for attempt in 0..15 {
-                    match self.docker.service_update_status(&docker_svc_name).await {
-                        Ok(Some((state, message))) => match state.as_str() {
-                            "rollback_completed" | "rollback_paused" | "paused" => {
-                                return Err(AppError::Docker(format!(
-                                    "Docker Swarm rolled back or paused update for {docker_svc_name} (state={state}): {message}. The container may have crashed or exceeded its memory limit."
-                                )));
-                            }
-                            "completed" => break,
-                            "updating" | "rollback_started" => {
-                                if attempt == 14 {
-                                    tracing::warn!(
-                                        service = %docker_svc_name,
-                                        state = %state,
-                                        "Swarm update still in progress after 15s"
-                                    );
-                                    break;
-                                }
-                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                            }
-                            _ => break,
-                        },
-                        Ok(None) | Err(_) => break,
-                    }
-                }
+                true
             }
             Err(e) if {
                 let s = e.to_string().to_ascii_lowercase();
@@ -4718,9 +4758,23 @@ impl DeploymentEngine {
                 tracing::info!("Creating new swarm service: {docker_svc_name}");
                 let svc_id = self.docker.create_service(spec).await?;
                 tracing::info!("Created swarm service with Docker ID: {svc_id}");
+                false
             }
             Err(e) => return Err(e),
-        }
+        };
+
+        self.wait_for_service_convergence(
+            org_id,
+            project_id,
+            service_id,
+            deploy_ctx,
+            &docker_svc_name,
+            image_ref,
+            intended_replicas,
+            is_update,
+            &pre_update_task_ids,
+        )
+        .await?;
 
         // Create bridge-mode socat proxy containers for each mapped port.
         // Swarm iptables-based port forwarding is not proxied by Docker Desktop
@@ -4734,6 +4788,228 @@ impl DeploymentEngine {
         self.manage_port_proxies(&docker_svc_name, &proxy_network, &proxy_ports).await?;
 
         Ok(())
+    }
+
+    /// Poll Docker Swarm until newly scheduled tasks matching `image_ref` reach
+    /// `running` (and for updates, `UpdateStatus.State == "completed"` after the
+    /// 5s monitor window). Fails with the container's startup logs if Swarm rolls
+    /// back, pauses, rejects/crashes the task, or times out.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_for_service_convergence(
+        &self,
+        org_id: Uuid,
+        project_id: Uuid,
+        service_id: Uuid,
+        deploy_ctx: Option<(Uuid, Uuid)>,
+        docker_svc_name: &str,
+        image_ref: &str,
+        intended_replicas: u64,
+        is_update: bool,
+        pre_update_task_ids: &HashSet<String>,
+    ) -> AppResult<()> {
+        const MAX_WAIT_SECS: u64 = 90;
+
+        let wait_msg = format!(
+            "Waiting for Swarm service {docker_svc_name} to converge on {image_ref} ({intended_replicas} replica(s))..."
+        );
+        tracing::info!("{wait_msg}");
+        if let Some((deployment_id, step_id)) = deploy_ctx {
+            self.insert_log(deployment_id, Some(step_id), "info", &wait_msg).await;
+            self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "info", &wait_msg).await;
+        }
+
+        let mut saw_updating = false;
+        let mut last_tasks: Vec<TaskInfo> = Vec::new();
+        let mut last_status: Option<(String, String)> = None;
+
+        for attempt in 0..MAX_WAIT_SECS {
+            let update_status = if is_update {
+                self.docker.service_update_status(docker_svc_name).await.ok().flatten()
+            } else {
+                None
+            };
+            if let Some((ref state, _)) = update_status {
+                if state == "updating" {
+                    saw_updating = true;
+                }
+            }
+            let tasks = self
+                .docker
+                .list_tasks(docker_svc_name)
+                .await
+                .unwrap_or_default();
+
+            let decision = evaluate_convergence(
+                &tasks,
+                pre_update_task_ids,
+                image_ref,
+                intended_replicas,
+                is_update,
+                update_status.as_ref(),
+                saw_updating,
+            );
+
+            last_tasks = tasks;
+            last_status = update_status;
+
+            match decision {
+                ConvergenceDecision::Converged => {
+                    // Initial service creation has no Swarm UpdateConfig.Monitor
+                    // window — wait briefly and re-verify once to catch instant
+                    // crash-on-boot containers.
+                    if !is_update {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        let recheck_tasks = self
+                            .docker
+                            .list_tasks(docker_svc_name)
+                            .await
+                            .unwrap_or_default();
+                        let still_running = recheck_tasks
+                            .iter()
+                            .filter(|t| {
+                                !pre_update_task_ids.contains(&t.id)
+                                    && task_matches_target_image(&t.image, image_ref)
+                                    && t.desired_state == "running"
+                                    && t.status == "running"
+                            })
+                            .count() as u64;
+                        if still_running < intended_replicas {
+                            let failed = latest_failed_new_task(&recheck_tasks, pre_update_task_ids, image_ref);
+                            return Err(
+                                self.format_convergence_failure(
+                                    org_id,
+                                    project_id,
+                                    service_id,
+                                    deploy_ctx,
+                                    docker_svc_name,
+                                    &format!("New container for {docker_svc_name} exited shortly after startup"),
+                                    failed,
+                                )
+                                .await,
+                            );
+                        }
+                    }
+
+                    let ok_msg = format!(
+                        "Swarm service {docker_svc_name} converged: {intended_replicas} running task(s) on {image_ref}"
+                    );
+                    tracing::info!("{ok_msg}");
+                    if let Some((deployment_id, step_id)) = deploy_ctx {
+                        self.insert_log(deployment_id, Some(step_id), "info", &ok_msg).await;
+                        self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "info", &ok_msg).await;
+                    }
+                    return Ok(());
+                }
+                ConvergenceDecision::Failed { reason, failed_task } => {
+                    return Err(
+                        self.format_convergence_failure(
+                            org_id,
+                            project_id,
+                            service_id,
+                            deploy_ctx,
+                            docker_svc_name,
+                            &reason,
+                            failed_task.as_ref(),
+                        )
+                        .await,
+                    );
+                }
+                ConvergenceDecision::Pending => {
+                    if attempt + 1 < MAX_WAIT_SECS {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+
+        let state_summary = last_status
+            .as_ref()
+            .map(|(s, m)| format!("update_status={s} ({m})"))
+            .unwrap_or_else(|| "update_status=none".to_string());
+        let failed = latest_failed_new_task(&last_tasks, pre_update_task_ids, image_ref)
+            .or_else(|| {
+                last_tasks
+                    .iter()
+                    .filter(|t| !pre_update_task_ids.contains(&t.id) && task_matches_target_image(&t.image, image_ref))
+                    .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            });
+        let timeout_reason = format!(
+            "Timed out after {MAX_WAIT_SECS}s waiting for {docker_svc_name} to converge on {image_ref} ({state_summary})"
+        );
+        Err(
+            self.format_convergence_failure(
+                org_id,
+                project_id,
+                service_id,
+                deploy_ctx,
+                docker_svc_name,
+                &timeout_reason,
+                failed,
+            )
+            .await,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn format_convergence_failure(
+        &self,
+        org_id: Uuid,
+        project_id: Uuid,
+        service_id: Uuid,
+        deploy_ctx: Option<(Uuid, Uuid)>,
+        docker_svc_name: &str,
+        reason: &str,
+        failed_task: Option<&TaskInfo>,
+    ) -> AppError {
+        let mut details = reason.to_string();
+        if let Some(task) = failed_task {
+            if let Some(ref err) = task.error {
+                if !err.trim().is_empty() {
+                    details.push_str(&format!(" | task error: {}", err.trim()));
+                }
+            }
+            if let Some(code) = task.exit_code {
+                details.push_str(&format!(" | exit code: {code}"));
+            }
+            if let Some(ref cid) = task.container_id {
+                if !cid.is_empty() {
+                    if let Ok(lines) = self
+                        .docker
+                        .container_logs(
+                            cid,
+                            LogOpts {
+                                stdout: true,
+                                stderr: true,
+                                tail: Some("50".to_string()),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        let cleaned: Vec<String> = lines
+                            .into_iter()
+                            .map(|l| l.trim_end().to_string())
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        if !cleaned.is_empty() {
+                            if let Some((deployment_id, step_id)) = deploy_ctx {
+                                let header = format!("--- Container startup logs ({docker_svc_name}) ---");
+                                self.insert_log(deployment_id, Some(step_id), "error", &header).await;
+                                self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "error", &header).await;
+                                for line in &cleaned {
+                                    self.insert_log(deployment_id, Some(step_id), "error", line).await;
+                                    self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "error", line).await;
+                                }
+                            }
+                            let tail_start = cleaned.len().saturating_sub(15);
+                            let snippet = cleaned[tail_start..].join("\n");
+                            details.push_str(&format!("\nContainer startup logs:\n{snippet}"));
+                        }
+                    }
+                }
+            }
+        }
+        AppError::Docker(details)
     }
 
     /// Create or replace socat proxy containers that bridge-bind each published port.
@@ -5615,6 +5891,7 @@ impl DeploymentEngine {
                     org_id,
                     project_id,
                     service_id,
+                    None,
                     &image_ref,
                     env_vars,
                     mounts,
@@ -6447,6 +6724,162 @@ pub fn upgrade_dockerfile_node_version(content: &str) -> (String, bool) {
     (result, modified)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConvergenceDecision {
+    Pending,
+    Converged,
+    Failed {
+        reason: String,
+        failed_task: Option<TaskInfo>,
+    },
+}
+
+/// Returns `true` if `task_image` (from `Task.Spec.ContainerSpec.Image`) matches
+/// the `target_image` we just deployed.
+///
+/// - When `target_image` is digest-pinned (`repo@sha256:...` or `repo:tag@sha256:...`),
+///   requires the exact `@sha256:...` digest to appear in `task_image`.
+/// - When `target_image` is tag-only (e.g. a local git build tag), matches either
+///   the exact normalized tag or `normalized@sha256:...` (Docker Swarm appends the
+///   resolved digest to task specs).
+fn task_matches_target_image(task_image: &str, target_image: &str) -> bool {
+    if let Some(at_pos) = target_image.find("@sha256:") {
+        let digest_suffix = &target_image[at_pos..];
+        return task_image.contains(digest_suffix);
+    }
+
+    let last_slash = target_image.rfind('/').unwrap_or(0);
+    let normalized = if target_image[last_slash..].contains(':') {
+        target_image.to_string()
+    } else {
+        format!("{target_image}:latest")
+    };
+
+    task_image == normalized || task_image.starts_with(&format!("{normalized}@"))
+}
+
+fn is_failed_task(task: &TaskInfo) -> bool {
+    matches!(task.status.as_str(), "failed" | "rejected")
+        || (task.desired_state == "shutdown"
+            && (task.exit_code.unwrap_or(0) != 0
+                || task.error.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)))
+}
+
+fn latest_failed_new_task<'a>(
+    tasks: &'a [TaskInfo],
+    pre_update_task_ids: &HashSet<String>,
+    target_image: &str,
+) -> Option<&'a TaskInfo> {
+    tasks
+        .iter()
+        .filter(|t| {
+            !pre_update_task_ids.contains(&t.id)
+                && task_matches_target_image(&t.image, target_image)
+                && is_failed_task(t)
+        })
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.created_at.cmp(&b.created_at)))
+}
+
+fn evaluate_convergence(
+    tasks: &[TaskInfo],
+    pre_update_task_ids: &HashSet<String>,
+    target_image: &str,
+    intended_replicas: u64,
+    is_update: bool,
+    update_status: Option<&(String, String)>,
+    saw_updating: bool,
+) -> ConvergenceDecision {
+    let new_tasks: Vec<&TaskInfo> = tasks
+        .iter()
+        .filter(|t| {
+            !pre_update_task_ids.contains(&t.id)
+                && task_matches_target_image(&t.image, target_image)
+        })
+        .collect();
+
+    let running_new = new_tasks
+        .iter()
+        .filter(|t| t.desired_state == "running" && t.status == "running")
+        .count() as u64;
+
+    let failed_new: Vec<&TaskInfo> = new_tasks
+        .iter()
+        .copied()
+        .filter(|t| is_failed_task(t))
+        .collect();
+
+    let latest_failure = failed_new
+        .iter()
+        .copied()
+        .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.created_at.cmp(&b.created_at)))
+        .cloned();
+
+    if is_update {
+        if let Some((state, message)) = update_status {
+            match state.as_str() {
+                "rollback_started" | "rollback_completed" | "rollback_paused" | "paused" => {
+                    // Only fail if Swarm has actually begun processing THIS update
+                    // (avoid tripping on a stale rollback/paused status from a prior deploy).
+                    if saw_updating || !new_tasks.is_empty() {
+                        return ConvergenceDecision::Failed {
+                            reason: format!(
+                                "Docker Swarm rolled back or paused update (state={state}): {message}"
+                            ),
+                            failed_task: latest_failure,
+                        };
+                    }
+                    return ConvergenceDecision::Pending;
+                }
+                "updating" => {
+                    // Still rolling out or within Swarm's 5s monitor window.
+                    return ConvergenceDecision::Pending;
+                }
+                "completed" => {
+                    // Require newly scheduled tasks on the target image/digest to be
+                    // running so a stale `completed` status from the previous deploy
+                    // cannot short-circuit convergence.
+                    if running_new >= intended_replicas {
+                        return ConvergenceDecision::Converged;
+                    }
+                    return ConvergenceDecision::Pending;
+                }
+                _ => {
+                    if running_new >= intended_replicas {
+                        return ConvergenceDecision::Converged;
+                    }
+                    return ConvergenceDecision::Pending;
+                }
+            }
+        }
+
+        if running_new >= intended_replicas {
+            return ConvergenceDecision::Converged;
+        }
+        if running_new == 0
+            && (failed_new.iter().any(|t| t.status == "rejected") || failed_new.len() >= 2)
+        {
+            return ConvergenceDecision::Failed {
+                reason: "New Swarm task failed to start".to_string(),
+                failed_task: latest_failure,
+            };
+        }
+        ConvergenceDecision::Pending
+    } else {
+        if running_new >= intended_replicas {
+            return ConvergenceDecision::Converged;
+        }
+        if running_new == 0
+            && (failed_new.iter().any(|t| t.status == "rejected") || failed_new.len() >= 2)
+        {
+            return ConvergenceDecision::Failed {
+                reason: "Initial Swarm task failed to start".to_string(),
+                failed_task: latest_failure,
+            };
+        }
+        ConvergenceDecision::Pending
+    }
+}
+
 #[cfg(test)]
 mod persistent_volume_tests {
     use super::*;
@@ -6853,6 +7286,151 @@ services:
         assert_eq!(worker["mem_limit"].as_str(), Some("1024m"));
         assert_eq!(worker["deploy"]["resources"]["limits"]["cpus"].as_str(), Some("1.5"));
         assert_eq!(worker["deploy"]["resources"]["limits"]["memory"].as_str(), Some("1024M"));
+    }
+
+    fn sample_task(
+        id: &str,
+        image: &str,
+        desired_state: &str,
+        status: &str,
+        error: Option<&str>,
+        exit_code: Option<i64>,
+    ) -> TaskInfo {
+        TaskInfo {
+            id: id.to_string(),
+            service_id: "svc-1".to_string(),
+            node_id: Some("node-1".to_string()),
+            status: status.to_string(),
+            desired_state: desired_state.to_string(),
+            container_id: Some(format!("cid-{id}")),
+            image: image.to_string(),
+            created_at: Some("2026-12-20T10:00:00Z".to_string()),
+            updated_at: Some("2026-12-20T10:00:05Z".to_string()),
+            error: error.map(String::from),
+            exit_code,
+            slot: Some(1),
+            labels: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn task_matches_target_image_checks_exact_digest_when_pinned() {
+        let target = "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c";
+        assert!(task_matches_target_image(
+            "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c",
+            target
+        ));
+        assert!(task_matches_target_image(
+            "registry.nomi.build/nomi/backend:latest@sha256:3d5f1ed2955c",
+            target
+        ));
+        // Old digest must NOT match even if repo matches
+        assert!(!task_matches_target_image(
+            "registry.nomi.build/nomi/backend@sha256:a86a7d9f9b7e",
+            target
+        ));
+        // Tag-only target matches both exact tag and Swarm-resolved tag@digest
+        assert!(task_matches_target_image(
+            "shipyard/my-svc:abc1234@sha256:9999",
+            "shipyard/my-svc:abc1234"
+        ));
+        assert!(task_matches_target_image(
+            "shipyard/my-svc:abc1234",
+            "shipyard/my-svc:abc1234"
+        ));
+    }
+
+    #[test]
+    fn evaluate_convergence_rejects_stale_completed_status_from_previous_deploy() {
+        let old_img = "registry.nomi.build/nomi/backend@sha256:a86a7d9f9b7e";
+        let new_img = "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c";
+        let pre = HashSet::from(["task-old".to_string()]);
+        let tasks = vec![sample_task("task-old", old_img, "running", "running", None, None)];
+        let stale_completed = ("completed".to_string(), "update completed".to_string());
+
+        // Must stay Pending — old task is still running, no new task with new digest yet.
+        assert_eq!(
+            evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&stale_completed), false),
+            ConvergenceDecision::Pending
+        );
+    }
+
+    #[test]
+    fn evaluate_convergence_waits_through_updating_then_converges_on_new_digest() {
+        let old_img = "registry.nomi.build/nomi/backend@sha256:a86a7d9f9b7e";
+        let new_img = "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c";
+        let pre = HashSet::from(["task-old".to_string()]);
+        let tasks = vec![
+            sample_task("task-old", old_img, "shutdown", "shutdown", None, Some(0)),
+            sample_task("task-new", new_img, "running", "running", None, None),
+        ];
+
+        // While Swarm is still in monitor window (`updating`), remain Pending.
+        let updating = ("updating".to_string(), "update in progress".to_string());
+        assert_eq!(
+            evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&updating), true),
+            ConvergenceDecision::Pending
+        );
+
+        // Once Swarm reports `completed` AND the new task on the new digest is running -> Converged.
+        let completed = ("completed".to_string(), "update completed".to_string());
+        assert_eq!(
+            evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&completed), true),
+            ConvergenceDecision::Converged
+        );
+    }
+
+    #[test]
+    fn evaluate_convergence_fails_on_rollback_with_failed_task_info() {
+        let old_img = "registry.nomi.build/nomi/backend@sha256:a86a7d9f9b7e";
+        let new_img = "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c";
+        let pre = HashSet::from(["task-old".to_string()]);
+        let tasks = vec![
+            sample_task("task-old", old_img, "running", "running", None, None),
+            sample_task(
+                "task-new",
+                new_img,
+                "shutdown",
+                "failed",
+                Some("task: non-zero exit (1)"),
+                Some(1),
+            ),
+        ];
+        let rolled_back = (
+            "rollback_completed".to_string(),
+            "rolled back to previous version".to_string(),
+        );
+
+        match evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&rolled_back), true) {
+            ConvergenceDecision::Failed { reason, failed_task } => {
+                assert!(reason.contains("rollback_completed"));
+                let ft = failed_task.expect("should attach failed new task");
+                assert_eq!(ft.id, "task-new");
+                assert_eq!(ft.exit_code, Some(1));
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn evaluate_convergence_fails_on_initial_create_rejected_task() {
+        let new_img = "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c";
+        let pre = HashSet::new();
+        let tasks = vec![sample_task(
+            "task-1",
+            new_img,
+            "shutdown",
+            "rejected",
+            Some("No such image"),
+            None,
+        )];
+
+        match evaluate_convergence(&tasks, &pre, new_img, 1, false, None, false) {
+            ConvergenceDecision::Failed { failed_task, .. } => {
+                assert_eq!(failed_task.unwrap().id, "task-1");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
     }
 }
 

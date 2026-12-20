@@ -166,6 +166,7 @@ async fn create_runtime_service(
         ports: vec![],
         constraints,
         network_aliases: Default::default(),
+        registry_auth: None,
         resources: Some(ResourceSpec {
             memory_limit_mb: Some(memory_mb),
             cpu_limit: Some(cpu_limit),
