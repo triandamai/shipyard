@@ -123,6 +123,25 @@ INSTALL_DIR="/opt/shipyard"
 BACKEND_IMAGE="triandamai827/shipyard-backend"
 FRONTEND_IMAGE="triandamai827/shipyard-frontend"
 EDGE_RUNTIME_IMAGE="triandamai827/shipyard-edge-runtime"
+USE_TAILSCALE="${USE_TAILSCALE:-}"
+TAILSCALE_AUTH_KEY="${TAILSCALE_AUTH_KEY:-}"
+TAILSCALE_IP=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tailscale)          USE_TAILSCALE="y"; shift ;;
+        --tailscale-auth-key) USE_TAILSCALE="y"; TAILSCALE_AUTH_KEY="$2"; shift 2 ;;
+        --help|-h)
+            echo "Usage: $0 [--tailscale] [--tailscale-auth-key KEY]"
+            echo ""
+            echo "Options:"
+            echo "  --tailscale               Install/connect Tailscale VPN and advertise the manager's Tailscale IP for Swarm"
+            echo "  --tailscale-auth-key KEY  Non-interactive Tailscale auth key (implies --tailscale)"
+            TELEMETRY_SKIP=1
+            exit 0 ;;
+        *) error "Unknown argument: $1" ;;
+    esac
+done
 
 # ── Banner ────────────────────────────────────────────────────────────────────
 echo -e "${BOLD}"
@@ -316,18 +335,74 @@ else
     success "Docker Buildx $(docker buildx version 2>/dev/null | awk '{print $2}' | head -1)"
 fi
 
+# ── Tailscale VPN (optional, for cross-cloud / NAT-safe Swarm networking) ────
+step "Tailscale VPN (Optional)"
+info "Recommended if you plan to add worker nodes across different clouds or behind NAT."
+read_input "  Use Tailscale VPN for Swarm networking? [y/N]: " USE_TAILSCALE "n"
+if [[ "${USE_TAILSCALE}" == "y" || "${USE_TAILSCALE}" == "Y" || "${USE_TAILSCALE}" == "yes" || "${USE_TAILSCALE}" == "YES" || "${USE_TAILSCALE}" == "Yes" ]]; then
+    if command -v tailscale &>/dev/null; then
+        success "Tailscale already installed"
+    else
+        info "Installing Tailscale..."
+        curl -fsSL https://tailscale.com/install.sh | sh
+        success "Tailscale installed"
+    fi
+
+    systemctl enable --now tailscaled >/dev/null 2>&1 || true
+
+    TAILSCALE_IP=$(tailscale ip -4 2>/dev/null | head -1 || true)
+    if [[ -z "${TAILSCALE_IP}" ]]; then
+        if [[ -n "${TAILSCALE_AUTH_KEY}" ]]; then
+            info "Connecting to Tailscale using auth key..."
+            tailscale up --auth-key="${TAILSCALE_AUTH_KEY}"
+        else
+            info "Please log in to Tailscale using the authentication URL shown below..."
+            tailscale up
+        fi
+        TAILSCALE_IP=$(tailscale ip -4 2>/dev/null | head -1 || true)
+    fi
+
+    if [[ -z "${TAILSCALE_IP}" ]]; then
+        error "Tailscale is not connected (could not determine Tailscale IPv4). Run 'sudo tailscale up' and re-run this script."
+    fi
+
+    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -qi "Status: active"; then
+        ufw allow in on tailscale0 >/dev/null 2>&1 || true
+    fi
+
+    success "Tailscale connected: ${TAILSCALE_IP}"
+fi
+
 # ── Docker Swarm ──────────────────────────────────────────────────────────────
 step "Checking Docker Swarm"
 if [[ "$(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null)" != "active" ]]; then
     info "Initializing Docker Swarm..."
-    PRIMARY_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-    if [[ -z "${PRIMARY_IP}" ]]; then
-        PRIMARY_IP="127.0.0.1"
+    if [[ -n "${TAILSCALE_IP}" ]]; then
+        docker swarm init --advertise-addr "${TAILSCALE_IP}" --listen-addr "${TAILSCALE_IP}:2377"
+        success "Docker Swarm initialized on Tailscale (${TAILSCALE_IP})"
+    else
+        PRIMARY_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+        if [[ -z "${PRIMARY_IP}" ]]; then
+            PRIMARY_IP="127.0.0.1"
+        fi
+        docker swarm init --advertise-addr "${PRIMARY_IP}"
+        success "Docker Swarm initialized"
     fi
-    docker swarm init --advertise-addr "${PRIMARY_IP}"
-    success "Docker Swarm initialized"
 else
-    success "Docker Swarm is already active"
+    SWARM_ADDR=$(docker info --format '{{.Swarm.NodeAddr}}' 2>/dev/null || echo "")
+    if [[ -n "${TAILSCALE_IP}" && -n "${SWARM_ADDR}" && "${SWARM_ADDR}" != "${TAILSCALE_IP}" ]]; then
+        warn "Docker Swarm is already active on ${SWARM_ADDR} (Tailscale IP is ${TAILSCALE_IP})."
+        REBIND_SWARM=""
+        read_input "  Re-bind Swarm manager to Tailscale IP ${TAILSCALE_IP} (preserves existing services)? [y/N]: " REBIND_SWARM "n"
+        if [[ "${REBIND_SWARM}" == "y" || "${REBIND_SWARM}" == "Y" || "${REBIND_SWARM}" == "yes" || "${REBIND_SWARM}" == "YES" || "${REBIND_SWARM}" == "Yes" ]]; then
+            docker swarm init --force-new-cluster --advertise-addr "${TAILSCALE_IP}" --listen-addr "${TAILSCALE_IP}:2377"
+            success "Docker Swarm re-bound to Tailscale (${TAILSCALE_IP})"
+        else
+            success "Docker Swarm is already active on ${SWARM_ADDR}"
+        fi
+    else
+        success "Docker Swarm is already active"
+    fi
 fi
 
 # Keep only 1 old (shutdown) task per slot so redeploys don't accumulate orphans.

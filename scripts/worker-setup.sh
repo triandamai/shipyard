@@ -14,7 +14,8 @@
 #      sudo bash worker-setup.sh \
 #        --token  SWMTKN-1-abc...xyz \
 #        --manager 192.168.1.10:2377 \
-#        [--advertise-addr 192.168.1.11]
+#        [--advertise-addr 192.168.1.11] \
+#        [--tailscale] [--tailscale-auth-key tskey-auth-...]
 #
 #  Required firewall ports between manager & worker nodes:
 #    - 2377/tcp          Swarm cluster management
@@ -151,16 +152,25 @@ yn() {
 SWARM_TOKEN=""
 MANAGER_ADDR=""
 ADVERTISE_ADDR=""
+USE_TAILSCALE="${USE_TAILSCALE:-}"
+TAILSCALE_AUTH_KEY="${TAILSCALE_AUTH_KEY:-}"
+TAILSCALE_IP=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --token)          SWARM_TOKEN="$2"; shift 2 ;;
-        --manager)        MANAGER_ADDR="$2"; shift 2 ;;
-        --advertise-addr) ADVERTISE_ADDR="$2"; shift 2 ;;
+        --token)              SWARM_TOKEN="$2"; shift 2 ;;
+        --manager)            MANAGER_ADDR="$2"; shift 2 ;;
+        --advertise-addr)     ADVERTISE_ADDR="$2"; shift 2 ;;
+        --tailscale)          USE_TAILSCALE="y"; shift ;;
+        --tailscale-auth-key) USE_TAILSCALE="y"; TAILSCALE_AUTH_KEY="$2"; shift 2 ;;
         --help|-h)
-            echo "Usage: $0 [--token SWMTKN-...] [--manager HOST:2377] [--advertise-addr IP]"
+            echo "Usage: $0 [--token SWMTKN-...] [--manager HOST:2377] [--advertise-addr IP] [--tailscale] [--tailscale-auth-key KEY]"
             echo ""
-            echo "Required firewall ports between Swarm nodes:"
+            echo "Options:"
+            echo "  --tailscale               Install/connect Tailscale VPN and advertise this worker's Tailscale IP"
+            echo "  --tailscale-auth-key KEY  Non-interactive Tailscale auth key (implies --tailscale)"
+            echo ""
+            echo "Required firewall ports between Swarm nodes (not needed publicly when using --tailscale):"
             echo "  2377/tcp (management), 7946/tcp+udp (gossip), 4789/udp (overlay VXLAN)"
             TELEMETRY_SKIP=1
             exit 0 ;;
@@ -231,20 +241,69 @@ fi
 ok "Docker daemon is reachable"
 
 # ─────────────────────────────────────────────────────────────────────────────
-step "Step 2 — Swarm Connection Details"
+step "Step 2 — Tailscale VPN (Optional)"
+
+dim "Recommended when manager and worker are on different clouds or behind NAT."
+dim "Tailscale encrypts Swarm traffic and avoids exposing ports 2377/7946/4789 publicly."
+echo ""
+
+if yn "Use Tailscale VPN for Swarm networking?" USE_TAILSCALE "n"; then
+    if command -v tailscale &>/dev/null; then
+        ok "Tailscale already installed"
+    else
+        info "Installing Tailscale..."
+        install_pkg curl ca-certificates >/dev/null 2>&1 || true
+        curl -fsSL https://tailscale.com/install.sh | sh
+        ok "Tailscale installed"
+    fi
+
+    systemctl enable --now tailscaled >/dev/null 2>&1 || true
+
+    TAILSCALE_IP=$(tailscale ip -4 2>/dev/null | head -1 || true)
+    if [[ -z "$TAILSCALE_IP" ]]; then
+        if [[ -n "$TAILSCALE_AUTH_KEY" ]]; then
+            info "Connecting to Tailscale using auth key..."
+            tailscale up --auth-key="$TAILSCALE_AUTH_KEY"
+        else
+            info "Please log in to Tailscale using the authentication URL shown below..."
+            tailscale up
+        fi
+        TAILSCALE_IP=$(tailscale ip -4 2>/dev/null | head -1 || true)
+    fi
+
+    if [[ -z "$TAILSCALE_IP" ]]; then
+        err "Tailscale is not connected (could not determine Tailscale IPv4). Run 'sudo tailscale up' and retry."
+    fi
+
+    if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -qi "Status: active"; then
+        ufw allow in on tailscale0 >/dev/null 2>&1 || true
+    fi
+
+    ok "Tailscale connected: ${TAILSCALE_IP}"
+    if [[ -z "$ADVERTISE_ADDR" ]]; then
+        ADVERTISE_ADDR="$TAILSCALE_IP"
+    fi
+fi
+
+# ─────────────────────────────────────────────────────────────────────────────
+step "Step 3 — Swarm Connection Details"
 
 dim "You can find these on your Shipyard dashboard:"
 dim "Settings › Infrastructure › Join Tokens"
 echo ""
 
-ask "Manager address (e.g. 192.168.1.10:2377):" MANAGER_ADDR
+if [[ -n "$TAILSCALE_IP" ]]; then
+    ask "Manager Tailscale address (e.g. 100.x.y.z:2377):" MANAGER_ADDR
+else
+    ask "Manager address (e.g. 192.168.1.10:2377):" MANAGER_ADDR
+fi
 [[ -z "$MANAGER_ADDR" ]] && err "Manager address is required"
 
 ask "Worker join token (SWMTKN-1-...):" SWARM_TOKEN
 [[ -z "$SWARM_TOKEN" ]] && err "Join token is required"
 
 # ─────────────────────────────────────────────────────────────────────────────
-step "Step 3 — Registry Credentials"
+step "Step 4 — Registry Credentials"
 
 dim "Workers pull images directly from registries. Configure credentials"
 dim "here so private images work without extra steps after joining."
@@ -291,7 +350,7 @@ if yn "Configure a custom/self-hosted registry?" DO_CUSTOM; then
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
-step "Step 4 — Joining the Swarm"
+step "Step 5 — Joining the Swarm"
 
 # Leave existing swarm if any
 SWARM_STATE=$(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null || echo "inactive")
@@ -323,7 +382,7 @@ else
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
-step "Step 5 — Verification"
+step "Step 6 — Verification"
 
 NODE_ID=$(docker info --format '{{.Swarm.NodeID}}' 2>/dev/null || echo "")
 NODE_ADDR=$(docker info --format '{{.Swarm.NodeAddr}}' 2>/dev/null || echo "")
