@@ -3380,22 +3380,15 @@ impl DeploymentEngine {
                     }
                 }
 
-                // Store the built image tag so the UI can display what's deployed.
-                sqlx::query("UPDATE services SET image = $1 WHERE id = $2")
-                    .bind(&local_tag)
-                    .bind(service_id)
-                    .execute(&self.db)
-                    .await
-                    .map_err(|e| AppError::Database(e.to_string()))?;
-
-                // Push to internal registry if a hostname is configured (best-effort, non-fatal).
-                // This makes the image available for cross-node pulls and for Case 1 deploys.
+                // Push to internal registry whenever configured so Docker Swarm
+                // (manager AND worker nodes) pulls the pushed registry image
+                // (`registry.../ns/repo:<sha>`) rather than an unpushed local tag.
                 let final_ref = if !self.registry_hostname.is_empty() && self.registry.is_some() {
                     let sha_len = 7.min(commit_info.sha.len());
                     let tag = &commit_info.sha[..sha_len];
                     let repo = self.service_slug_or_id(service_id).await;
 
-                    let push_msg = format!("Saving and pushing Docker image to internal storage: {local_tag}");
+                    let push_msg = format!("Saving and pushing Docker image to internal registry: {local_tag}");
                     self.insert_log(deployment_id, Some(step_id), "info", &push_msg).await;
                     self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "info", &push_msg).await;
 
@@ -3411,11 +3404,7 @@ impl DeploymentEngine {
                     ).await;
 
                     match push_result {
-                        Ok(_) => {
-                            let pushed_msg = "Successfully pushed Docker image layers to internal registry storage".to_string();
-                            self.insert_log(deployment_id, Some(step_id), "info", &pushed_msg).await;
-                            self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "info", &pushed_msg).await;
-
+                        Ok(manifest_digest) => {
                             // Resolve namespace id and slug for this project
                             let ns_row: Option<(Uuid, String)> = sqlx::query_as(
                                 "SELECT id, slug FROM registry_namespaces WHERE org_id = $1 AND project_id = $2",
@@ -3426,21 +3415,33 @@ impl DeploymentEngine {
                             .await
                             .map_err(|e| AppError::Database(e.to_string()))?;
 
-                            if let Some((_ns_id, ns_slug)) = ns_row {
-                                let canonical_base = format!("{}/{}/{}", self.registry_hostname, ns_slug, repo);
-                                let canonical_ref = format!("{canonical_base}:{tag}");
+                            let (_ns_id, ns_slug) = ns_row.ok_or_else(|| {
+                                AppError::Internal(format!(
+                                    "Internal registry namespace not found after pushing image for project {project_id}"
+                                ))
+                            })?;
 
-                                // Tag in local docker daemon so both canonical reference and latest are present locally
-                                if let Err(e) = self.docker.tag_image(&local_tag, &canonical_base, tag).await {
-                                    tracing::warn!("Failed to tag image as {canonical_ref}: {e}");
-                                }
-                                if let Err(e) = self.docker.tag_image(&local_tag, &canonical_base, "latest").await {
-                                    tracing::warn!("Failed to tag image as {canonical_base}:latest: {e}");
-                                }
+                            let host = self.registry_hostname.trim_end_matches('/');
+                            let canonical_base = format!("{host}/{ns_slug}/{repo}");
+                            let canonical_ref = canonical_internal_image_ref(host, &ns_slug, &repo, tag);
+
+                            // Tag in local docker daemon so both canonical reference and latest are present locally
+                            if let Err(e) = self.docker.tag_image(&local_tag, &canonical_base, tag).await {
+                                tracing::warn!("Failed to tag image as {canonical_ref}: {e}");
+                            }
+                            if let Err(e) = self.docker.tag_image(&local_tag, &canonical_base, "latest").await {
+                                tracing::warn!("Failed to tag image as {canonical_base}:latest: {e}");
                             }
 
-                            // Return local_tag so Docker Swarm runs it immediately from the local daemon without network pull failure
-                            local_tag
+                            let pushed_msg = format!(
+                                "Pushed Docker image to internal registry: {canonical_ref} ({manifest_digest})"
+                            );
+                            self.insert_log(deployment_id, Some(step_id), "info", &pushed_msg).await;
+                            self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "info", &pushed_msg).await;
+
+                            // Return the pushed internal registry reference so Swarm
+                            // creates/updates the service with a pullable image across all nodes.
+                            canonical_ref
                         }
                         Err(e) => {
                             let err_msg = format!("Failed to push Docker image to internal registry storage: {e}");
@@ -3453,6 +3454,14 @@ impl DeploymentEngine {
                 } else {
                     local_tag
                 };
+
+                // Store the final deployed image reference so the UI displays what's running.
+                sqlx::query("UPDATE services SET image = $1 WHERE id = $2")
+                    .bind(&final_ref)
+                    .bind(service_id)
+                    .execute(&self.db)
+                    .await
+                    .map_err(|e| AppError::Database(e.to_string()))?;
 
                 tracing::info!("Git build complete: {final_ref}");
                 Ok(final_ref)
@@ -6788,6 +6797,16 @@ fn task_matches_target_image(task_image: &str, target_image: &str) -> bool {
     task_image == normalized || task_image.starts_with(&format!("{normalized}@"))
 }
 
+fn canonical_internal_image_ref(
+    registry_hostname: &str,
+    ns_slug: &str,
+    repo: &str,
+    tag: &str,
+) -> String {
+    let host = registry_hostname.trim_end_matches('/');
+    format!("{host}/{ns_slug}/{repo}:{tag}")
+}
+
 fn extract_task_id_from_message(message: &str) -> Option<&str> {
     let idx = message.find("of task ")?;
     let rest = &message[idx + "of task ".len()..];
@@ -7491,6 +7510,19 @@ services:
             Some("pjt0ypeilh3xk4p0azojvnv39")
         );
         assert_eq!(extract_task_id_from_message("update completed"), None);
+    }
+
+    #[test]
+    fn canonical_internal_image_ref_formats_clean_registry_ref() {
+        assert_eq!(
+            canonical_internal_image_ref(
+                "registry.nomi.build/",
+                "nomi/nomi-dock-production",
+                "builder",
+                "33fcc5f"
+            ),
+            "registry.nomi.build/nomi/nomi-dock-production/builder:33fcc5f"
+        );
     }
 }
 
