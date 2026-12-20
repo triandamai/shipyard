@@ -5,15 +5,22 @@ use axum::{
     body::Body,
 };
 use bytes::Bytes;
+use futures::StreamExt;
 use serde::Deserialize;
 use sha2::{Sha256, Digest};
 use uuid::Uuid;
 
 use crate::{
     error::{RegistryError, Result},
-    storage::{blob_key, is_valid_sha256_digest, upload_key, StorageError},
+    storage::{blob_key, is_valid_sha256_digest, upload_key, ByteStream, StorageError},
     RegistryState,
 };
+
+fn body_to_byte_stream(body: Body) -> ByteStream {
+    Box::pin(body.into_data_stream().map(|res| {
+        res.map_err(|e| StorageError::Backend(format!("request body read error: {e}")))
+    }))
+}
 
 // ── POST /v2/<name>/blobs/uploads/ ──────────────────────────────────────────
 
@@ -49,7 +56,7 @@ pub async fn initiate_upload(
 pub async fn patch_upload(
     State(state): State<RegistryState>,
     Path((org, project, repo, session_id)): Path<(String, String, String, String)>,
-    body: Bytes,
+    body: Body,
 ) -> Result<Response> {
     let session_uuid = Uuid::parse_str(&session_id)
         .map_err(|_| RegistryError::UploadNotFound(session_id.clone()))?;
@@ -62,19 +69,12 @@ pub async fn patch_upload(
     .await?
     .ok_or_else(|| RegistryError::UploadNotFound(session_id.clone()))?;
 
-    let (storage_key, bytes_received) = row;
+    let (storage_key, _bytes_received) = row;
 
-    let existing = if bytes_received > 0 {
-        state.storage.get_bytes(&storage_key).await.unwrap_or_default()
-    } else {
-        Bytes::new()
-    };
-
-    let new_len = existing.len() + body.len();
-    let mut combined = bytes::BytesMut::with_capacity(new_len);
-    combined.extend_from_slice(&existing);
-    combined.extend_from_slice(&body);
-    state.storage.put(&storage_key, combined.freeze()).await?;
+    let new_len = state
+        .storage
+        .append_stream(&storage_key, body_to_byte_stream(body))
+        .await?;
 
     sqlx::query("UPDATE registry_upload_sessions SET bytes_received = $1 WHERE id = $2")
         .bind(new_len as i64)
@@ -105,7 +105,7 @@ pub async fn finalise_upload(
     State(state): State<RegistryState>,
     Path((org, project, repo, session_id)): Path<(String, String, String, String)>,
     Query(q): Query<FinaliseQuery>,
-    body: Bytes,
+    body: Body,
 ) -> Result<Response> {
     let session_uuid = Uuid::parse_str(&session_id)
         .map_err(|_| RegistryError::UploadNotFound(session_id.clone()))?;
@@ -118,29 +118,26 @@ pub async fn finalise_upload(
     .await?
     .ok_or_else(|| RegistryError::UploadNotFound(session_id.clone()))?;
 
-    let (storage_key, bytes_received) = row;
+    let (storage_key, _bytes_received) = row;
 
-    let existing = if bytes_received > 0 {
-        state.storage.get_bytes(&storage_key).await.unwrap_or_default()
-    } else {
-        Bytes::new()
-    };
+    // Stream any trailing bytes (or the full monolithic PUT payload) directly to storage.
+    state
+        .storage
+        .append_stream(&storage_key, body_to_byte_stream(body))
+        .await?;
 
-    let mut combined = bytes::BytesMut::with_capacity(existing.len() + body.len());
-    combined.extend_from_slice(&existing);
-    combined.extend_from_slice(&body);
-    let blob_bytes = combined.freeze();
-
-    let actual_digest = compute_digest(&blob_bytes);
+    let (actual_digest, size_u64) = state.storage.sha256_and_size(&storage_key).await?;
     if actual_digest != q.digest {
         return Err(RegistryError::DigestMismatch { expected: q.digest, got: actual_digest });
     }
 
-    let size = blob_bytes.len() as i64;
+    let size = size_u64 as i64;
     let key = blob_key(&actual_digest);
 
     if !state.storage.exists(&key).await? {
-        state.storage.put(&key, blob_bytes).await?;
+        state.storage.move_object(&storage_key, &key).await?;
+    } else {
+        let _ = state.storage.delete(&storage_key).await;
     }
 
     sqlx::query(
@@ -156,7 +153,6 @@ pub async fn finalise_upload(
     .execute(&state.db)
     .await?;
 
-    let _ = state.storage.delete(&storage_key).await;
     sqlx::query("DELETE FROM registry_upload_sessions WHERE id = $1")
         .bind(session_uuid)
         .execute(&state.db)
