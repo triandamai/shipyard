@@ -1,9 +1,9 @@
 <script lang="ts">
-	import { Plus, ChevronsUpDown, ArrowLeftRight, Package, Command, ShieldAlert } from '@lucide/svelte';
+	import { Plus, ArrowLeftRight, Package, Command, ShieldAlert } from '@lucide/svelte';
 	import { page } from '$app/state';
-	import { NavDrawer, Button, Avatar } from '$lib/components/ui';
+	import { NavDrawer, Button } from '$lib/components/ui';
+	import OrgSwitcher from '$lib/components/OrgSwitcher.svelte';
 	import { projectStore } from '$lib/stores/project.store';
-	import { orgStore } from '$lib/stores/org.store';
 	import { uiStore } from '$lib/stores/ui.store';
 	import { authStore } from '$lib/stores/auth.store';
 
@@ -13,7 +13,6 @@
 
 	let { orgSlug }: Props = $props();
 
-	let org = $derived($orgStore.activeOrg);
 	let open = $derived(!$uiStore.sidebarCollapsed);
 	let isSuperadmin = $derived($authStore.user?.is_superadmin === true);
 
@@ -47,14 +46,7 @@
 	onClose={() => uiStore.setSidebarCollapsed(true)}
 >
 	{#snippet header()}
-		<a href="/orgs" class="pd-org" title="Switch organization" onclick={closeOnMobile}>
-			<Avatar initials={org ? org.name.charAt(0) : 'O'} size={34} />
-			<span class="pd-org-info">
-				<span class="pd-org-name" title={org?.name ?? 'Organization'}>{org?.name ?? 'Organization'}</span>
-				<span class="pd-org-slug">{org?.slug ?? ''}</span>
-			</span>
-			<ChevronsUpDown size={15} class="pd-org-chevron" />
-		</a>
+		<OrgSwitcher variant="drawer" preserveSection onNavigate={closeOnMobile} />
 	{/snippet}
 	{#snippet extra()}
 		<nav class="pd-mobile-nav" aria-label="More navigation">
@@ -111,30 +103,6 @@
 </NavDrawer>
 
 <style>
-	.pd-org {
-		display: flex;
-		align-items: center;
-		gap: 10px;
-		min-width: 0;
-		max-width: 100%;
-		padding: 8px 10px;
-		border-radius: var(--radius-md);
-		background: var(--bg-surface);
-		border: 1px solid var(--border);
-		text-decoration: none;
-		color: inherit;
-		transition: background var(--transition-fast), border-color var(--transition-fast);
-	}
-	.pd-org:hover {
-		background: var(--md-sys-color-surface-container);
-		border-color: var(--border-hover);
-	}
-	.pd-org:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-	.pd-org-info { display: flex; flex-direction: column; min-width: 0; flex: 1; max-width: 100%; }
-	.pd-org-name { font-size: 13.5px; font-weight: 700; color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-	.pd-org-slug { font-size: 11px; color: var(--text-dim); font-family: var(--font-mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-	.pd-org :global(.pd-org-chevron) { color: var(--text-dim); flex-shrink: 0; }
-
 	.pd-mobile-nav { display: none; }
 
 	@media (max-width: 639px) {

@@ -168,6 +168,8 @@ export interface Organization {
 	/** Integration that manages this org (e.g. "nomi"); null for dashboard orgs. */
 	integration?: string | null;
 	labels?: Labels;
+	/** Calling user's direct membership role, or null when accessed via superadmin/staff privileges. */
+	my_role?: MemberRole | null;
 }
 
 export interface Plan {
