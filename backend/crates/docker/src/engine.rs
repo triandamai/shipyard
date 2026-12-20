@@ -78,6 +78,11 @@ pub trait DockerEngine: Send + Sync {
         opts: LogOpts,
     ) -> AppResult<Vec<String>>;
 
+    /// Fetch log lines for a Swarm task by task ID (works across worker nodes).
+    async fn task_logs(&self, _task_id: &str, _tail: usize) -> AppResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// Create an overlay network and return its ID.
     async fn create_network(&self, name: &str, driver: &str) -> AppResult<String>;
 
@@ -669,6 +674,133 @@ impl BollardDockerEngine {
             }
             Ok(raw_body.to_string())
         }
+    }
+
+    async fn raw_unix_request_bytes(method: &str, path: &str) -> AppResult<Vec<u8>> {
+        use tokio::net::UnixStream;
+
+        let socket_path = "/var/run/docker.sock";
+        let mut stream = UnixStream::connect(socket_path).await.map_err(|e| {
+            AppError::Docker(format!("Cannot connect to Docker socket: {e}"))
+        })?;
+
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\
+             \r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| AppError::Docker(format!("Write to Docker socket failed: {e}")))?;
+
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .await
+            .map_err(|e| AppError::Docker(format!("Read from Docker socket failed: {e}")))?;
+
+        let header_end = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| i + 4)
+            .unwrap_or(response.len());
+        let header_str = String::from_utf8_lossy(&response[..header_end]);
+        let first_line = header_str.lines().next().unwrap_or("");
+        let is_chunked = header_str
+            .lines()
+            .any(|l| l.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+        let raw_body = &response[header_end..];
+
+        if !first_line.contains("200") && !first_line.contains("201") && !first_line.contains("204") {
+            let preview = String::from_utf8_lossy(&raw_body[..raw_body.len().min(300)]);
+            return Err(AppError::Docker(format!(
+                "Docker API error: {first_line}  body={preview}"
+            )));
+        }
+
+        if is_chunked {
+            Ok(decode_chunked_bytes(raw_body))
+        } else {
+            Ok(raw_body.to_vec())
+        }
+    }
+}
+
+fn encode_docker_filter_query(filters_json: &str) -> String {
+    filters_json
+        .replace('%', "%25")
+        .replace('{', "%7B")
+        .replace('}', "%7D")
+        .replace('[', "%5B")
+        .replace(']', "%5D")
+        .replace('"', "%22")
+        .replace(':', "%3A")
+        .replace(',', "%2C")
+        .replace(' ', "%20")
+}
+
+fn decode_chunked_bytes(mut input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {
+        let size_str = std::str::from_utf8(&input[..pos])
+            .unwrap_or("0")
+            .split(';')
+            .next()
+            .unwrap_or("0")
+            .trim();
+        let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+        if size == 0 {
+            break;
+        }
+        let data_start = pos + 2;
+        if data_start + size > input.len() {
+            break;
+        }
+        out.extend_from_slice(&input[data_start..data_start + size]);
+        let next = data_start + size + 2;
+        if next >= input.len() {
+            break;
+        }
+        input = &input[next..];
+    }
+    out
+}
+
+/// Demux Docker's 8-byte multiplexed log framing (`[stream_type, 0, 0, 0, size_be_u32]`),
+/// falling back to plain UTF-8 lines if the payload is not multiplexed (e.g. TTY).
+fn demux_docker_log_frames(raw: &[u8]) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut parsed_any = false;
+
+    while i + 8 <= raw.len() {
+        let stream_type = raw[i];
+        let zero_pad = raw[i + 1] == 0 && raw[i + 2] == 0 && raw[i + 3] == 0;
+        let len = u32::from_be_bytes([raw[i + 4], raw[i + 5], raw[i + 6], raw[i + 7]]) as usize;
+        if !matches!(stream_type, 1 | 2) || !zero_pad || i + 8 + len > raw.len() {
+            break;
+        }
+        parsed_any = true;
+        let chunk = String::from_utf8_lossy(&raw[i + 8..i + 8 + len]);
+        for line in chunk.lines() {
+            out.push(line.to_string());
+        }
+        i += 8 + len;
+    }
+
+    if parsed_any {
+        out
+    } else {
+        String::from_utf8_lossy(raw)
+            .lines()
+            .map(String::from)
+            .collect()
     }
 }
 
@@ -1338,10 +1470,10 @@ impl DockerEngine for BollardDockerEngine {
 
     async fn list_tasks(&self, service_id: &str) -> AppResult<Vec<TaskInfo>> {
         // bollard 0.17 does not expose a `list_tasks` method; we call the
-        // Docker API directly over the Unix socket.
-        let path = format!(
-            "/v1.45/tasks?filters={{\"service\":[\"{service_id}\"]}}"
-        );
+        // Docker API directly over the Unix socket with URL-encoded filters.
+        let filters = serde_json::json!({ "service": [service_id] }).to_string();
+        let encoded = encode_docker_filter_query(&filters);
+        let path = format!("/v1.45/tasks?filters={encoded}");
         let body = BollardDockerEngine::raw_unix_request("GET", &path, None).await?;
 
         let tasks: Vec<serde_json::Value> = serde_json::from_str(&body)
@@ -1392,6 +1524,12 @@ impl DockerEngine for BollardDockerEngine {
         }
 
         Ok(lines)
+    }
+
+    async fn task_logs(&self, task_id: &str, tail: usize) -> AppResult<Vec<String>> {
+        let path = format!("/v1.45/tasks/{task_id}/logs?stdout=true&stderr=true&tail={tail}");
+        let raw = BollardDockerEngine::raw_unix_request_bytes("GET", &path).await?;
+        Ok(demux_docker_log_frames(&raw))
     }
 
     // ── Network management ────────────────────────────────────────────────────
@@ -3201,6 +3339,41 @@ mod exec_oneshot_tests {
         );
 
         assert_eq!(select_repo_digest("registry.nomi.build/nomi/backend", &[]), None);
+    }
+
+    #[test]
+    fn encode_docker_filter_query_percent_encodes_json_characters() {
+        let encoded = encode_docker_filter_query(r#"{"service":["platform-123"]}"#);
+        assert_eq!(
+            encoded,
+            "%7B%22service%22%3A%5B%22platform-123%22%5D%7D"
+        );
+    }
+
+    #[test]
+    fn demux_docker_log_frames_parses_multiplexed_stdout_and_stderr() {
+        let mut raw = Vec::new();
+        let line1 = b"starting server\n";
+        raw.extend_from_slice(&[1, 0, 0, 0]);
+        raw.extend_from_slice(&(line1.len() as u32).to_be_bytes());
+        raw.extend_from_slice(line1);
+        let line2 = b"Error: missing DATABASE_URL\n";
+        raw.extend_from_slice(&[2, 0, 0, 0]);
+        raw.extend_from_slice(&(line2.len() as u32).to_be_bytes());
+        raw.extend_from_slice(line2);
+
+        assert_eq!(
+            demux_docker_log_frames(&raw),
+            vec![
+                "starting server".to_string(),
+                "Error: missing DATABASE_URL".to_string(),
+            ]
+        );
+        // Plain TTY fallback
+        assert_eq!(
+            demux_docker_log_frames(b"plain line 1\nplain line 2\n"),
+            vec!["plain line 1".to_string(), "plain line 2".to_string()]
+        );
     }
 }
 

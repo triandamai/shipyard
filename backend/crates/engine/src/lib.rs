@@ -4833,11 +4833,15 @@ impl DeploymentEngine {
                     saw_updating = true;
                 }
             }
-            let tasks = self
-                .docker
-                .list_tasks(docker_svc_name)
-                .await
-                .unwrap_or_default();
+            let tasks = match self.docker.list_tasks(docker_svc_name).await {
+                Ok(t) => t,
+                Err(e) => {
+                    if attempt == 0 {
+                        tracing::warn!(service = %docker_svc_name, "list_tasks failed during convergence check: {e}");
+                    }
+                    Vec::new()
+                }
+            };
 
             let decision = evaluate_convergence(
                 &tasks,
@@ -4962,7 +4966,14 @@ impl DeploymentEngine {
         failed_task: Option<&TaskInfo>,
     ) -> AppError {
         let mut details = reason.to_string();
+        let mut container_id_opt: Option<&str> = None;
+        let mut task_id_opt: Option<String> = None;
+
         if let Some(task) = failed_task {
+            task_id_opt = Some(task.id.clone());
+            if !task.status.is_empty() {
+                details.push_str(&format!(" | task status: {}", task.status));
+            }
             if let Some(ref err) = task.error {
                 if !err.trim().is_empty() {
                     details.push_str(&format!(" | task error: {}", err.trim()));
@@ -4973,41 +4984,60 @@ impl DeploymentEngine {
             }
             if let Some(ref cid) = task.container_id {
                 if !cid.is_empty() {
-                    if let Ok(lines) = self
-                        .docker
-                        .container_logs(
-                            cid,
-                            LogOpts {
-                                stdout: true,
-                                stderr: true,
-                                tail: Some("50".to_string()),
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                    {
-                        let cleaned: Vec<String> = lines
-                            .into_iter()
-                            .map(|l| l.trim_end().to_string())
-                            .filter(|l| !l.is_empty())
-                            .collect();
-                        if !cleaned.is_empty() {
-                            if let Some((deployment_id, step_id)) = deploy_ctx {
-                                let header = format!("--- Container startup logs ({docker_svc_name}) ---");
-                                self.insert_log(deployment_id, Some(step_id), "error", &header).await;
-                                self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "error", &header).await;
-                                for line in &cleaned {
-                                    self.insert_log(deployment_id, Some(step_id), "error", line).await;
-                                    self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "error", line).await;
-                                }
-                            }
-                            let tail_start = cleaned.len().saturating_sub(15);
-                            let snippet = cleaned[tail_start..].join("\n");
-                            details.push_str(&format!("\nContainer startup logs:\n{snippet}"));
-                        }
-                    }
+                    container_id_opt = Some(cid.as_str());
                 }
             }
+        } else if let Some(tid) = extract_task_id_from_message(reason) {
+            task_id_opt = Some(tid.to_string());
+        }
+
+        // Fetch container startup logs: try local container_logs first, then fall back
+        // to Swarm's cluster-wide task_logs endpoint (which works when the task ran on a
+        // worker node or when list_tasks didn't return a container ID).
+        let mut raw_logs: Vec<String> = Vec::new();
+        if let Some(cid) = container_id_opt {
+            if let Ok(lines) = self
+                .docker
+                .container_logs(
+                    cid,
+                    LogOpts {
+                        stdout: true,
+                        stderr: true,
+                        tail: Some("50".to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                raw_logs = lines;
+            }
+        }
+        if raw_logs.is_empty() {
+            if let Some(ref tid) = task_id_opt {
+                if let Ok(lines) = self.docker.task_logs(tid, 50).await {
+                    raw_logs = lines;
+                }
+            }
+        }
+
+        let cleaned: Vec<String> = raw_logs
+            .into_iter()
+            .map(|l| l.trim_end().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !cleaned.is_empty() {
+            if let Some((deployment_id, step_id)) = deploy_ctx {
+                let header = format!("--- Container startup logs ({docker_svc_name}) ---");
+                self.insert_log(deployment_id, Some(step_id), "error", &header).await;
+                self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "error", &header).await;
+                for line in &cleaned {
+                    self.insert_log(deployment_id, Some(step_id), "error", line).await;
+                    self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "error", line).await;
+                }
+            }
+            let tail_start = cleaned.len().saturating_sub(15);
+            let snippet = cleaned[tail_start..].join("\n");
+            details.push_str(&format!("\nContainer startup logs:\n{snippet}"));
         }
         AppError::Docker(details)
     }
@@ -6758,6 +6788,17 @@ fn task_matches_target_image(task_image: &str, target_image: &str) -> bool {
     task_image == normalized || task_image.starts_with(&format!("{normalized}@"))
 }
 
+fn extract_task_id_from_message(message: &str) -> Option<&str> {
+    let idx = message.find("of task ")?;
+    let rest = &message[idx + "of task ".len()..];
+    let tid = rest
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '.' || c == ')' || c == ':')
+        .next()
+        .unwrap_or("")
+        .trim();
+    (!tid.is_empty()).then_some(tid)
+}
+
 fn is_failed_task(task: &TaskInfo) -> bool {
     matches!(task.status.as_str(), "failed" | "rejected")
         || (task.desired_state == "shutdown"
@@ -6821,11 +6862,20 @@ fn evaluate_convergence(
                     // Only fail if Swarm has actually begun processing THIS update
                     // (avoid tripping on a stale rollback/paused status from a prior deploy).
                     if saw_updating || !new_tasks.is_empty() {
+                        // Prefer the exact task named in Swarm's rollback message,
+                        // then latest_failure, then newest new task (catches exit-0 early termination).
+                        let named_task = extract_task_id_from_message(message)
+                            .and_then(|tid| tasks.iter().find(|t| t.id == tid).cloned());
+                        let fallback_new = new_tasks
+                            .iter()
+                            .copied()
+                            .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.created_at.cmp(&b.created_at)))
+                            .cloned();
                         return ConvergenceDecision::Failed {
                             reason: format!(
                                 "Docker Swarm rolled back or paused update (state={state}): {message}"
                             ),
-                            failed_task: latest_failure,
+                            failed_task: named_task.or(latest_failure).or(fallback_new),
                         };
                     }
                     return ConvergenceDecision::Pending;
@@ -7431,6 +7481,16 @@ services:
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn extract_task_id_from_message_parses_swarm_rollback_message() {
+        let msg = "update rolled back due to failure or early termination of task pjt0ypeilh3xk4p0azojvnv39";
+        assert_eq!(
+            extract_task_id_from_message(msg),
+            Some("pjt0ypeilh3xk4p0azojvnv39")
+        );
+        assert_eq!(extract_task_id_from_message("update completed"), None);
     }
 }
 
