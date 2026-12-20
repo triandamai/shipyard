@@ -983,23 +983,58 @@ fn format_bollard_error(err: &BollardError) -> String {
     }
 }
 
+fn normalize_service_image(image: &str) -> String {
+    if image.contains('@') {
+        return image.to_string();
+    }
+    let last_slash = image.rfind('/').unwrap_or(0);
+    let has_tag = image[last_slash..].contains(':');
+    if has_tag {
+        image.to_string()
+    } else {
+        format!("{image}:latest")
+    }
+}
+
+fn select_repo_digest(image: &str, repo_digests: &[String]) -> Option<String> {
+    let expected_prefix = format!("{image}@");
+    if let Some(exact) = repo_digests
+        .iter()
+        .find(|d| d.starts_with(&expected_prefix) && d[expected_prefix.len()..].starts_with("sha256:"))
+    {
+        return Some(exact.clone());
+    }
+    repo_digests
+        .iter()
+        .find(|d| {
+            d.split_once('@')
+                .map(|(_, digest)| digest.starts_with("sha256:"))
+                .unwrap_or(false)
+        })
+        .cloned()
+}
+
+fn to_docker_credentials(auth: Option<&RegistryAuthSpec>) -> Option<bollard::auth::DockerCredentials> {
+    auth.map(|a| bollard::auth::DockerCredentials {
+        username: Some(a.username.clone()),
+        password: Some(a.password.clone()),
+        serveraddress: Some(a.server_address.clone()),
+        ..Default::default()
+    })
+}
+
 #[async_trait::async_trait]
 impl DockerEngine for BollardDockerEngine {
     // ── Service management ────────────────────────────────────────────────────
 
     async fn create_service(&self, spec: ServiceSpec) -> AppResult<String> {
-        // Build a fully-qualified image reference that includes the tag.
-        let image = if spec.image.contains(':') {
-            spec.image.clone()
-        } else {
-            format!("{}:latest", spec.image)
-        };
-
+        let image = normalize_service_image(&spec.image);
+        let credentials = to_docker_credentials(spec.registry_auth.as_ref());
         let bollard_spec = Self::build_bollard_spec_with_image(&spec, &image);
 
         let resp = self
             .client
-            .create_service(bollard_spec, None)
+            .create_service(bollard_spec, credentials)
             .await
             .map_err(|e| AppError::Docker(format!("create_service failed: {e}")))?;
 
@@ -1026,12 +1061,8 @@ impl DockerEngine for BollardDockerEngine {
             .and_then(|v| v.index)
             .ok_or_else(|| AppError::Docker("Could not read service version".into()))?;
 
-        let image = if spec.image.contains(':') {
-            spec.image.clone()
-        } else {
-            format!("{}:latest", spec.image)
-        };
-
+        let image = normalize_service_image(&spec.image);
+        let credentials = to_docker_credentials(spec.registry_auth.as_ref());
         let mut bollard_spec = Self::build_bollard_spec_with_image(&spec, &image);
 
         // Retrieve current force_update value and increment it so Swarm always restarts tasks.
@@ -1046,16 +1077,14 @@ impl DockerEngine for BollardDockerEngine {
             tt.force_update = Some(current_force.wrapping_add(1));
         }
 
+        let opts = UpdateServiceOptions {
+            version,
+            registry_auth_from: credentials.is_none(),
+            ..Default::default()
+        };
+
         self.client
-            .update_service(
-                id,
-                bollard_spec,
-                UpdateServiceOptions {
-                    version,
-                    ..Default::default()
-                },
-                None,
-            )
+            .update_service(id, bollard_spec, opts, credentials)
             .await
             .map_err(|e| AppError::Docker(format!("update_service failed: {e}")))?;
 
@@ -1574,15 +1603,17 @@ impl DockerEngine for BollardDockerEngine {
         match self.client.inspect_image(&image_ref).await {
             Ok(info) => {
                 // repo_digests entries look like "repo/name@sha256:..."
+                // Prefer the digest matching this exact repository; do NOT fall
+                // back to `info.id` (local image config digest), which is not a
+                // valid registry manifest digest and causes Swarm pulls to fail.
                 if let Some(digests) = info.repo_digests {
-                    if let Some(d) = digests.into_iter().find(|d| d.contains('@')) {
+                    if let Some(d) = select_repo_digest(image, &digests) {
                         return Ok(d);
                     }
                 }
-                // Fall back to bare image ID as "@sha256:..."
-                if let Some(id) = info.id {
-                    return Ok(format!("{image}@{id}"));
-                }
+                tracing::warn!(
+                    "resolve_image_digest found no matching RepoDigests for {image_ref}; using tag ref"
+                );
                 Ok(image_ref)
             }
             Err(e) => {
@@ -3129,6 +3160,44 @@ mod exec_oneshot_tests {
             format_bollard_error(&err),
             "manifest unknown: manifest not found"
         );
+    }
+
+    #[test]
+    fn normalize_service_image_handles_digests_ports_and_tags() {
+        assert_eq!(
+            normalize_service_image("registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c"),
+            "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c"
+        );
+        assert_eq!(
+            normalize_service_image("localhost:5000/nomi/backend"),
+            "localhost:5000/nomi/backend:latest"
+        );
+        assert_eq!(
+            normalize_service_image("localhost:5000/nomi/backend:v1.2.3"),
+            "localhost:5000/nomi/backend:v1.2.3"
+        );
+        assert_eq!(normalize_service_image("nginx"), "nginx:latest");
+        assert_eq!(normalize_service_image("nginx:alpine"), "nginx:alpine");
+    }
+
+    #[test]
+    fn select_repo_digest_prefers_matching_repo_and_ignores_non_sha256() {
+        let digests = vec![
+            "other.registry/org/backend@sha256:111111".to_string(),
+            "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c".to_string(),
+        ];
+        assert_eq!(
+            select_repo_digest("registry.nomi.build/nomi/backend", &digests),
+            Some("registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c".to_string())
+        );
+
+        let fallback_only = vec!["other.registry/org/backend@sha256:222222".to_string()];
+        assert_eq!(
+            select_repo_digest("registry.nomi.build/nomi/backend", &fallback_only),
+            Some("other.registry/org/backend@sha256:222222".to_string())
+        );
+
+        assert_eq!(select_repo_digest("registry.nomi.build/nomi/backend", &[]), None);
     }
 }
 

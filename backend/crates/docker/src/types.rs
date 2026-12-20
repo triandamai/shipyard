@@ -5,6 +5,15 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use tokio::io::AsyncWrite;
 
+/// Optional registry credentials sent to Docker Swarm via `X-Registry-Auth`
+/// so worker nodes can pull private images (including `@sha256:...` digests).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegistryAuthSpec {
+    pub username: String,
+    pub password: String,
+    pub server_address: String,
+}
+
 /// Specification for creating/updating a swarm service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceSpec {
@@ -24,6 +33,9 @@ pub struct ServiceSpec {
     /// Extra DNS aliases per network name (network -> aliases).
     #[serde(default)]
     pub network_aliases: HashMap<String, Vec<String>>,
+    /// Optional registry credentials forwarded to Swarm on create/update.
+    #[serde(default)]
+    pub registry_auth: Option<RegistryAuthSpec>,
 }
 
 /// Specification for creating a single plain (non-Swarm) container — used for
@@ -93,7 +105,7 @@ pub struct ResourceSpec {
 }
 
 /// Information about a swarm task.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskInfo {
     pub id: String,
     pub service_id: String,
