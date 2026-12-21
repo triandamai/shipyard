@@ -295,7 +295,14 @@ async fn async_main() {
     // Spawn Docker Event Worker (with exponential backoff restart loop)
     {
         let worker = event_worker.clone();
+        let history_docker = Arc::clone(&docker_engine);
         tokio::spawn(async move {
+            match history_docker.ensure_swarm_task_history_limit(3).await {
+                Ok(true) => tracing::info!("Raised Swarm TaskHistoryRetentionLimit to 3 for rollback diagnostics"),
+                Ok(false) => {}
+                Err(e) => tracing::debug!("Could not check/update Swarm TaskHistoryRetentionLimit: {e}"),
+            }
+
             // Reconcile DB state with Docker on startup
             if let Err(e) = worker.reconcile_on_startup().await {
                 tracing::warn!("Startup reconciliation failed: {e}");

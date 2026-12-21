@@ -83,6 +83,18 @@ pub trait DockerEngine: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Fetch recent log lines for a Swarm service (cluster-wide fallback when an
+    /// individual task was evicted before logs could be read).
+    async fn service_logs(&self, _service_id: &str, _tail: usize) -> AppResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Raise Swarm `TaskHistoryRetentionLimit` to at least `min_limit` if it is
+    /// currently explicitly set below `min_limit`. Returns `Ok(true)` if updated.
+    async fn ensure_swarm_task_history_limit(&self, _min_limit: i64) -> AppResult<bool> {
+        Ok(false)
+    }
+
     /// Create an overlay network and return its ID.
     async fn create_network(&self, name: &str, driver: &str) -> AppResult<String>;
 
@@ -527,9 +539,9 @@ impl BollardDockerEngine {
         });
 
         // Start the new task before stopping the old one so there is no
-        // availability gap during redeploys. Swarm will still record one
-        // shutdown task per update (task history), which we keep at 1 via
-        // the install-time `docker swarm update --task-history-limit 1`.
+        // availability gap during redeploys. Swarm records shutdown tasks per
+        // slot (task history), which we keep at 3 via `docker swarm update
+        // --task-history-limit 3` so failed rollback tasks remain inspectable.
         //
         // Exception: a service with writable persistent storage or published
         // host-mode ports must stop the old task first. Two containers sharing
@@ -1545,6 +1557,31 @@ impl DockerEngine for BollardDockerEngine {
         let path = format!("/v1.45/tasks/{task_id}/logs?stdout=true&stderr=true&tail={tail}");
         let raw = BollardDockerEngine::raw_unix_request_bytes("GET", &path).await?;
         Ok(demux_docker_log_frames(&raw))
+    }
+
+    async fn service_logs(&self, service_id: &str, tail: usize) -> AppResult<Vec<String>> {
+        let path = format!("/v1.45/services/{service_id}/logs?stdout=true&stderr=true&tail={tail}");
+        let raw = BollardDockerEngine::raw_unix_request_bytes("GET", &path).await?;
+        Ok(demux_docker_log_frames(&raw))
+    }
+
+    async fn ensure_swarm_task_history_limit(&self, min_limit: i64) -> AppResult<bool> {
+        let body = BollardDockerEngine::raw_unix_request("GET", "/v1.45/swarm", None)
+            .await
+            .map_err(|e| AppError::Docker(format!("GET /swarm failed: {e}")))?;
+        let v: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|e| AppError::Docker(format!("Failed to parse swarm response: {e}")))?;
+
+        let Some((version, new_spec)) = bump_task_history_limit_spec(&v, min_limit) else {
+            return Ok(false);
+        };
+        let payload = serde_json::to_string(&new_spec)
+            .map_err(|e| AppError::Docker(format!("Failed to serialize swarm spec: {e}")))?;
+        let path = format!("/v1.45/swarm/update?version={version}");
+        BollardDockerEngine::raw_unix_request("POST", &path, Some(&payload))
+            .await
+            .map_err(|e| AppError::Docker(format!("POST /swarm/update failed: {e}")))?;
+        Ok(true)
     }
 
     // ── Network management ────────────────────────────────────────────────────
@@ -3088,6 +3125,20 @@ fn build_http_health_config(hc: &HealthcheckSpec) -> HealthConfig {
     }
 }
 
+fn bump_task_history_limit_spec(
+    swarm_json: &serde_json::Value,
+    min_limit: i64,
+) -> Option<(u64, serde_json::Value)> {
+    let version = swarm_json["Version"]["Index"].as_u64()?;
+    let mut spec = swarm_json.get("Spec")?.clone();
+    let current = spec["Orchestration"]["TaskHistoryRetentionLimit"].as_i64()?;
+    if current >= min_limit {
+        return None;
+    }
+    spec["Orchestration"]["TaskHistoryRetentionLimit"] = serde_json::json!(min_limit);
+    Some((version, spec))
+}
+
 fn task_value_to_detail(v: &serde_json::Value) -> TaskDetail {
     let id = v["ID"].as_str().unwrap_or("").to_string();
     let service_id = v["ServiceID"].as_str().unwrap_or("").to_string();
@@ -3560,6 +3611,48 @@ mod exec_oneshot_tests {
             bspec.rollback_config.unwrap().order,
             Some(ServiceSpecRollbackConfigOrderEnum::STOP_FIRST)
         );
+    }
+
+    #[test]
+    fn bump_task_history_limit_spec_only_raises_limits_below_minimum() {
+        let low = serde_json::json!({
+            "Version": { "Index": 42 },
+            "Spec": {
+                "Name": "default",
+                "Orchestration": { "TaskHistoryRetentionLimit": 1 }
+            }
+        });
+        let (ver, updated) = bump_task_history_limit_spec(&low, 3).expect("should raise from 1 to 3");
+        assert_eq!(ver, 42);
+        assert_eq!(updated["Orchestration"]["TaskHistoryRetentionLimit"], 3);
+        assert_eq!(updated["Name"], "default");
+
+        let already_ok = serde_json::json!({
+            "Version": { "Index": 43 },
+            "Spec": {
+                "Name": "default",
+                "Orchestration": { "TaskHistoryRetentionLimit": 3 }
+            }
+        });
+        assert!(bump_task_history_limit_spec(&already_ok, 3).is_none());
+
+        let higher = serde_json::json!({
+            "Version": { "Index": 44 },
+            "Spec": {
+                "Name": "default",
+                "Orchestration": { "TaskHistoryRetentionLimit": 5 }
+            }
+        });
+        assert!(bump_task_history_limit_spec(&higher, 3).is_none());
+
+        let default_omitted = serde_json::json!({
+            "Version": { "Index": 45 },
+            "Spec": {
+                "Name": "default",
+                "Orchestration": {}
+            }
+        });
+        assert!(bump_task_history_limit_spec(&default_omitted, 3).is_none());
     }
 }
 

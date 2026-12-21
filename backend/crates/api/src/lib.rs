@@ -93,8 +93,9 @@ impl FromRef<AppState> for RegistryState {
         RegistryState {
             db:         s.db.clone(),
             storage:    Arc::clone(&s.registry_storage),
-            hostname:   s.config.registry.hostname.clone(),
-            jwt_secret: s.config.auth.jwt_secret.clone(),
+            hostname:             s.config.registry.hostname.clone(),
+            jwt_secret:           s.config.auth.jwt_secret.clone(),
+            internal_pull_secret: s.config.auth.secret_key.clone(),
         }
     }
 }

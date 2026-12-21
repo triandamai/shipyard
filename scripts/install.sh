@@ -369,6 +369,22 @@ if [[ "${USE_TAILSCALE}" == "y" || "${USE_TAILSCALE}" == "Y" || "${USE_TAILSCALE
     if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -qi "Status: active"; then
         ufw allow in on tailscale0 >/dev/null 2>&1 || true
     fi
+    if command -v iptables &>/dev/null; then
+        iptables -C INPUT -i tailscale0 -j ACCEPT >/dev/null 2>&1 || iptables -I INPUT -i tailscale0 -j ACCEPT >/dev/null 2>&1 || true
+    fi
+    if command -v firewall-cmd &>/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+    if command -v systemctl &>/dev/null; then
+        mkdir -p /etc/systemd/system/docker.service.d
+        cat > /etc/systemd/system/docker.service.d/tailscale-after.conf <<'DROPIN'
+[Unit]
+After=tailscaled.service
+Wants=tailscaled.service
+DROPIN
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
 
     success "Tailscale connected: ${TAILSCALE_IP}"
 fi
@@ -378,7 +394,7 @@ step "Checking Docker Swarm"
 if [[ "$(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null)" != "active" ]]; then
     info "Initializing Docker Swarm..."
     if [[ -n "${TAILSCALE_IP}" ]]; then
-        docker swarm init --advertise-addr "${TAILSCALE_IP}" --listen-addr "${TAILSCALE_IP}:2377"
+        docker swarm init --advertise-addr "${TAILSCALE_IP}" --listen-addr "${TAILSCALE_IP}:2377" --data-path-addr "${TAILSCALE_IP}"
         success "Docker Swarm initialized on Tailscale (${TAILSCALE_IP})"
     else
         PRIMARY_IP=$(hostname -I 2>/dev/null | awk '{print $1}')
@@ -390,23 +406,40 @@ if [[ "$(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null)" != "acti
     fi
 else
     SWARM_ADDR=$(docker info --format '{{.Swarm.NodeAddr}}' 2>/dev/null || echo "")
-    if [[ -n "${TAILSCALE_IP}" && -n "${SWARM_ADDR}" && "${SWARM_ADDR}" != "${TAILSCALE_IP}" ]]; then
-        warn "Docker Swarm is already active on ${SWARM_ADDR} (Tailscale IP is ${TAILSCALE_IP})."
+    SWARM_MGR_ADDR=$(docker node inspect self --format '{{.ManagerStatus.Addr}}' 2>/dev/null | cut -d: -f1 || echo "")
+    if [[ -n "${TAILSCALE_IP}" && ( "${SWARM_ADDR}" != "${TAILSCALE_IP}" || "${SWARM_MGR_ADDR}" != "${TAILSCALE_IP}" ) ]]; then
+        warn "Swarm advertise/manager address (${SWARM_MGR_ADDR:-$SWARM_ADDR}) does not match Tailscale IP (${TAILSCALE_IP})."
+        warn "Note: '--force-new-cluster' leaves ManagerStatus.Addr stuck on the old IP, which prevents"
+        warn "Tailscale workers from joining overlay DNS/gossip (port 7946)."
+        warn "A clean re-init preserves all named volumes and host data; existing Swarm services"
+        warn "can be restored afterwards via Shipyard Admin -> Migration -> Reconcile."
         REBIND_SWARM=""
-        read_input "  Re-bind Swarm manager to Tailscale IP ${TAILSCALE_IP} (preserves existing services)? [y/N]: " REBIND_SWARM "n"
+        read_input "  Cleanly re-initialize Swarm manager on Tailscale IP ${TAILSCALE_IP}? [y/N]: " REBIND_SWARM "n"
         if [[ "${REBIND_SWARM}" == "y" || "${REBIND_SWARM}" == "Y" || "${REBIND_SWARM}" == "yes" || "${REBIND_SWARM}" == "YES" || "${REBIND_SWARM}" == "Yes" ]]; then
-            docker swarm init --force-new-cluster --advertise-addr "${TAILSCALE_IP}" --listen-addr "${TAILSCALE_IP}:2377"
-            success "Docker Swarm re-bound to Tailscale (${TAILSCALE_IP})"
+            docker swarm leave --force >/dev/null 2>&1 || true
+            docker swarm init --advertise-addr "${TAILSCALE_IP}" --listen-addr "${TAILSCALE_IP}:2377" --data-path-addr "${TAILSCALE_IP}"
+            success "Docker Swarm cleanly initialized on Tailscale (${TAILSCALE_IP})"
         else
-            success "Docker Swarm is already active on ${SWARM_ADDR}"
+            warn "Keeping existing Swarm binding (${SWARM_MGR_ADDR:-$SWARM_ADDR}); workers over Tailscale may fail to resolve overlay DNS."
         fi
     else
         success "Docker Swarm is already active"
     fi
 fi
 
-# Keep only 1 old (shutdown) task per slot so redeploys don't accumulate orphans.
-docker swarm update --task-history-limit 1 &>/dev/null || true
+if [[ -n "${TAILSCALE_IP}" ]]; then
+    ACTUAL_MGR_ADDR=$(docker node inspect self --format '{{.ManagerStatus.Addr}}' 2>/dev/null || echo "")
+    if [[ "${ACTUAL_MGR_ADDR}" == "${TAILSCALE_IP}:2377" ]]; then
+        success "Verified Swarm ManagerStatus.Addr=${ACTUAL_MGR_ADDR}"
+    else
+        warn "Swarm ManagerStatus.Addr is '${ACTUAL_MGR_ADDR}' (expected '${TAILSCALE_IP}:2377')."
+        warn "Tailscale worker nodes may fail to reach overlay DNS/gossip (7946/tcp+udp, 4789/udp)."
+    fi
+fi
+
+# Keep 3 old (shutdown) tasks per slot so failed rollback tasks remain
+# inspectable without accumulating orphans.
+docker swarm update --task-history-limit 3 &>/dev/null || true
 
 success "Docker stack OK"
 
