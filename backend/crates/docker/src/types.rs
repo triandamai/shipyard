@@ -14,6 +14,25 @@ pub struct RegistryAuthSpec {
     pub server_address: String,
 }
 
+/// Explicit Swarm update order override.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeployOrder {
+    StartFirst,
+    StopFirst,
+}
+
+/// HTTP readiness / healthcheck probe configured on a Swarm service container.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthcheckSpec {
+    pub path: String,
+    pub port: u16,
+    pub interval_secs: u64,
+    pub timeout_secs: u64,
+    pub retries: u32,
+    pub start_period_secs: u64,
+}
+
 /// Specification for creating/updating a swarm service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceSpec {
@@ -36,6 +55,15 @@ pub struct ServiceSpec {
     /// Optional registry credentials forwarded to Swarm on create/update.
     #[serde(default)]
     pub registry_auth: Option<RegistryAuthSpec>,
+    /// Optional explicit Swarm update order override (`None` = auto based on mounts/ports).
+    #[serde(default)]
+    pub update_order: Option<DeployOrder>,
+    /// Optional HTTP readiness probe translated into Docker `HealthCheck`.
+    #[serde(default)]
+    pub healthcheck: Option<HealthcheckSpec>,
+    /// Optional graceful shutdown period (`StopGracePeriod`) in seconds.
+    #[serde(default)]
+    pub stop_grace_period_secs: Option<u64>,
 }
 
 /// Specification for creating a single plain (non-Swarm) container — used for
@@ -132,6 +160,7 @@ pub struct TaskDetail {
     pub node_id: Option<String>,
     pub container_id: Option<String>,
     pub status: String,
+    pub desired_state: String,
     pub message: Option<String>,
     pub error: Option<String>,
     pub exit_code: Option<i64>,

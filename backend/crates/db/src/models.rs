@@ -118,6 +118,54 @@ pub struct Service {
     pub updated_at: DateTime<Utc>,
     #[sqlx(default)]
     pub labels: sqlx::types::Json<crate::labels::Labels>,
+    #[sqlx(default)]
+    #[serde(default = "default_deploy_strategy")]
+    pub deploy_strategy: String,
+    #[sqlx(default)]
+    #[serde(default)]
+    pub healthcheck_path: Option<String>,
+    #[sqlx(default)]
+    #[serde(default)]
+    pub healthcheck_port: Option<i32>,
+    #[sqlx(default)]
+    #[serde(default = "default_healthcheck_interval_secs")]
+    pub healthcheck_interval_secs: i32,
+    #[sqlx(default)]
+    #[serde(default = "default_healthcheck_timeout_secs")]
+    pub healthcheck_timeout_secs: i32,
+    #[sqlx(default)]
+    #[serde(default = "default_healthcheck_retries")]
+    pub healthcheck_retries: i32,
+    #[sqlx(default)]
+    #[serde(default = "default_healthcheck_start_period_secs")]
+    pub healthcheck_start_period_secs: i32,
+    #[sqlx(default)]
+    #[serde(default = "default_stop_grace_period_secs")]
+    pub stop_grace_period_secs: i32,
+}
+
+fn default_deploy_strategy() -> String {
+    "auto".to_string()
+}
+
+fn default_healthcheck_interval_secs() -> i32 {
+    5
+}
+
+fn default_healthcheck_timeout_secs() -> i32 {
+    3
+}
+
+fn default_healthcheck_retries() -> i32 {
+    6
+}
+
+fn default_healthcheck_start_period_secs() -> i32 {
+    15
+}
+
+fn default_stop_grace_period_secs() -> i32 {
+    30
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]

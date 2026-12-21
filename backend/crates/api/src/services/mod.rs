@@ -114,6 +114,38 @@ pub struct UpdateServiceRequest {
     pub git_deploy_tag_pattern: Option<Option<String>>,
     pub git_provider_id: Option<Option<Uuid>>,
     pub icon: Option<Option<String>>,
+    pub deploy_strategy: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub healthcheck_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub healthcheck_port: Option<Option<i32>>,
+    pub healthcheck_interval_secs: Option<i32>,
+    pub healthcheck_timeout_secs: Option<i32>,
+    pub healthcheck_retries: Option<i32>,
+    pub healthcheck_start_period_secs: Option<i32>,
+    pub stop_grace_period_secs: Option<i32>,
+}
+
+fn validate_healthcheck_path(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 256 {
+        return Err("healthcheck_path must be at most 256 characters".to_string());
+    }
+    if !trimmed.starts_with('/') {
+        return Err("healthcheck_path must start with '/'".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/._?&=%-".contains(&b))
+    {
+        return Err(
+            "healthcheck_path may only contain letters, numbers, and /._?&=%-".to_string(),
+        );
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -217,7 +249,10 @@ const SERVICE_SELECT: &str =
     "SELECT id, project_id, name, slug, type::text AS type, image, git_repo_url, git_branch, \
      auto_deploy, directory_path, ports, status, replicas, cpu_limit, memory_limit_mb, \
      service_parent_id, git_deploy_strategy, git_deploy_branch, git_deploy_tag_pattern, \
-     git_provider_id, icon, created_at, updated_at, labels \
+     git_provider_id, icon, created_at, updated_at, labels, \
+     deploy_strategy, healthcheck_path, healthcheck_port, healthcheck_interval_secs, \
+     healthcheck_timeout_secs, healthcheck_retries, healthcheck_start_period_secs, \
+     stop_grace_period_secs \
      FROM services";
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
@@ -319,7 +354,7 @@ async fn create_service(
     let service = sqlx::query_as::<_, Service>(
         "INSERT INTO services (id, project_id, name, slug, type, image, git_repo_url, git_branch, auto_deploy, directory_path, ports, status, replicas, cpu_limit, memory_limit_mb, service_parent_id, git_deploy_strategy, git_deploy_branch, git_deploy_tag_pattern, git_provider_id, icon, created_at, updated_at)
          VALUES ($1, $2, $3, $4, $5::service_type, $6, $7, $8, true, $9, $10, 'stopped', $11, $12, $13, NULL, 'push', NULL, NULL, $14, $15, NOW(), NOW())
-         RETURNING id, project_id, name, slug, type::text AS type, image, git_repo_url, git_branch, auto_deploy, directory_path, ports, status, replicas, cpu_limit, memory_limit_mb, service_parent_id, git_deploy_strategy, git_deploy_branch, git_deploy_tag_pattern, git_provider_id, icon, created_at, updated_at",
+         RETURNING id, project_id, name, slug, type::text AS type, image, git_repo_url, git_branch, auto_deploy, directory_path, ports, status, replicas, cpu_limit, memory_limit_mb, service_parent_id, git_deploy_strategy, git_deploy_branch, git_deploy_tag_pattern, git_provider_id, icon, created_at, updated_at, deploy_strategy, healthcheck_path, healthcheck_port, healthcheck_interval_secs, healthcheck_timeout_secs, healthcheck_retries, healthcheck_start_period_secs, stop_grace_period_secs",
     )
     .bind(service_id)
     .bind(project_id)
@@ -576,15 +611,90 @@ async fn update_service(
         None => current.icon,
     };
 
+    let new_deploy_strategy = match body.deploy_strategy.as_deref() {
+        Some(s) if matches!(s, "auto" | "start_first" | "stop_first") => s.to_string(),
+        Some(_) => {
+            return Err(ApiAppError(AppError::Validation(
+                "deploy_strategy must be one of 'auto', 'start_first', or 'stop_first'".to_string(),
+            )));
+        }
+        None => current.deploy_strategy,
+    };
+    let new_healthcheck_path = match body.healthcheck_path {
+        Some(Some(raw)) => validate_healthcheck_path(&raw)
+            .map_err(|msg| ApiAppError(AppError::Validation(msg)))?,
+        Some(None) => None,
+        None => current.healthcheck_path,
+    };
+    let new_healthcheck_port = match body.healthcheck_port {
+        Some(Some(p)) if (1..=65535).contains(&p) => Some(p),
+        Some(Some(_)) => {
+            return Err(ApiAppError(AppError::Validation(
+                "healthcheck_port must be between 1 and 65535".to_string(),
+            )));
+        }
+        Some(None) => None,
+        None => current.healthcheck_port,
+    };
+    let new_healthcheck_interval_secs = match body.healthcheck_interval_secs {
+        Some(v) if (2..=60).contains(&v) => v,
+        Some(_) => {
+            return Err(ApiAppError(AppError::Validation(
+                "healthcheck_interval_secs must be between 2 and 60".to_string(),
+            )));
+        }
+        None => current.healthcheck_interval_secs,
+    };
+    let new_healthcheck_timeout_secs = match body.healthcheck_timeout_secs {
+        Some(v) if (1..=30).contains(&v) => v,
+        Some(_) => {
+            return Err(ApiAppError(AppError::Validation(
+                "healthcheck_timeout_secs must be between 1 and 30".to_string(),
+            )));
+        }
+        None => current.healthcheck_timeout_secs,
+    };
+    let new_healthcheck_retries = match body.healthcheck_retries {
+        Some(v) if (1..=30).contains(&v) => v,
+        Some(_) => {
+            return Err(ApiAppError(AppError::Validation(
+                "healthcheck_retries must be between 1 and 30".to_string(),
+            )));
+        }
+        None => current.healthcheck_retries,
+    };
+    let new_healthcheck_start_period_secs = match body.healthcheck_start_period_secs {
+        Some(v) if (0..=300).contains(&v) => v,
+        Some(_) => {
+            return Err(ApiAppError(AppError::Validation(
+                "healthcheck_start_period_secs must be between 0 and 300".to_string(),
+            )));
+        }
+        None => current.healthcheck_start_period_secs,
+    };
+    let new_stop_grace_period_secs = match body.stop_grace_period_secs {
+        Some(v) if (1..=300).contains(&v) => v,
+        Some(_) => {
+            return Err(ApiAppError(AppError::Validation(
+                "stop_grace_period_secs must be between 1 and 300".to_string(),
+            )));
+        }
+        None => current.stop_grace_period_secs,
+    };
+
     let service = sqlx::query_as::<_, Service>(
         "UPDATE services
          SET name = $1, status = $2, replicas = $3, ports = $4, image = $5,
              cpu_limit = $6, memory_limit_mb = $7, git_branch = $8, auto_deploy = $9,
              git_deploy_strategy = $10, git_deploy_branch = $11, git_deploy_tag_pattern = $12,
              git_provider_id = $13, icon = $14,
+             deploy_strategy = $15, healthcheck_path = $16, healthcheck_port = $17,
+             healthcheck_interval_secs = $18, healthcheck_timeout_secs = $19,
+             healthcheck_retries = $20, healthcheck_start_period_secs = $21,
+             stop_grace_period_secs = $22,
              updated_at = NOW()
-         WHERE id = $15 AND project_id = $16
-         RETURNING id, project_id, name, slug, type::text AS type, image, git_repo_url, git_branch, auto_deploy, directory_path, ports, status, replicas, cpu_limit, memory_limit_mb, service_parent_id, git_deploy_strategy, git_deploy_branch, git_deploy_tag_pattern, git_provider_id, icon, created_at, updated_at",
+         WHERE id = $23 AND project_id = $24
+         RETURNING id, project_id, name, slug, type::text AS type, image, git_repo_url, git_branch, auto_deploy, directory_path, ports, status, replicas, cpu_limit, memory_limit_mb, service_parent_id, git_deploy_strategy, git_deploy_branch, git_deploy_tag_pattern, git_provider_id, icon, created_at, updated_at, deploy_strategy, healthcheck_path, healthcheck_port, healthcheck_interval_secs, healthcheck_timeout_secs, healthcheck_retries, healthcheck_start_period_secs, stop_grace_period_secs",
     )
     .bind(&new_name)
     .bind(&new_status)
@@ -600,6 +710,14 @@ async fn update_service(
     .bind(&new_git_deploy_tag_pattern)
     .bind(new_git_provider_id)
     .bind(&new_icon)
+    .bind(&new_deploy_strategy)
+    .bind(&new_healthcheck_path)
+    .bind(new_healthcheck_port)
+    .bind(new_healthcheck_interval_secs)
+    .bind(new_healthcheck_timeout_secs)
+    .bind(new_healthcheck_retries)
+    .bind(new_healthcheck_start_period_secs)
+    .bind(new_stop_grace_period_secs)
     .bind(service_id)
     .bind(project_id)
     .fetch_optional(&state.db)
@@ -2307,4 +2425,36 @@ async fn duplicate_service(
             "domains_not_copied": copied.domains_not_copied,
         }))),
     ))
+}
+
+#[cfg(test)]
+mod healthcheck_tests {
+    use super::validate_healthcheck_path;
+
+    #[test]
+    fn validate_healthcheck_path_accepts_valid_and_empty() {
+        assert_eq!(validate_healthcheck_path(""), Ok(None));
+        assert_eq!(validate_healthcheck_path("   "), Ok(None));
+        assert_eq!(
+            validate_healthcheck_path("/health"),
+            Ok(Some("/health".to_string()))
+        );
+        assert_eq!(
+            validate_healthcheck_path(" /api/v1/ready?full=1&check=db-1 "),
+            Ok(Some("/api/v1/ready?full=1&check=db-1".to_string()))
+        );
+        assert_eq!(
+            validate_healthcheck_path("/healthz_ok.json?p=100%25"),
+            Ok(Some("/healthz_ok.json?p=100%25".to_string()))
+        );
+    }
+
+    #[test]
+    fn validate_healthcheck_path_rejects_invalid_and_shell_chars() {
+        assert!(validate_healthcheck_path("health").is_err());
+        assert!(validate_healthcheck_path("/health; rm -rf /").is_err());
+        assert!(validate_healthcheck_path("/health$(id)").is_err());
+        assert!(validate_healthcheck_path("/health'").is_err());
+        assert!(validate_healthcheck_path(&format!("/{}", "a".repeat(256))).is_err());
+    }
 }

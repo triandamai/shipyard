@@ -7,12 +7,12 @@ use bollard::exec::{CreateExecOptions, ResizeExecOptions, StartExecOptions, Star
 use bollard::image::{CreateImageOptions, TagImageOptions};
 use bollard::models::{
     EndpointPortConfig, EndpointPortConfigProtocolEnum, EndpointPortConfigPublishModeEnum,
-    EndpointSettings, EndpointSpec, EndpointSpecModeEnum, HostConfig, Limit, Mount, MountTypeEnum,
-    NetworkAttachmentConfig, ResourceObject, ServiceSpec as BollardServiceSpec,
+    EndpointSettings, EndpointSpec, EndpointSpecModeEnum, HealthConfig, HostConfig, Limit, Mount,
+    MountTypeEnum, NetworkAttachmentConfig, ResourceObject, ServiceSpec as BollardServiceSpec,
     ServiceSpecMode, ServiceSpecModeReplicated, ServiceSpecRollbackConfig,
-    ServiceSpecUpdateConfig, ServiceSpecUpdateConfigFailureActionEnum,
-    ServiceSpecUpdateConfigOrderEnum, SwarmInitRequest, TaskSpec,
-    TaskSpecContainerSpec, TaskSpecPlacement, TaskSpecResources,
+    ServiceSpecRollbackConfigOrderEnum, ServiceSpecUpdateConfig,
+    ServiceSpecUpdateConfigFailureActionEnum, ServiceSpecUpdateConfigOrderEnum, SwarmInitRequest,
+    TaskSpec, TaskSpecContainerSpec, TaskSpecPlacement, TaskSpecResources,
 };
 use bollard::network::{ConnectNetworkOptions, CreateNetworkOptions, InspectNetworkOptions};
 use bollard::service::{InspectServiceOptions, ListServicesOptions, UpdateServiceOptions};
@@ -475,6 +475,10 @@ impl BollardDockerEngine {
                 } else {
                     Some(spec.labels.clone())
                 },
+                stop_grace_period: spec
+                    .stop_grace_period_secs
+                    .map(|s| (s as i64) * 1_000_000_000),
+                health_check: spec.healthcheck.as_ref().map(build_http_health_config),
                 ..Default::default()
             }),
             networks: if networks.is_empty() {
@@ -531,9 +535,14 @@ impl BollardDockerEngine {
         // host-mode ports must stop the old task first. Two containers sharing
         // one data directory can corrupt it, and two tasks publishing the same
         // host port cannot run simultaneously on the same node.
+        let resolved_order = match spec.update_order {
+            Some(DeployOrder::StartFirst) => ServiceSpecUpdateConfigOrderEnum::START_FIRST,
+            Some(DeployOrder::StopFirst) => ServiceSpecUpdateConfigOrderEnum::STOP_FIRST,
+            None => Self::update_order_for(&spec.mounts, &spec.ports),
+        };
         let update_config = Some(ServiceSpecUpdateConfig {
             parallelism: Some(1),
-            order: Some(Self::update_order_for(&spec.mounts, &spec.ports)),
+            order: Some(resolved_order),
             failure_action: Some(ServiceSpecUpdateConfigFailureActionEnum::ROLLBACK),
             monitor: Some(5_000_000_000), // 5 s in nanoseconds
             ..Default::default()
@@ -541,6 +550,7 @@ impl BollardDockerEngine {
 
         let rollback_config = Some(ServiceSpecRollbackConfig {
             parallelism: Some(1),
+            order: Some(ServiceSpecRollbackConfigOrderEnum::STOP_FIRST),
             ..Default::default()
         });
 
@@ -3048,6 +3058,36 @@ fn task_value_to_info(v: serde_json::Value) -> TaskInfo {
     }
 }
 
+fn build_http_health_config(hc: &HealthcheckSpec) -> HealthConfig {
+    let url = format!("http://127.0.0.1:{}{}", hc.port, hc.path);
+    let port = hc.port;
+    let path = &hc.path;
+    let cmd = format!(
+        "if command -v curl >/dev/null 2>&1; then \
+            curl -fsS --max-time {timeout} '{url}' >/dev/null; \
+         elif command -v wget >/dev/null 2>&1; then \
+            wget -q -T {timeout} -O /dev/null '{url}'; \
+         elif command -v bash >/dev/null 2>&1; then \
+            bash -c 'exec 3<>/dev/tcp/127.0.0.1/{port} && printf \"GET {path} HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && IFS= read -r line <&3 && case \"$line\" in *\" 2\"[0-9][0-9]*|*\" 3\"[0-9][0-9]*) exit 0;; *) exit 1;; esac'; \
+         elif command -v node >/dev/null 2>&1; then \
+            node -e \"require('http').get('{url}',r=>process.exit(r.statusCode>=200&&r.statusCode<400?0:1)).on('error',()=>process.exit(1))\"; \
+         elif command -v python3 >/dev/null 2>&1; then \
+            python3 -c \"import urllib.request,sys; r=urllib.request.urlopen('{url}',timeout={timeout}); sys.exit(0 if 200<=r.status<400 else 1)\"; \
+         else \
+            exit 0; \
+         fi",
+        timeout = hc.timeout_secs.max(1),
+    );
+    HealthConfig {
+        test: Some(vec!["CMD-SHELL".to_string(), cmd]),
+        interval: Some((hc.interval_secs.max(1) as i64) * 1_000_000_000),
+        timeout: Some((hc.timeout_secs.max(1) as i64) * 1_000_000_000),
+        retries: Some(hc.retries.max(1) as i64),
+        start_period: Some((hc.start_period_secs as i64) * 1_000_000_000),
+        start_interval: None,
+    }
+}
+
 fn task_value_to_detail(v: &serde_json::Value) -> TaskDetail {
     let id = v["ID"].as_str().unwrap_or("").to_string();
     let service_id = v["ServiceID"].as_str().unwrap_or("").to_string();
@@ -3059,6 +3099,7 @@ fn task_value_to_detail(v: &serde_json::Value) -> TaskDetail {
         .as_str()
         .unwrap_or("unknown")
         .to_string();
+    let desired_state = v["DesiredState"].as_str().unwrap_or("unknown").to_string();
     let message = v["Status"]["Message"].as_str().map(String::from);
     let error = v["Status"]["Err"].as_str().map(String::from);
     let exit_code = v["Status"]["ContainerStatus"]["ExitCode"].as_i64();
@@ -3074,6 +3115,7 @@ fn task_value_to_detail(v: &serde_json::Value) -> TaskDetail {
         node_id,
         container_id,
         status,
+        desired_state,
         message,
         error,
         exit_code,
@@ -3436,6 +3478,7 @@ mod exec_oneshot_tests {
             "ID": "task-abc123",
             "ServiceID": "svc-xyz",
             "NodeID": "node-worker-1",
+            "DesiredState": "shutdown",
             "Slot": 1,
             "Spec": {
                 "ContainerSpec": {
@@ -3459,11 +3502,64 @@ mod exec_oneshot_tests {
         assert_eq!(detail.node_id.as_deref(), Some("node-worker-1"));
         assert_eq!(detail.container_id.as_deref(), Some("container-deadbeef"));
         assert_eq!(detail.status, "failed");
+        assert_eq!(detail.desired_state, "shutdown");
         assert_eq!(detail.message.as_deref(), Some("started"));
         assert_eq!(detail.error.as_deref(), Some("task: non-zero exit (137)"));
         assert_eq!(detail.exit_code, Some(137));
         assert_eq!(detail.image, "registry.nomi.build/nomi/backend:latest");
         assert_eq!(detail.slot, Some(1));
+    }
+
+    #[test]
+    fn build_http_health_config_and_bollard_spec_wire_readiness_and_strategy() {
+        let hc = HealthcheckSpec {
+            path: "/healthz".to_string(),
+            port: 8080,
+            interval_secs: 5,
+            timeout_secs: 3,
+            retries: 6,
+            start_period_secs: 15,
+        };
+        let cfg = build_http_health_config(&hc);
+        let test = cfg.test.expect("healthcheck test must be set");
+        assert_eq!(test[0], "CMD-SHELL");
+        assert!(test[1].contains("http://127.0.0.1:8080/healthz"));
+        assert!(test[1].contains("/dev/tcp/127.0.0.1/8080"));
+        assert!(test[1].contains("GET /healthz HTTP/1.0"));
+        assert_eq!(cfg.interval, Some(5_000_000_000));
+        assert_eq!(cfg.timeout, Some(3_000_000_000));
+        assert_eq!(cfg.retries, Some(6));
+        assert_eq!(cfg.start_period, Some(15_000_000_000));
+
+        let spec = ServiceSpec {
+            name: "platform-test".to_string(),
+            image: "registry.nomi.build/org/app:v1".to_string(),
+            replicas: 1,
+            env: vec![],
+            labels: HashMap::new(),
+            mounts: vec![],
+            networks: vec![],
+            ports: vec![],
+            resources: None,
+            constraints: vec![],
+            network_aliases: HashMap::new(),
+            registry_auth: None,
+            update_order: Some(DeployOrder::StopFirst),
+            healthcheck: Some(hc),
+            stop_grace_period_secs: Some(45),
+        };
+        let bspec = BollardDockerEngine::build_bollard_spec(&spec);
+        let cs = bspec.task_template.unwrap().container_spec.unwrap();
+        assert_eq!(cs.stop_grace_period, Some(45_000_000_000));
+        assert!(cs.health_check.is_some());
+        assert_eq!(
+            bspec.update_config.unwrap().order,
+            Some(ServiceSpecUpdateConfigOrderEnum::STOP_FIRST)
+        );
+        assert_eq!(
+            bspec.rollback_config.unwrap().order,
+            Some(ServiceSpecRollbackConfigOrderEnum::STOP_FIRST)
+        );
     }
 }
 
