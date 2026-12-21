@@ -23,7 +23,7 @@
 	import {
 		Button, Card, Badge, StatusDot, Tabs, KeyValueList, ListRow,
 		Spinner, EmptyState, InlineAlert, ConfirmDialog,
-		ActivityList, FormField, TextField, Checkbox, LabelChips
+		ActivityList, FormField, TextField, Select, Checkbox, LabelChips
 	} from '$lib/components/ui';
 	import type { KeyValueItem } from '$lib/components/ui';
 	import { toDotStatus } from '$lib/utils/status';
@@ -176,6 +176,14 @@
 	let editImage = $state('');
 	let editCpuLimit = $state<number | null>(null);
 	let editMemLimit = $state<number | null>(null);
+	let editDeployStrategy = $state<'auto' | 'start_first' | 'stop_first'>('auto');
+	let editHealthcheckPath = $state('');
+	let editHealthcheckPort = $state<number | null>(null);
+	let editHealthcheckInterval = $state<number>(5);
+	let editHealthcheckTimeout = $state<number>(3);
+	let editHealthcheckRetries = $state<number>(6);
+	let editHealthcheckStartPeriod = $state<number>(15);
+	let editStopGracePeriod = $state<number>(30);
 	let editRegistryUrl = $state('');
 	let editRegistryUser = $state('');
 	let editRegistryPass = $state('');
@@ -784,6 +792,14 @@
 		editImage = service.image ?? '';
 		editCpuLimit = (service as any).cpu_limit ?? null;
 		editMemLimit = (service as any).memory_limit_mb ?? null;
+		editDeployStrategy = service.deploy_strategy ?? 'auto';
+		editHealthcheckPath = service.healthcheck_path ?? '';
+		editHealthcheckPort = service.healthcheck_port ?? null;
+		editHealthcheckInterval = service.healthcheck_interval_secs ?? 5;
+		editHealthcheckTimeout = service.healthcheck_timeout_secs ?? 3;
+		editHealthcheckRetries = service.healthcheck_retries ?? 6;
+		editHealthcheckStartPeriod = service.healthcheck_start_period_secs ?? 15;
+		editStopGracePeriod = service.stop_grace_period_secs ?? 30;
 		settingsSaveError = '';
 		settingsSaveSuccess = false;
 	}
@@ -865,6 +881,14 @@
 			...(image ? { image } : {}),
 			cpu_limit: editCpuLimit,
 			memory_limit_mb: editMemLimit,
+			deploy_strategy: editDeployStrategy,
+			healthcheck_path: editHealthcheckPath.trim() || null,
+			healthcheck_port: editHealthcheckPort,
+			healthcheck_interval_secs: editHealthcheckInterval,
+			healthcheck_timeout_secs: editHealthcheckTimeout,
+			healthcheck_retries: editHealthcheckRetries,
+			healthcheck_start_period_secs: editHealthcheckStartPeriod,
+			stop_grace_period_secs: editStopGracePeriod,
 		});
 		if (res.error) {
 			settingsSaveError = res.error.message;
@@ -878,6 +902,14 @@
 			editImage = res.data.image ?? '';
 			editCpuLimit = (res.data as any).cpu_limit ?? null;
 			editMemLimit = (res.data as any).memory_limit_mb ?? null;
+			editDeployStrategy = res.data.deploy_strategy ?? 'auto';
+			editHealthcheckPath = res.data.healthcheck_path ?? '';
+			editHealthcheckPort = res.data.healthcheck_port ?? null;
+			editHealthcheckInterval = res.data.healthcheck_interval_secs ?? 5;
+			editHealthcheckTimeout = res.data.healthcheck_timeout_secs ?? 3;
+			editHealthcheckRetries = res.data.healthcheck_retries ?? 6;
+			editHealthcheckStartPeriod = res.data.healthcheck_start_period_secs ?? 15;
+			editStopGracePeriod = res.data.stop_grace_period_secs ?? 30;
 		}
 
 		// Save registry credentials as env vars (only if non-empty)
@@ -2185,6 +2217,110 @@
 							</div>
 						</div>
 					</Card>
+
+					<!-- Deployment & Readiness -->
+					{#if service.type !== 'static'}
+						<Card padding="14px">
+							<div class="settings-group">
+								<div class="settings-group-header">
+									<Activity size={13} />
+									<span class="settings-group-title">Deployment &amp; Readiness</span>
+									<span class="settings-group-desc">Control rollout order, HTTP readiness gating, and graceful shutdown.</span>
+								</div>
+								<FormField label="Update Strategy" for="edit-deploy-strategy">
+									<Select
+										id="edit-deploy-strategy"
+										bind:value={editDeployStrategy}
+										options={[
+											{ value: 'auto', label: 'Auto (start-first stateless, stop-first stateful)' },
+											{ value: 'start_first', label: 'Start first (zero-downtime — wait ready, then stop old)' },
+											{ value: 'stop_first', label: 'Stop first (stop old, then start new)' },
+										]}
+									/>
+								</FormField>
+								<FormField label="Readiness Probe HTTP Path" for="edit-healthcheck-path">
+									<TextField
+										id="edit-healthcheck-path"
+										type="text"
+										placeholder="/health"
+										value={editHealthcheckPath}
+										oninput={(e) => { editHealthcheckPath = (e.target as HTMLInputElement).value; }}
+										spellcheck="false"
+									/>
+									<span class="settings-checkbox-hint">
+										Optional. When set, Docker Swarm and Traefik wait for HTTP 2xx/3xx on this path before switching traffic and gracefully stopping the old container.
+									</span>
+								</FormField>
+								<FormField label="Graceful Shutdown (seconds)" for="edit-stop-grace">
+									<TextField
+										id="edit-stop-grace"
+										type="number"
+										min="1"
+										max="300"
+										value={String(editStopGracePeriod)}
+										oninput={(e) => { const v = parseInt((e.target as HTMLInputElement).value, 10); if (!isNaN(v)) editStopGracePeriod = v; }}
+									/>
+								</FormField>
+								{#if editHealthcheckPath.trim()}
+									<div class="settings-fields-row">
+										<FormField label="Start period (s)" for="edit-hc-start">
+											<TextField
+												id="edit-hc-start"
+												type="number"
+												min="0"
+												max="300"
+												value={String(editHealthcheckStartPeriod)}
+												oninput={(e) => { const v = parseInt((e.target as HTMLInputElement).value, 10); if (!isNaN(v)) editHealthcheckStartPeriod = v; }}
+											/>
+										</FormField>
+										<FormField label="Interval (s)" for="edit-hc-interval">
+											<TextField
+												id="edit-hc-interval"
+												type="number"
+												min="2"
+												max="60"
+												value={String(editHealthcheckInterval)}
+												oninput={(e) => { const v = parseInt((e.target as HTMLInputElement).value, 10); if (!isNaN(v)) editHealthcheckInterval = v; }}
+											/>
+										</FormField>
+									</div>
+									<div class="settings-fields-row">
+										<FormField label="Timeout (s)" for="edit-hc-timeout">
+											<TextField
+												id="edit-hc-timeout"
+												type="number"
+												min="1"
+												max="30"
+												value={String(editHealthcheckTimeout)}
+												oninput={(e) => { const v = parseInt((e.target as HTMLInputElement).value, 10); if (!isNaN(v)) editHealthcheckTimeout = v; }}
+											/>
+										</FormField>
+										<FormField label="Retries" for="edit-hc-retries">
+											<TextField
+												id="edit-hc-retries"
+												type="number"
+												min="1"
+												max="30"
+												value={String(editHealthcheckRetries)}
+												oninput={(e) => { const v = parseInt((e.target as HTMLInputElement).value, 10); if (!isNaN(v)) editHealthcheckRetries = v; }}
+											/>
+										</FormField>
+									</div>
+									<FormField label="Probe port (optional)" for="edit-hc-port">
+										<TextField
+											id="edit-hc-port"
+											type="number"
+											min="1"
+											max="65535"
+											placeholder="Defaults to first configured port"
+											value={String(editHealthcheckPort ?? '')}
+											oninput={(e) => { const v = parseInt((e.target as HTMLInputElement).value, 10); editHealthcheckPort = isNaN(v) ? null : v; }}
+										/>
+									</FormField>
+								{/if}
+							</div>
+						</Card>
+					{/if}
 
 					<!-- Port mapping -->
 					<Card padding="14px">

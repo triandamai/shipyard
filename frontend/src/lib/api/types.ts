@@ -481,6 +481,14 @@ export interface Service {
 	created_at: string;
 	updated_at: string;
 	labels?: Labels;
+	deploy_strategy?: 'auto' | 'start_first' | 'stop_first';
+	healthcheck_path?: string | null;
+	healthcheck_port?: number | null;
+	healthcheck_interval_secs?: number;
+	healthcheck_timeout_secs?: number;
+	healthcheck_retries?: number;
+	healthcheck_start_period_secs?: number;
+	stop_grace_period_secs?: number;
 }
 
 export interface ServiceEnv {

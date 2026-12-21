@@ -405,6 +405,14 @@ class ApiClient {
 			git_deploy_branch: string | null;
 			git_provider_id:string|null;
 			git_deploy_tag_pattern: string | null;
+			deploy_strategy: 'auto' | 'start_first' | 'stop_first';
+			healthcheck_path: string | null;
+			healthcheck_port: number | null;
+			healthcheck_interval_secs: number;
+			healthcheck_timeout_secs: number;
+			healthcheck_retries: number;
+			healthcheck_start_period_secs: number;
+			stop_grace_period_secs: number;
 		}>
 	): Promise<ApiResponse<Service>> {
 		return this.put(`/projects/${projectId}/services/${serviceId}`, data);

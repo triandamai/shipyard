@@ -20,7 +20,8 @@ use shipyard_common::error::{AppError, AppResult};
 use shipyard_common::types::{LogLevel, MqttPayload};
 use shipyard_docker::engine::DockerEngine;
 use shipyard_docker::types::{
-    LogOpts, MountSpec, MountType, PortSpec, RegistryAuthSpec, ResourceSpec, ServiceSpec, TaskInfo,
+    DeployOrder, HealthcheckSpec, LogOpts, MountSpec, MountType, PortSpec, RegistryAuthSpec,
+    ResourceSpec, ServiceSpec, TaskInfo,
 };
 use shipyard_db::events;
 use shipyard_db::labels;
@@ -4407,18 +4408,28 @@ impl DeploymentEngine {
             return Ok(labels);
         }
 
-        // Query the service's ports so we can set an explicit Traefik backend port.
+        // Query the service's ports and readiness probe so we can set an explicit
+        // Traefik backend port and healthcheck labels.
         // Without this label Traefik auto-detects the port after each restart, which
         // is unreliable when the container image has no EXPOSE or has multiple ports —
         // the root cause of the 521 after a Shipyard update.
-        let ports_json: Option<serde_json::Value> = sqlx::query_scalar(
-            "SELECT ports FROM services WHERE id = $1",
+        let svc_domain_cfg: Option<(
+            Option<serde_json::Value>,
+            Option<String>,
+            Option<i32>,
+            i32,
+            i32,
+        )> = sqlx::query_as(
+            "SELECT ports, healthcheck_path, healthcheck_port, healthcheck_interval_secs, healthcheck_timeout_secs \
+             FROM services WHERE id = $1",
         )
         .bind(service_id)
         .fetch_optional(&self.db)
         .await
-        .map_err(|e| AppError::Database(e.to_string()))?
-        .flatten();
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        let (ports_json, hc_path, hc_port, hc_interval, hc_timeout) =
+            svc_domain_cfg.unwrap_or((None, None, None, 5, 3));
 
         let backend_port: Option<u16> = ports_json
             .as_ref()
@@ -4442,6 +4453,33 @@ impl DeploymentEngine {
             tracing::info!("Traefik backend port explicitly set to {port} (service {svc_name})");
         } else {
             tracing::warn!("No port configured for service {service_id} — Traefik will auto-detect (may be unreliable)");
+        }
+
+        if let Some(path) = hc_path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+            let interval = hc_interval.max(1);
+            let timeout = hc_timeout.max(1);
+            labels.insert(
+                format!("traefik.http.services.{svc_name}.loadbalancer.healthcheck.path"),
+                path.clone(),
+            );
+            labels.insert(
+                format!("traefik.http.services.{svc_name}.loadbalancer.healthcheck.interval"),
+                format!("{interval}s"),
+            );
+            labels.insert(
+                format!("traefik.http.services.{svc_name}.loadbalancer.healthcheck.timeout"),
+                format!("{timeout}s"),
+            );
+            if let Some(p) = hc_port.filter(|&p| (1..=65535).contains(&p)) {
+                let probe_port = p as u16;
+                if Some(probe_port) != backend_port {
+                    labels.insert(
+                        format!("traefik.http.services.{svc_name}.loadbalancer.healthcheck.port"),
+                        probe_port.to_string(),
+                    );
+                }
+            }
+            tracing::info!("Traefik healthcheck enabled for {svc_name}: path={path} interval={interval}s timeout={timeout}s");
         }
 
         for (hostname, tls_enabled) in &rows {
@@ -4569,16 +4607,52 @@ impl DeploymentEngine {
             traefik_labels.insert("traefik.docker.network".to_string(), edge);
         }
 
-        // Read the intended replica count, port config, and resource limits from the DB.
-        let svc_row = sqlx::query_as::<_, (i32, Option<serde_json::Value>, Option<f64>, Option<i64>)>(
-            "SELECT replicas, ports, cpu_limit, memory_limit_mb FROM services WHERE id = $1",
+        // Read the intended replica count, port config, resource limits, deploy strategy,
+        // readiness probe settings, and graceful shutdown period from the DB.
+        #[allow(clippy::type_complexity)]
+        let svc_row = sqlx::query_as::<
+            _,
+            (
+                i32,
+                Option<serde_json::Value>,
+                Option<f64>,
+                Option<i64>,
+                String,
+                Option<String>,
+                Option<i32>,
+                i32,
+                i32,
+                i32,
+                i32,
+                i32,
+            ),
+        >(
+            "SELECT replicas, ports, cpu_limit, memory_limit_mb,
+                    deploy_strategy, healthcheck_path, healthcheck_port,
+                    healthcheck_interval_secs, healthcheck_timeout_secs,
+                    healthcheck_retries, healthcheck_start_period_secs,
+                    stop_grace_period_secs
+             FROM services WHERE id = $1",
         )
         .bind(service_id)
         .fetch_optional(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let (db_replicas, db_ports_json, db_cpu_limit, db_mem_limit) = svc_row.unwrap_or((1, None, None, None));
+        let (
+            db_replicas,
+            db_ports_json,
+            db_cpu_limit,
+            db_mem_limit,
+            db_deploy_strategy,
+            db_hc_path,
+            db_hc_port,
+            db_hc_interval,
+            db_hc_timeout,
+            db_hc_retries,
+            db_hc_start_period,
+            db_stop_grace_period,
+        ) = svc_row.unwrap_or((1, None, None, None, "auto".to_string(), None, None, 5, 3, 6, 15, 30));
         let intended_replicas = (db_replicas.max(1)) as u64;
 
         // Look up the org's billing tier to apply free-tier resource caps.
@@ -4736,6 +4810,68 @@ impl DeploymentEngine {
             None
         };
 
+        let update_order = match db_deploy_strategy.as_str() {
+            "start_first" => Some(DeployOrder::StartFirst),
+            "stop_first" => Some(DeployOrder::StopFirst),
+            _ => None,
+        };
+        let healthcheck: Option<HealthcheckSpec> = match db_hc_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(path) => {
+                let resolved_port = db_hc_port
+                    .filter(|&p| (1..=65535).contains(&p))
+                    .map(|p| p as u16)
+                    .or_else(|| swarm_ports.first().or_else(|| proxy_ports.first()).map(|p| p.target));
+                if let Some(port) = resolved_port {
+                    Some(HealthcheckSpec {
+                        path: path.to_string(),
+                        port,
+                        interval_secs: db_hc_interval.max(1) as u64,
+                        timeout_secs: db_hc_timeout.max(1) as u64,
+                        retries: db_hc_retries.max(1) as u32,
+                        start_period_secs: db_hc_start_period.max(0) as u64,
+                    })
+                } else {
+                    let warn_msg = format!(
+                        "Readiness probe path '{path}' is configured, but no probe port or service port is set — skipping healthcheck"
+                    );
+                    tracing::warn!(%service_id, "{warn_msg}");
+                    if let Some((deployment_id, step_id)) = deploy_ctx {
+                        self.insert_log(deployment_id, Some(step_id), "warn", &warn_msg).await;
+                        self.publish_step_log(
+                            org_id,
+                            project_id,
+                            service_id,
+                            deployment_id,
+                            step_id,
+                            "warn",
+                            &warn_msg,
+                        )
+                        .await;
+                    }
+                    None
+                }
+            }
+            None => None,
+        };
+        let stop_grace_period_secs = db_stop_grace_period.max(1) as u64;
+        let max_wait_secs = convergence_timeout_secs(healthcheck.as_ref());
+        let strategy_summary = {
+            let order_label = match update_order {
+                Some(DeployOrder::StartFirst) => "start_first",
+                Some(DeployOrder::StopFirst) => "stop_first",
+                None => "auto",
+            };
+            let probe_label = match healthcheck {
+                Some(ref hc) => format!("http:{}:{}/{}", hc.port, hc.path.trim_start_matches('/'), hc.retries),
+                None => "none".to_string(),
+            };
+            format!("strategy={order_label}, probe={probe_label}, stop_grace={stop_grace_period_secs}s")
+        };
+
         let spec = ServiceSpec {
             name: docker_svc_name.clone(),
             image: image_ref.to_string(),
@@ -4749,12 +4885,15 @@ impl DeploymentEngine {
             constraints,
             network_aliases,
             registry_auth,
+            update_order,
+            healthcheck,
+            stop_grace_period_secs: Some(stop_grace_period_secs),
         };
 
         // Snapshot existing task IDs and UpdateStatus before updating so convergence
         // verification only counts newly scheduled tasks with the target image/digest
         // and never trips on a stale rollback/paused UpdateStatus from a prior deploy.
-        // If a prior rollback is still in flight, wait up to 10s for it to settle first.
+        // If a prior update or rollback is still in flight, wait up to 15s for it to settle first.
         let (pre_update_task_ids, pre_update_status) =
             self.snapshot_and_settle_service_state(&docker_svc_name).await;
 
@@ -4790,6 +4929,8 @@ impl DeploymentEngine {
                 is_update,
                 &pre_update_task_ids,
                 pre_update_status.as_ref(),
+                max_wait_secs,
+                &strategy_summary,
             )
             .await;
 
@@ -4825,6 +4966,8 @@ impl DeploymentEngine {
                     true,
                     &retry_pre_task_ids,
                     retry_pre_status.as_ref(),
+                    max_wait_secs,
+                    &strategy_summary,
                 )
                 .await?;
             } else {
@@ -4847,24 +4990,29 @@ impl DeploymentEngine {
     }
 
     /// Snapshot current task IDs and `UpdateStatus` for a Swarm service. If a
-    /// prior `rollback_started` is still active, polls every 1s for up to 10s
-    /// until it settles before returning a fresh snapshot.
+    /// prior `rollback_started` or `updating` is still active, polls every 1s
+    /// for up to 15s until it settles before returning a fresh snapshot.
     async fn snapshot_and_settle_service_state(
         &self,
         docker_svc_name: &str,
     ) -> (HashSet<String>, Option<(String, String)>) {
+        let is_in_flight = |st: &Option<(String, String)>| {
+            st.as_ref()
+                .is_some_and(|(state, _)| matches!(state.as_str(), "rollback_started" | "updating"))
+        };
         let mut status = self
             .docker
             .service_update_status(docker_svc_name)
             .await
             .ok()
             .flatten();
-        if status.as_ref().is_some_and(|(state, _)| state == "rollback_started") {
+        if is_in_flight(&status) {
             tracing::info!(
                 service = %docker_svc_name,
-                "Prior Swarm rollback still in flight; waiting up to 10s for it to settle"
+                state = status.as_ref().map(|(s, _)| s.as_str()).unwrap_or(""),
+                "Prior Swarm update/rollback still in flight; waiting up to 15s for it to settle"
             );
-            for _ in 0..10 {
+            for _ in 0..15 {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 status = self
                     .docker
@@ -4872,7 +5020,7 @@ impl DeploymentEngine {
                     .await
                     .ok()
                     .flatten();
-                if !status.as_ref().is_some_and(|(state, _)| state == "rollback_started") {
+                if !is_in_flight(&status) {
                     break;
                 }
             }
@@ -4890,8 +5038,8 @@ impl DeploymentEngine {
 
     /// Poll Docker Swarm until newly scheduled tasks matching `image_ref` reach
     /// `running` (and for updates, `UpdateStatus.State == "completed"` after the
-    /// 5s monitor window). Fails with the container's startup logs if Swarm rolls
-    /// back, pauses, rejects/crashes the task, or times out.
+    /// monitor/healthcheck window). Fails with the container's startup logs if
+    /// Swarm rolls back, pauses, rejects/crashes the task, or times out.
     #[allow(clippy::too_many_arguments)]
     async fn wait_for_service_convergence(
         &self,
@@ -4905,11 +5053,11 @@ impl DeploymentEngine {
         is_update: bool,
         pre_update_task_ids: &HashSet<String>,
         pre_update_status: Option<&(String, String)>,
+        max_wait_secs: u64,
+        strategy_summary: &str,
     ) -> AppResult<()> {
-        const MAX_WAIT_SECS: u64 = 90;
-
         let wait_msg = format!(
-            "Waiting for Swarm service {docker_svc_name} to converge on {image_ref} ({intended_replicas} replica(s))..."
+            "Waiting for Swarm service {docker_svc_name} to converge on {image_ref} ({intended_replicas} replica(s), {strategy_summary}, timeout={max_wait_secs}s)..."
         );
         tracing::info!("{wait_msg}");
         if let Some((deployment_id, step_id)) = deploy_ctx {
@@ -4922,7 +5070,7 @@ impl DeploymentEngine {
         let mut seen_tasks: HashMap<String, TaskInfo> = HashMap::new();
         let mut last_status: Option<(String, String)> = None;
 
-        for attempt in 0..MAX_WAIT_SECS {
+        for attempt in 0..max_wait_secs {
             let update_status = if is_update {
                 self.docker.service_update_status(docker_svc_name).await.ok().flatten()
             } else {
@@ -5036,7 +5184,7 @@ impl DeploymentEngine {
                     );
                 }
                 ConvergenceDecision::Pending => {
-                    if attempt + 1 < MAX_WAIT_SECS {
+                    if attempt + 1 < max_wait_secs {
                         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     }
                 }
@@ -5055,7 +5203,7 @@ impl DeploymentEngine {
                     .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
             });
         let timeout_reason = format!(
-            "Timed out after {MAX_WAIT_SECS}s waiting for {docker_svc_name} to converge on {image_ref} ({state_summary})"
+            "Timed out after {max_wait_secs}s waiting for {docker_svc_name} to converge on {image_ref} ({state_summary})"
         );
         Err(
             self.format_convergence_failure(
@@ -5087,6 +5235,8 @@ impl DeploymentEngine {
         let mut task_id_opt: Option<String> = failed_task.map(|t| t.id.clone());
         let mut status_opt: Option<String> =
             failed_task.map(|t| t.status.clone()).filter(|s| !s.is_empty());
+        let mut desired_state_opt: Option<String> =
+            failed_task.map(|t| t.desired_state.clone()).filter(|s| !s.is_empty());
         let mut error_opt: Option<String> = failed_task
             .and_then(|t| t.error.clone())
             .filter(|s| !s.trim().is_empty());
@@ -5109,12 +5259,15 @@ impl DeploymentEngine {
                 .or_else(|| failed_task.map(|t| t.id.clone()));
             if let Some(tid) = inspect_tid {
                 task_id_opt = Some(tid.clone());
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 if let Ok(detail) = self.docker.inspect_task(&tid).await {
                     if !detail.status.is_empty()
                         && (status_opt.is_none() || detail.status != "unknown")
                     {
                         status_opt = Some(detail.status);
+                    }
+                    if !detail.desired_state.is_empty() && detail.desired_state != "unknown" {
+                        desired_state_opt = Some(detail.desired_state);
                     }
                     if let Some(err) = detail.error.filter(|s| !s.trim().is_empty()) {
                         error_opt = Some(err);
@@ -5137,6 +5290,11 @@ impl DeploymentEngine {
 
         if let Some(ref status) = status_opt {
             details.push_str(&format!(" | task status: {status}"));
+        }
+        if let Some(ref desired) = desired_state_opt {
+            if !desired.trim().is_empty() && desired != "running" {
+                details.push_str(&format!(" | desired: {}", desired.trim()));
+            }
         }
         if let Some(ref err) = error_opt {
             details.push_str(&format!(" | task error: {}", err.trim()));
@@ -5177,8 +5335,11 @@ impl DeploymentEngine {
         }
         if raw_logs.is_empty() {
             if let Some(ref tid) = task_id_opt {
-                if let Ok(lines) = self.docker.task_logs(tid, 50).await {
-                    raw_logs = lines;
+                match self.docker.task_logs(tid, 50).await {
+                    Ok(lines) => raw_logs = lines,
+                    Err(e) => {
+                        tracing::debug!(service = %docker_svc_name, task_id = %tid, "task_logs failed: {e}");
+                    }
                 }
             }
         }
@@ -7020,12 +7181,25 @@ fn is_terminated_task(task: &TaskInfo) -> bool {
     ) || is_failed_task(task)
 }
 
+fn convergence_timeout_secs(healthcheck: Option<&HealthcheckSpec>) -> u64 {
+    match healthcheck {
+        Some(hc) => {
+            let probe_budget = hc
+                .start_period_secs
+                .saturating_add(hc.interval_secs.saturating_mul(hc.retries as u64))
+                .saturating_add(30);
+            90u64.max(probe_budget)
+        }
+        None => 90,
+    }
+}
+
 fn is_incomplete_task(task: &TaskInfo) -> bool {
     matches!(
         task.status.as_str(),
-        "new" | "pending" | "assigned" | "accepted" | "preparing" | "ready" | "starting"
+        "new" | "pending" | "assigned" | "accepted" | "preparing" | "ready" | "starting" | "running"
     ) && task.error.as_deref().is_none_or(|s| s.trim().is_empty())
-        && task.exit_code.is_none()
+        && task.exit_code.unwrap_or(0) == 0
 }
 
 fn merge_seen_tasks(seen: &mut HashMap<String, TaskInfo>, tasks: &[TaskInfo]) {
@@ -7983,6 +8157,47 @@ services:
         assert!(!is_retryable_swarm_rejection(
             "Docker Swarm rolled back or paused update | task status: failed | exit code: 1"
         ));
+    }
+
+    #[test]
+    fn is_incomplete_task_treats_running_exit_zero_as_unsettled() {
+        let img = "registry.nomi.build/nomi/backend@sha256:547942";
+        let running_zero = sample_task("t1", img, "running", "running", None, Some(0));
+        assert!(is_incomplete_task(&running_zero));
+
+        let running_err = sample_task("t2", img, "running", "running", Some("oom"), Some(0));
+        assert!(!is_incomplete_task(&running_err));
+
+        let running_nonzero = sample_task("t3", img, "running", "running", None, Some(137));
+        assert!(!is_incomplete_task(&running_nonzero));
+
+        let failed_zero = sample_task("t4", img, "shutdown", "failed", None, Some(0));
+        assert!(!is_incomplete_task(&failed_zero));
+    }
+
+    #[test]
+    fn convergence_timeout_secs_expands_for_readiness_probe() {
+        assert_eq!(convergence_timeout_secs(None), 90);
+
+        let short_hc = HealthcheckSpec {
+            path: "/health".to_string(),
+            port: 3000,
+            interval_secs: 5,
+            timeout_secs: 3,
+            retries: 6,
+            start_period_secs: 15,
+        };
+        assert_eq!(convergence_timeout_secs(Some(&short_hc)), 90);
+
+        let slow_hc = HealthcheckSpec {
+            path: "/ready".to_string(),
+            port: 8080,
+            interval_secs: 10,
+            timeout_secs: 5,
+            retries: 10,
+            start_period_secs: 60,
+        };
+        assert_eq!(convergence_timeout_secs(Some(&slow_hc)), 190);
     }
 }
 

@@ -167,6 +167,9 @@ async fn create_runtime_service(
         constraints,
         network_aliases: Default::default(),
         registry_auth: None,
+        update_order: None,
+        healthcheck: None,
+        stop_grace_period_secs: None,
         resources: Some(ResourceSpec {
             memory_limit_mb: Some(memory_mb),
             cpu_limit: Some(cpu_limit),
