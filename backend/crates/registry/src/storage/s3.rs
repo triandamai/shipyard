@@ -26,6 +26,31 @@ pub(crate) fn normalize_s3_endpoint_and_bucket(endpoint: &str, bucket: &str) -> 
     (ep, bkt)
 }
 
+const S3_MAX_ATTEMPTS: usize = 5;
+
+pub(crate) fn is_retryable_s3_status(code: u16) -> bool {
+    matches!(code, 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+pub(crate) fn retry_backoff(attempt: usize) -> std::time::Duration {
+    let millis = 250u64.saturating_mul(1u64 << attempt.min(6));
+    std::time::Duration::from_millis(millis.min(3000))
+}
+
+#[cfg(feature = "s3")]
+fn is_retryable_s3_error(err: &s3::error::S3Error) -> bool {
+    match err {
+        s3::error::S3Error::HttpFailWithBody(code, body) => {
+            is_retryable_s3_status(*code)
+                || body.contains("SlowDown")
+                || body.contains("ServiceUnavailable")
+                || body.contains("RequestTimeout")
+        }
+        s3::error::S3Error::HttpFail | s3::error::S3Error::Reqwest(_) => true,
+        _ => false,
+    }
+}
+
 /// S3 / MinIO storage backend.
 /// Requires the `s3` feature to be enabled.
 #[cfg(feature = "s3")]
@@ -113,48 +138,74 @@ impl S3Storage {
     /// `HEAD` request signature (or omits `Content-Length`).
     async fn probe_size(&self, key: &str) -> Result<Option<u64>, StorageError> {
         let bucket = self.build_bucket()?;
-        match bucket.head_object(key.to_string()).await {
-            Ok((meta, status)) if (200..300).contains(&status) => {
-                if let Some(len) = meta.content_length.and_then(|n| u64::try_from(n).ok()) {
-                    return Ok(Some(len));
+        for attempt in 0..S3_MAX_ATTEMPTS {
+            match bucket.head_object(key.to_string()).await {
+                Ok((meta, status)) if (200..300).contains(&status) => {
+                    if let Some(len) = meta.content_length.and_then(|n| u64::try_from(n).ok()) {
+                        return Ok(Some(len));
+                    }
+                    tracing::warn!(
+                        key = %key,
+                        status = status,
+                        "S3 HEAD succeeded without Content-Length, falling back to LIST prefix lookup"
+                    );
+                    break;
                 }
-                tracing::warn!(
-                    key = %key,
-                    status = status,
-                    "S3 HEAD succeeded without Content-Length, falling back to LIST prefix lookup"
-                );
-            }
-            Ok((_, 404)) | Err(s3::error::S3Error::HttpFailWithBody(404, _)) => {
-                return Ok(None);
-            }
-            Ok((_, status)) => {
-                tracing::warn!(
-                    key = %key,
-                    status = status,
-                    "S3 HEAD did not return 200/404, falling back to LIST prefix lookup"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    key = %key,
-                    "S3 HEAD failed ({e}), falling back to LIST prefix lookup"
-                );
+                Ok((_, 404)) | Err(s3::error::S3Error::HttpFailWithBody(404, _)) => {
+                    return Ok(None);
+                }
+                Ok((_, status)) if is_retryable_s3_status(status) && attempt + 1 < S3_MAX_ATTEMPTS => {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(key = %key, status, attempt = attempt + 1, "S3 HEAD transient status, retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
+                }
+                Ok((_, status)) => {
+                    tracing::warn!(
+                        key = %key,
+                        status = status,
+                        "S3 HEAD did not return 200/404, falling back to LIST prefix lookup"
+                    );
+                    break;
+                }
+                Err(e) if is_retryable_s3_error(&e) && attempt + 1 < S3_MAX_ATTEMPTS => {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(key = %key, attempt = attempt + 1, "S3 HEAD transient error ({e}), retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        key = %key,
+                        "S3 HEAD failed ({e}), falling back to LIST prefix lookup"
+                    );
+                    break;
+                }
             }
         }
 
-        match bucket.list(key.to_string(), None).await {
-            Ok(pages) => {
-                let found = pages
-                    .into_iter()
-                    .flat_map(|p| p.contents)
-                    .find(|obj| obj.key == key);
-                Ok(found.map(|o| o.size))
-            }
-            Err(list_err) => {
-                tracing::error!(key = %key, "S3 LIST fallback failed: {list_err}");
-                Err(StorageError::Backend(list_err.to_string()))
+        let mut last_err = None;
+        for attempt in 0..S3_MAX_ATTEMPTS {
+            match bucket.list(key.to_string(), None).await {
+                Ok(pages) => {
+                    let found = pages
+                        .into_iter()
+                        .flat_map(|p| p.contents)
+                        .find(|obj| obj.key == key);
+                    return Ok(found.map(|o| o.size));
+                }
+                Err(list_err) if is_retryable_s3_error(&list_err) && attempt + 1 < S3_MAX_ATTEMPTS => {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(key = %key, attempt = attempt + 1, "S3 LIST fallback transient error ({list_err}), retrying in {delay:?}");
+                    tokio::time::sleep(delay).await;
+                }
+                Err(list_err) => {
+                    last_err = Some(list_err);
+                    break;
+                }
             }
         }
+        let err = last_err.unwrap();
+        tracing::error!(key = %key, "S3 LIST fallback failed: {err}");
+        Err(StorageError::Backend(err.to_string()))
     }
 }
 
@@ -162,83 +213,216 @@ impl S3Storage {
 #[async_trait::async_trait]
 impl super::StorageBackend for S3Storage {
     async fn put(&self, key: &str, data: bytes::Bytes) -> Result<(), StorageError> {
-        let resp = self
-            .build_bucket()?
-            .put_object(key, &data.to_vec())
-            .await
-            .map_err(|e| StorageError::Backend(e.to_string()))?;
-        if resp.status_code() >= 400 {
-            return Err(StorageError::Backend(format!(
-                "S3 PUT {} returned HTTP {}: {}",
-                key,
-                resp.status_code(),
-                resp.to_string().unwrap_or_default()
-            )));
+        let bucket = self.build_bucket()?;
+        for attempt in 0..S3_MAX_ATTEMPTS {
+            match bucket.put_object(key, data.as_ref()).await {
+                Ok(resp) if resp.status_code() < 400 => return Ok(()),
+                Ok(resp)
+                    if is_retryable_s3_status(resp.status_code())
+                        && attempt + 1 < S3_MAX_ATTEMPTS =>
+                {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(
+                        key = %key,
+                        status = resp.status_code(),
+                        attempt = attempt + 1,
+                        "S3 PUT transient status, retrying in {delay:?}"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(resp) => {
+                    return Err(StorageError::Backend(format!(
+                        "S3 PUT {} returned HTTP {}: {}",
+                        key,
+                        resp.status_code(),
+                        resp.to_string().unwrap_or_default()
+                    )));
+                }
+                Err(e) if is_retryable_s3_error(&e) && attempt + 1 < S3_MAX_ATTEMPTS => {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(
+                        key = %key,
+                        attempt = attempt + 1,
+                        "S3 PUT transient error ({e}), retrying in {delay:?}"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => return Err(StorageError::Backend(e.to_string())),
+            }
         }
-        Ok(())
+        Err(StorageError::Backend(format!(
+            "S3 PUT {key} exhausted {S3_MAX_ATTEMPTS} retry attempts"
+        )))
     }
 
     async fn get(&self, key: &str) -> Result<ByteStream, StorageError> {
         let bucket = self.build_bucket()?;
-        let mut resp_stream = match bucket.get_object_stream(key.to_string()).await {
-            Ok(s) => s,
-            Err(s3::error::S3Error::HttpFailWithBody(404, _)) => {
+        for attempt in 0..S3_MAX_ATTEMPTS {
+            let mut resp_stream = match bucket.get_object_stream(key.to_string()).await {
+                Ok(s) => s,
+                Err(s3::error::S3Error::HttpFailWithBody(404, _)) => {
+                    return Err(StorageError::NotFound(key.to_string()));
+                }
+                Err(e) if is_retryable_s3_error(&e) && attempt + 1 < S3_MAX_ATTEMPTS => {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(
+                        key = %key,
+                        attempt = attempt + 1,
+                        "S3 GET transient error ({e}), retrying in {delay:?}"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                Err(e) => {
+                    tracing::error!(key = %key, "S3 GET request failed: {e}");
+                    return Err(StorageError::Backend(e.to_string()));
+                }
+            };
+
+            if resp_stream.status_code == 404 {
                 return Err(StorageError::NotFound(key.to_string()));
             }
-            Err(e) => {
-                tracing::error!(key = %key, "S3 GET request failed: {e}");
-                return Err(StorageError::Backend(e.to_string()));
-            }
-        };
-
-        if resp_stream.status_code == 404 {
-            return Err(StorageError::NotFound(key.to_string()));
-        }
-        if resp_stream.status_code >= 400 {
-            let mut buf = Vec::new();
-            while let Some(chunk) = resp_stream.bytes.next().await {
-                let Ok(bytes) = chunk else { break };
-                let remaining = 4096usize.saturating_sub(buf.len());
-                if remaining == 0 {
-                    break;
+            if resp_stream.status_code >= 400 {
+                let mut buf = Vec::new();
+                while let Some(chunk) = resp_stream.bytes.next().await {
+                    let Ok(bytes) = chunk else { break };
+                    let remaining = 4096usize.saturating_sub(buf.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
                 }
-                buf.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+                let err_body = String::from_utf8_lossy(&buf);
+                if is_retryable_s3_status(resp_stream.status_code) && attempt + 1 < S3_MAX_ATTEMPTS {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(
+                        key = %key,
+                        status = resp_stream.status_code,
+                        attempt = attempt + 1,
+                        "S3 GET returned retryable error status, retrying in {delay:?}: {err_body}"
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                tracing::error!(
+                    key = %key,
+                    status = resp_stream.status_code,
+                    body = %err_body,
+                    "S3 GET returned error status"
+                );
+                return Err(StorageError::Backend(format!(
+                    "S3 GET {} returned HTTP {}: {}",
+                    key, resp_stream.status_code, err_body
+                )));
             }
-            let err_body = String::from_utf8_lossy(&buf);
-            tracing::error!(
-                key = %key,
-                status = resp_stream.status_code,
-                body = %err_body,
-                "S3 GET returned error status"
-            );
-            return Err(StorageError::Backend(format!(
-                "S3 GET {} returned HTTP {}: {}",
-                key, resp_stream.status_code, err_body
-            )));
-        }
 
-        let mapped_stream = resp_stream
-            .bytes
-            .map_err(|e| StorageError::Backend(e.to_string()));
-        Ok(Box::pin(mapped_stream))
+            let mapped_stream = resp_stream
+                .bytes
+                .map_err(|e| StorageError::Backend(e.to_string()));
+            return Ok(Box::pin(mapped_stream));
+        }
+        Err(StorageError::Backend(format!(
+            "S3 GET {key} exhausted {S3_MAX_ATTEMPTS} retry attempts"
+        )))
     }
 
     async fn delete(&self, key: &str) -> Result<(), StorageError> {
-        let resp = self
-            .build_bucket()?
-            .delete_object(key.to_string())
-            .await
-            .map_err(|e| StorageError::Backend(e.to_string()))?;
-        if resp.status_code() == 404 {
-            return Ok(());
+        let bucket = self.build_bucket()?;
+        for attempt in 0..S3_MAX_ATTEMPTS {
+            match bucket.delete_object(key.to_string()).await {
+                Ok(resp) if resp.status_code() == 404 || resp.status_code() < 400 => return Ok(()),
+                Ok(resp)
+                    if is_retryable_s3_status(resp.status_code())
+                        && attempt + 1 < S3_MAX_ATTEMPTS =>
+                {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(
+                        key = %key,
+                        status = resp.status_code(),
+                        attempt = attempt + 1,
+                        "S3 DELETE transient status, retrying in {delay:?}"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(resp) => {
+                    return Err(StorageError::Backend(format!(
+                        "S3 DELETE {} returned HTTP {}",
+                        key,
+                        resp.status_code()
+                    )));
+                }
+                Err(e) if is_retryable_s3_error(&e) && attempt + 1 < S3_MAX_ATTEMPTS => {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(
+                        key = %key,
+                        attempt = attempt + 1,
+                        "S3 DELETE transient error ({e}), retrying in {delay:?}"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => return Err(StorageError::Backend(e.to_string())),
+            }
         }
-        if resp.status_code() >= 400 {
-            return Err(StorageError::Backend(format!(
-                "S3 DELETE {} returned HTTP {}",
-                key,
-                resp.status_code()
-            )));
+        Err(StorageError::Backend(format!(
+            "S3 DELETE {key} exhausted {S3_MAX_ATTEMPTS} retry attempts"
+        )))
+    }
+
+    async fn move_object(&self, src: &str, dst: &str) -> Result<(), StorageError> {
+        let bucket = self.build_bucket()?;
+        let mut copied = false;
+        for attempt in 0..S3_MAX_ATTEMPTS {
+            match bucket.copy_object_internal(src, dst).await {
+                Ok(status) if (200..300).contains(&status) => {
+                    copied = true;
+                    break;
+                }
+                Ok(status) if is_retryable_s3_status(status) && attempt + 1 < S3_MAX_ATTEMPTS => {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(
+                        src = %src,
+                        dst = %dst,
+                        status,
+                        attempt = attempt + 1,
+                        "S3 COPY transient status, retrying in {delay:?}"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Ok(status) => {
+                    tracing::warn!(
+                        src = %src,
+                        dst = %dst,
+                        status,
+                        "S3 server-side copy rejected, falling back to GET+PUT"
+                    );
+                    break;
+                }
+                Err(e) if is_retryable_s3_error(&e) && attempt + 1 < S3_MAX_ATTEMPTS => {
+                    let delay = retry_backoff(attempt);
+                    tracing::warn!(
+                        src = %src,
+                        dst = %dst,
+                        attempt = attempt + 1,
+                        "S3 COPY transient error ({e}), retrying in {delay:?}"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        src = %src,
+                        dst = %dst,
+                        "S3 server-side copy failed ({e}), falling back to GET+PUT"
+                    );
+                    break;
+                }
+            }
         }
+
+        if !copied {
+            let data = self.get_bytes(src).await?;
+            self.put(dst, data).await?;
+        }
+        let _ = self.delete(src).await;
         Ok(())
     }
 
@@ -396,5 +580,25 @@ mod tests {
         );
         assert_eq!(ep, "https://shipyard-registry.s3.example.com");
         assert_eq!(bkt, "shipyard-registry");
+    }
+
+    #[test]
+    fn retry_helpers_classify_statuses_and_cap_backoff() {
+        assert!(super::is_retryable_s3_status(503));
+        assert!(super::is_retryable_s3_status(429));
+        assert!(super::is_retryable_s3_status(500));
+        assert!(super::is_retryable_s3_status(502));
+        assert!(super::is_retryable_s3_status(504));
+        assert!(super::is_retryable_s3_status(408));
+        assert!(!super::is_retryable_s3_status(400));
+        assert!(!super::is_retryable_s3_status(403));
+        assert!(!super::is_retryable_s3_status(404));
+
+        assert_eq!(super::retry_backoff(0), std::time::Duration::from_millis(250));
+        assert_eq!(super::retry_backoff(1), std::time::Duration::from_millis(500));
+        assert_eq!(super::retry_backoff(2), std::time::Duration::from_millis(1000));
+        assert_eq!(super::retry_backoff(3), std::time::Duration::from_millis(2000));
+        assert_eq!(super::retry_backoff(4), std::time::Duration::from_millis(3000));
+        assert_eq!(super::retry_backoff(10), std::time::Duration::from_millis(3000));
     }
 }

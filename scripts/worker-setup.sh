@@ -278,6 +278,22 @@ if yn "Use Tailscale VPN for Swarm networking?" USE_TAILSCALE "n"; then
     if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -qi "Status: active"; then
         ufw allow in on tailscale0 >/dev/null 2>&1 || true
     fi
+    if command -v iptables &>/dev/null; then
+        iptables -C INPUT -i tailscale0 -j ACCEPT >/dev/null 2>&1 || iptables -I INPUT -i tailscale0 -j ACCEPT >/dev/null 2>&1 || true
+    fi
+    if command -v firewall-cmd &>/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+        firewall-cmd --zone=trusted --add-interface=tailscale0 --permanent >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+    if command -v systemctl &>/dev/null; then
+        mkdir -p /etc/systemd/system/docker.service.d
+        cat > /etc/systemd/system/docker.service.d/tailscale-after.conf <<'DROPIN'
+[Unit]
+After=tailscaled.service
+Wants=tailscaled.service
+DROPIN
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
 
     ok "Tailscale connected: ${TAILSCALE_IP}"
     if [[ -z "$ADVERTISE_ADDR" ]]; then
@@ -366,8 +382,63 @@ fi
 
 JOIN_ARGS=(--token "$SWARM_TOKEN")
 if [[ -n "$ADVERTISE_ADDR" ]]; then
-    JOIN_ARGS+=(--advertise-addr "$ADVERTISE_ADDR")
-    info "Using --advertise-addr ${ADVERTISE_ADDR}"
+    JOIN_ARGS+=(--advertise-addr "$ADVERTISE_ADDR" --data-path-addr "$ADVERTISE_ADDR")
+    info "Using --advertise-addr ${ADVERTISE_ADDR} --data-path-addr ${ADVERTISE_ADDR}"
+fi
+
+if [[ "$MANAGER_ADDR" == *:* ]]; then
+    MANAGER_HOST="${MANAGER_ADDR%:*}"
+    MANAGER_PORT="${MANAGER_ADDR##*:}"
+else
+    MANAGER_HOST="$MANAGER_ADDR"
+    MANAGER_PORT="2377"
+fi
+
+_probe_tcp() {
+    local host="$1" port="$2"
+    if command -v timeout &>/dev/null; then
+        timeout 5 bash -c "exec 3<>/dev/tcp/${host}/${port}" >/dev/null 2>&1
+    elif command -v nc &>/dev/null; then
+        nc -z -w 5 "$host" "$port" >/dev/null 2>&1
+    else
+        return 0
+    fi
+}
+
+if [[ -n "$TAILSCALE_IP" ]]; then
+    if [[ ! "$MANAGER_HOST" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. && ! "$MANAGER_HOST" =~ \.ts\.net$ ]]; then
+        warn "Manager host '${MANAGER_HOST}' does not look like a Tailscale IP (100.64.0.0/10) or .ts.net hostname."
+        warn "Ensure you pass the manager's Tailscale IP so overlay gossip/VXLAN stay on the mesh."
+    fi
+    if command -v tailscale &>/dev/null; then
+        info "Verifying Tailscale peer connectivity to ${MANAGER_HOST}..."
+        if tailscale ping --timeout=5s -c 1 "$MANAGER_HOST" >/dev/null 2>&1; then
+            ok "Tailscale peer ${MANAGER_HOST} is reachable"
+        else
+            err "Cannot reach manager '${MANAGER_HOST}' over Tailscale.
+      • Verify both nodes are logged into the same tailnet ('tailscale status')
+      • Verify Tailscale ACLs allow traffic between manager and worker
+      • Verify the manager address is its Tailscale IP (run 'tailscale ip -4' on manager)"
+        fi
+    fi
+fi
+
+info "Checking Swarm TCP port ${MANAGER_HOST}:${MANAGER_PORT} (management)..."
+if _probe_tcp "$MANAGER_HOST" "$MANAGER_PORT"; then
+    ok "Manager TCP ${MANAGER_PORT} reachable"
+else
+    err "Cannot reach ${MANAGER_HOST}:${MANAGER_PORT} (Swarm management port).
+      • Verify port ${MANAGER_PORT}/tcp is open between worker and manager
+      • If using Tailscale, confirm the manager's Swarm listens on its Tailscale IP"
+fi
+
+info "Checking Swarm TCP port ${MANAGER_HOST}:7946 (overlay DNS/gossip)..."
+if _probe_tcp "$MANAGER_HOST" 7946; then
+    ok "Manager TCP 7946 (overlay DNS/gossip) reachable"
+else
+    err "Cannot reach ${MANAGER_HOST}:7946 (Swarm overlay DNS/gossip port).
+      • Blocked port 7946 breaks cross-node DNS between worker containers and manager services
+      • Open 7946/tcp+udp and 4789/udp between nodes (or allow tailscale0 on both nodes)"
 fi
 
 info "Connecting to manager at ${MANAGER_ADDR}..."
@@ -384,15 +455,54 @@ fi
 # ─────────────────────────────────────────────────────────────────────────────
 step "Step 6 — Verification"
 
+sleep 3
 NODE_ID=$(docker info --format '{{.Swarm.NodeID}}' 2>/dev/null || echo "")
 NODE_ADDR=$(docker info --format '{{.Swarm.NodeAddr}}' 2>/dev/null || echo "")
+REMOTE_MGRS=$(docker info --format '{{range .Swarm.RemoteManagers}}{{.Addr}} {{end}}' 2>/dev/null || echo "")
 
 if [[ -n "$NODE_ID" ]]; then
-    ok "Node ID   : ${NODE_ID}"
-    ok "Node addr : ${NODE_ADDR}"
-    ok "Status    : active worker"
+    ok "Node ID         : ${NODE_ID}"
+    ok "Node addr       : ${NODE_ADDR}"
+    ok "Remote managers : ${REMOTE_MGRS}"
+    ok "Status          : active worker"
 else
     warn "Could not read node info — run 'docker info' to verify"
+fi
+
+if [[ -n "$TAILSCALE_IP" ]]; then
+    if [[ -n "$NODE_ADDR" && "$NODE_ADDR" != "$TAILSCALE_IP" ]]; then
+        warn "Worker NodeAddr (${NODE_ADDR}) does not match Tailscale IP (${TAILSCALE_IP})."
+    fi
+    for mgr_entry in $REMOTE_MGRS; do
+        mgr_ip="${mgr_entry%:*}"
+        is_ts_cgnat=0
+        [[ "$mgr_ip" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]] && is_ts_cgnat=1
+        is_mismatch=0
+        if [[ "$MANAGER_HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$mgr_ip" != "$MANAGER_HOST" ]]; then
+            is_mismatch=1
+        fi
+        if [[ "$is_ts_cgnat" -eq 0 || "$is_mismatch" -eq 1 ]]; then
+            warn "Manager advertised '${mgr_entry}' instead of '${MANAGER_HOST}' over Tailscale!"
+            warn "This breaks overlay DNS/gossip (port 7946) so worker containers cannot resolve manager services."
+            warn "Fix on manager: leave Swarm cleanly and re-init with:"
+            warn "  docker swarm leave --force"
+            warn "  docker swarm init --advertise-addr <MANAGER_TS_IP> --listen-addr <MANAGER_TS_IP>:2377 --data-path-addr <MANAGER_TS_IP>"
+            warn "Then restore services via Shipyard Admin -> Migration -> Reconcile and re-run worker-setup.sh."
+        fi
+    done
+fi
+
+if command -v journalctl &>/dev/null; then
+    GOSSIP_ERR=$(journalctl -u docker --since "30 seconds ago" --no-pager 2>/dev/null | grep -E "Failed to join memberlist|Error in joining gossip cluster" | tail -n 3 || true)
+    if [[ -n "$GOSSIP_ERR" ]]; then
+        warn "Swarm overlay gossip errors detected right after joining:"
+        echo "$GOSSIP_ERR" | while IFS= read -r line; do
+            warn "  $line"
+        done
+        warn "Worker containers may fail to resolve manager service hostnames until gossip peering succeeds."
+    else
+        ok "No overlay gossip errors detected"
+    fi
 fi
 
 TELEMETRY_STEP="completed"

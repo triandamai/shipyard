@@ -40,13 +40,41 @@ struct AccessEntry {
     actions: Vec<String>,
 }
 
+/// Derive a deterministic, pull-only internal Swarm registry token from `secret_key`.
+/// Never expires across worker reboots/reschedules and only grants `pull` (never `push`).
+pub fn internal_swarm_pull_token(secret_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"shipyard-internal-swarm-pull-v1:");
+    hasher.update(secret_key.as_bytes());
+    format!("ship_swarm_{}", hex::encode(hasher.finalize()))
+}
+
+/// Constant-time check for an internal Swarm pull-only registry token.
+pub fn verify_internal_swarm_pull_token(token: &str, secret_key: &str) -> bool {
+    if secret_key.is_empty() || !token.starts_with("ship_swarm_") {
+        return false;
+    }
+    let expected = internal_swarm_pull_token(secret_key);
+    if expected.len() != token.len() {
+        return false;
+    }
+    expected
+        .as_bytes()
+        .iter()
+        .zip(token.as_bytes().iter())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+        == 0
+}
+
 /// Issue a short-lived registry JWT (15 min) when the caller presents a valid
 /// Shipyard Bearer/Basic token via the Authorization header.
 ///
-/// Two token kinds are accepted:
-///   - Shipyard user JWT — any authenticated user; full push+pull access.
+/// Four token kinds are accepted:
+///   - Internal Swarm pull token (`ship_swarm_…`) — pull-only across cluster nodes.
+///   - Integration key (`ship_int_…`) — pull or pull+push per scopes.
 ///   - Shipyard API key (`ship_…`) — access is gated by `registry:view` (pull)
 ///     or `registry:manage` (pull + push) scopes stored on the key.
+///   - Shipyard user JWT — any authenticated user; full push+pull access.
 pub async fn issue_token(
     State(state): State<RegistryState>,
     headers: HeaderMap,
@@ -77,7 +105,12 @@ pub async fn issue_token(
     };
 
     // Determine subject and allowed actions based on token kind.
-    let (subject, allowed_actions) = if token.starts_with("ship_int_") {
+    let (subject, allowed_actions) = if token.starts_with("ship_swarm_") {
+        if !verify_internal_swarm_pull_token(&token, &state.internal_pull_secret) {
+            return Err(RegistryError::Unauthorized);
+        }
+        ("shipyard-swarm-pull".to_string(), Some(vec!["pull".to_string()]))
+    } else if token.starts_with("ship_int_") {
         let hash = hex::encode(Sha256::digest(token.as_bytes()));
         let row: Option<(uuid::Uuid, Vec<String>)> = sqlx::query_as(
             "SELECT id, scopes FROM integration_keys WHERE key_hash = $1 AND revoked_at IS NULL",
@@ -310,5 +343,20 @@ mod tests {
     #[test]
     fn verify_registry_token_rejects_garbage_input() {
         assert_eq!(verify_registry_token("not-a-jwt", "any-secret"), None);
+    }
+
+    #[test]
+    fn internal_swarm_pull_token_verifies_and_restricts_to_pull() {
+        let tok = internal_swarm_pull_token("my-secret-key");
+        assert!(tok.starts_with("ship_swarm_"));
+        assert!(verify_internal_swarm_pull_token(&tok, "my-secret-key"));
+        assert!(!verify_internal_swarm_pull_token(&tok, "other-secret"));
+        assert!(!verify_internal_swarm_pull_token(&tok, ""));
+        assert!(!verify_internal_swarm_pull_token("ship_other", "my-secret-key"));
+
+        let allowed = vec!["pull".to_string()];
+        let entries = filter_scope("repository:org/proj/app:pull,push", Some(&allowed));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].actions, vec!["pull"]);
     }
 }

@@ -136,6 +136,25 @@ impl StorageBackend for LocalStorage {
         })
     }
 
+    async fn put_stream(&self, key: &str, mut stream: ByteStream) -> Result<u64, StorageError> {
+        let path = self.full_path(key);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let file = tokio::fs::File::create(&path).await?;
+        let mut writer = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+        let mut total: u64 = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if !chunk.is_empty() {
+                writer.write_all(&chunk).await?;
+                total += chunk.len() as u64;
+            }
+        }
+        writer.flush().await?;
+        Ok(total)
+    }
+
     async fn append_stream(&self, key: &str, mut stream: ByteStream) -> Result<u64, StorageError> {
         let path = self.full_path(key);
         if let Some(parent) = path.parent() {

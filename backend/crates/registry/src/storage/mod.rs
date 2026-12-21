@@ -65,6 +65,23 @@ pub trait StorageBackend: Send + Sync {
     /// List objects/common prefixes under a prefix with delimiter.
     async fn list(&self, prefix: &str, delimiter: &str) -> Result<StorageListResult, StorageError>;
 
+    /// Write all bytes from `stream` to `key`, overwriting any existing object,
+    /// and return the total bytes written. Unlike `append_stream`, this never
+    /// reads an existing object first.
+    async fn put_stream(&self, key: &str, mut stream: ByteStream) -> Result<u64, StorageError> {
+        use futures::StreamExt;
+        let mut buf = bytes::BytesMut::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if !chunk.is_empty() {
+                buf.extend_from_slice(&chunk);
+            }
+        }
+        let total = buf.len() as u64;
+        self.put(key, buf.freeze()).await?;
+        Ok(total)
+    }
+
     /// Append all bytes from `stream` to `key` (creating it if missing) and
     /// return the resulting total size in bytes.
     ///
@@ -72,16 +89,29 @@ pub trait StorageBackend: Send + Sync {
     /// constant memory instead of buffering the entire object in RAM.
     async fn append_stream(&self, key: &str, mut stream: ByteStream) -> Result<u64, StorageError> {
         use futures::StreamExt;
+        let mut incoming = bytes::BytesMut::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if !chunk.is_empty() {
+                incoming.extend_from_slice(&chunk);
+            }
+        }
+        if incoming.is_empty() {
+            return match self.size(key).await {
+                Ok(sz) => Ok(sz),
+                Err(StorageError::NotFound(_)) => Ok(0),
+                Err(e) => Err(e),
+            };
+        }
+
         let existing = match self.get_bytes(key).await {
             Ok(b) => b,
             Err(StorageError::NotFound(_)) => Bytes::new(),
             Err(e) => return Err(e),
         };
-        let mut combined = bytes::BytesMut::from(existing.as_ref());
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            combined.extend_from_slice(&chunk);
-        }
+        let mut combined = bytes::BytesMut::with_capacity(existing.len() + incoming.len());
+        combined.extend_from_slice(&existing);
+        combined.extend_from_slice(&incoming);
         let total = combined.len() as u64;
         self.put(key, combined.freeze()).await?;
         Ok(total)

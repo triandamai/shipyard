@@ -21,5 +21,7 @@ pub struct RegistryState {
     pub hostname: String,
     /// JWT secret used to sign and verify registry tokens (same key as the main API).
     pub jwt_secret: String,
+    /// Secret used to verify deterministic pull-only internal Swarm registry tokens.
+    pub internal_pull_secret: String,
 }
 

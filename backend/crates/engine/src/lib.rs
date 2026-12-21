@@ -3128,6 +3128,10 @@ impl DeploymentEngine {
     /// For `Git` sources: clones/pulls the repo, builds with `docker build`, returns
     ///   `"shipyard/{slug}:{short_sha}"`.
     /// Load DOCKER_REGISTRY / DOCKER_USERNAME / DOCKER_PASSWORD for a service.
+    fn internal_registry_auth_for(&self, image_ref: &str) -> Option<RegistryAuthSpec> {
+        build_internal_registry_auth(&self.registry_hostname, &self.secret_key, image_ref)
+    }
+
     async fn load_registry_credentials(&self, service_id: Uuid) -> (String, String, String) {
         let rows: Vec<(String, String)> = sqlx::query_as(
             "SELECT key, value_encrypted FROM service_envs
@@ -3167,12 +3171,14 @@ impl DeploymentEngine {
             ImageSource::Registry { image, tag } => {
                 tracing::info!("Pulling image: {image}:{tag}");
                 let (registry, username, password) = self.load_registry_credentials(service_id).await;
+                let full_ref = format!("{image}:{tag}");
                 let auth = if !username.is_empty() && !password.is_empty() {
                     let server = if registry.is_empty() { "https://index.docker.io/v1/".to_string() } else { registry.clone() };
                     tracing::info!("Using registry credentials for user '{username}' at '{server}'");
                     Some((username, password, server))
                 } else {
-                    None
+                    self.internal_registry_auth_for(&full_ref)
+                        .map(|a| (a.username, a.password, a.server_address))
                 };
                 let lines = self.docker.pull_image(image, tag, auth.as_ref().map(|(u, p, s)| (u.as_str(), p.as_str(), s.as_str()))).await?;
                 for line in &lines {
@@ -3532,7 +3538,8 @@ impl DeploymentEngine {
                             };
                             Some((username, password, server))
                         } else {
-                            None
+                            self.internal_registry_auth_for(&image_ref)
+                                .map(|a| (a.username, a.password, a.server_address))
                         };
 
                         let lines = self
@@ -4807,7 +4814,7 @@ impl DeploymentEngine {
                 server_address,
             })
         } else {
-            None
+            self.internal_registry_auth_for(image_ref)
         };
 
         let update_order = match db_deploy_strategy.as_str() {
@@ -5249,41 +5256,102 @@ impl DeploymentEngine {
             .and_then(|t| t.container_id.clone())
             .filter(|s| !s.is_empty());
 
-        // When Swarm reports rollback/failure before Status.Err or ExitCode settles
-        // (or after --task-history-limit evicts the failed task from list_tasks),
-        // wait briefly and re-inspect the exact failed task.
+        // When Swarm reports rollback/failure before Status.Err or ExitCode settles,
+        // inspect immediately to beat task-history eviction; if the task is still
+        // non-terminal without an error/exit code, wait 1s and inspect once more.
         let needs_inspect = failed_task.is_none_or(is_incomplete_task);
+        let mut note_opt: Option<&'static str> = None;
         if needs_inspect {
             let inspect_tid = named_tid
                 .map(String::from)
                 .or_else(|| failed_task.map(|t| t.id.clone()));
             if let Some(tid) = inspect_tid {
                 task_id_opt = Some(tid.clone());
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                if let Ok(detail) = self.docker.inspect_task(&tid).await {
+                let mut any_inspect_ok = false;
+                let apply_detail = |detail: shipyard_docker::types::TaskDetail,
+                                    status_opt: &mut Option<String>,
+                                    desired_state_opt: &mut Option<String>,
+                                    error_opt: &mut Option<String>,
+                                    message_opt: &mut Option<String>,
+                                    exit_code_opt: &mut Option<i64>,
+                                    node_id_opt: &mut Option<String>,
+                                    container_id_opt: &mut Option<String>| {
                     if !detail.status.is_empty()
                         && (status_opt.is_none() || detail.status != "unknown")
                     {
-                        status_opt = Some(detail.status);
+                        *status_opt = Some(detail.status);
                     }
                     if !detail.desired_state.is_empty() && detail.desired_state != "unknown" {
-                        desired_state_opt = Some(detail.desired_state);
+                        *desired_state_opt = Some(detail.desired_state);
                     }
                     if let Some(err) = detail.error.filter(|s| !s.trim().is_empty()) {
-                        error_opt = Some(err);
+                        *error_opt = Some(err);
                     }
                     if let Some(msg) = detail.message.filter(|s| !s.trim().is_empty()) {
-                        message_opt = Some(msg);
+                        *message_opt = Some(msg);
                     }
                     if detail.exit_code.is_some() {
-                        exit_code_opt = detail.exit_code;
+                        *exit_code_opt = detail.exit_code;
                     }
                     if let Some(nid) = detail.node_id.filter(|s| !s.trim().is_empty()) {
-                        node_id_opt = Some(nid);
+                        *node_id_opt = Some(nid);
                     }
                     if let Some(cid) = detail.container_id.filter(|s| !s.is_empty()) {
-                        container_id_opt = Some(cid);
+                        *container_id_opt = Some(cid);
                     }
+                };
+
+                match self.docker.inspect_task(&tid).await {
+                    Ok(detail) => {
+                        any_inspect_ok = true;
+                        apply_detail(
+                            detail,
+                            &mut status_opt,
+                            &mut desired_state_opt,
+                            &mut error_opt,
+                            &mut message_opt,
+                            &mut exit_code_opt,
+                            &mut node_id_opt,
+                            &mut container_id_opt,
+                        );
+                    }
+                    Err(e) => {
+                        tracing::debug!(service = %docker_svc_name, task_id = %tid, "immediate inspect_task failed: {e}");
+                    }
+                }
+
+                let still_unsettled = status_opt.as_deref().is_none_or(|s| {
+                    matches!(
+                        s,
+                        "new" | "pending" | "assigned" | "accepted" | "preparing" | "ready" | "starting" | "running"
+                    )
+                }) && error_opt.is_none()
+                    && exit_code_opt.unwrap_or(0) == 0;
+
+                if still_unsettled {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    match self.docker.inspect_task(&tid).await {
+                        Ok(detail) => {
+                            any_inspect_ok = true;
+                            apply_detail(
+                                detail,
+                                &mut status_opt,
+                                &mut desired_state_opt,
+                                &mut error_opt,
+                                &mut message_opt,
+                                &mut exit_code_opt,
+                                &mut node_id_opt,
+                                &mut container_id_opt,
+                            );
+                        }
+                        Err(e) => {
+                            tracing::debug!(service = %docker_svc_name, task_id = %tid, "follow-up inspect_task failed: {e}");
+                        }
+                    }
+                }
+
+                if !any_inspect_ok && error_opt.is_none() && message_opt.is_none() {
+                    note_opt = Some("task evicted by Swarm before inspect");
                 }
             }
         }
@@ -5310,6 +5378,9 @@ impl DeploymentEngine {
         }
         if let Some(ref node_id) = node_id_opt {
             details.push_str(&format!(" | node: {}", node_id.trim()));
+        }
+        if let Some(note) = note_opt {
+            details.push_str(&format!(" | note: {note}"));
         }
 
         // Fetch container startup logs: try local container_logs first, then fall back
@@ -5340,6 +5411,14 @@ impl DeploymentEngine {
                     Err(e) => {
                         tracing::debug!(service = %docker_svc_name, task_id = %tid, "task_logs failed: {e}");
                     }
+                }
+            }
+        }
+        if raw_logs.is_empty() {
+            match self.docker.service_logs(docker_svc_name, 40).await {
+                Ok(lines) => raw_logs = lines,
+                Err(e) => {
+                    tracing::debug!(service = %docker_svc_name, "service_logs fallback failed: {e}");
                 }
             }
         }
@@ -7112,6 +7191,25 @@ fn task_matches_target_image(task_image: &str, target_image: &str) -> bool {
     task_image == normalized || task_image.starts_with(&format!("{normalized}@"))
 }
 
+fn build_internal_registry_auth(
+    registry_hostname: &str,
+    secret_key: &str,
+    image_ref: &str,
+) -> Option<RegistryAuthSpec> {
+    let host = registry_hostname.trim().trim_end_matches('/');
+    if host.is_empty() || secret_key.is_empty() {
+        return None;
+    }
+    if !image_ref.starts_with(&format!("{host}/")) {
+        return None;
+    }
+    Some(RegistryAuthSpec {
+        username: "shipyard-swarm".to_string(),
+        password: shipyard_registry::auth::internal_swarm_pull_token(secret_key),
+        server_address: host.to_string(),
+    })
+}
+
 fn canonical_internal_image_ref(
     registry_hostname: &str,
     ns_slug: &str,
@@ -8198,6 +8296,41 @@ services:
             start_period_secs: 60,
         };
         assert_eq!(convergence_timeout_secs(Some(&slow_hc)), 190);
+    }
+
+    #[test]
+    fn build_internal_registry_auth_matches_only_internal_host_prefix() {
+        let auth = build_internal_registry_auth(
+            "registry.nomi.build/",
+            "super-secret",
+            "registry.nomi.build/nomi/app/functions:914b504",
+        )
+        .expect("should return internal pull-only auth");
+        assert_eq!(auth.username, "shipyard-swarm");
+        assert_eq!(auth.server_address, "registry.nomi.build");
+        assert!(shipyard_registry::auth::verify_internal_swarm_pull_token(
+            &auth.password,
+            "super-secret"
+        ));
+
+        assert!(build_internal_registry_auth(
+            "registry.nomi.build",
+            "super-secret",
+            "ghcr.io/org/app:latest"
+        )
+        .is_none());
+        assert!(build_internal_registry_auth(
+            "",
+            "super-secret",
+            "registry.nomi.build/org/app:latest"
+        )
+        .is_none());
+        assert!(build_internal_registry_auth(
+            "registry.nomi.build",
+            "",
+            "registry.nomi.build/org/app:latest"
+        )
+        .is_none());
     }
 }
 
