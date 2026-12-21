@@ -1466,7 +1466,10 @@ impl DeploymentEngine {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        self.execute_deployment(
+        let resolved_docker = self.resolve_docker_for_service(service_id).await;
+        let engine = Self { docker: resolved_docker, ..self.clone() };
+
+        engine.execute_deployment(
             org_id, project_id, service_id, deployment_id,
             triggered_by, source_ref, &svc_type,
         )
@@ -2970,24 +2973,26 @@ impl DeploymentEngine {
         }
 
         // ── Shipyard internal artifact source (highest priority for non-git services) ──
-        let artifact_source = sqlx::query_as::<_, (Uuid, String, String)>(
-            "SELECT namespace_id, repo, tag
-             FROM service_artifact_sources
-             WHERE service_id = $1",
+        let artifact_source = sqlx::query_as::<_, (Uuid, String, String, String)>(
+            "SELECT sas.namespace_id, rn.slug, sas.repo, sas.tag
+             FROM service_artifact_sources sas
+             JOIN registry_namespaces rn ON rn.id = sas.namespace_id
+             WHERE sas.service_id = $1",
         )
         .bind(service_id)
         .fetch_optional(&self.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        // If the service has a configured image, verify if it still points to the artifact or was changed
-        let is_artifact = if let Some((_, ref repo, _)) = artifact_source {
-            image_col.is_empty() || image_col.contains(repo)
+        // Only treat the service as bound to the internal artifact when `image` is empty
+        // or actually points to this service's internal registry repository path.
+        let is_artifact = if let Some((_, ref ns_slug, ref repo, _)) = artifact_source {
+            is_internal_artifact_image(&image_col, &self.registry_hostname, ns_slug, repo)
         } else {
             false
         };
 
-        if let (true, Some((namespace_id, repo, mut tag))) = (is_artifact, artifact_source) {
+        if let (true, Some((namespace_id, _ns_slug, repo, mut tag))) = (is_artifact, artifact_source) {
             // Check if user manually updated the tag in image_col (skip digest-pinned refs and host:port prefixes).
             if !image_col.is_empty() && !image_col.contains('@') {
                 let last_slash = image_col.rfind('/').unwrap_or(0);
@@ -3105,12 +3110,10 @@ impl DeploymentEngine {
                     })?
             };
 
-            // Split "image:tag" or default to "latest"
-            let (image, tag) = if let Some(pos) = image_full.rfind(':') {
-                (image_full[..pos].to_string(), image_full[pos + 1..].to_string())
-            } else {
-                (image_full, "latest".to_string())
-            };
+            // Split "image:tag" preserving registry host:port and digest-pinned refs.
+            let (image, tag) = split_image_repo_tag(&image_full);
+            let image = image.to_string();
+            let tag = tag.to_string();
 
             tracing::info!("Validated config: image={image}:{tag}");
             Ok(ImageSource::Registry { image, tag })
@@ -3507,6 +3510,14 @@ impl DeploymentEngine {
                             self.registry_hostname, ns_slug, repo
                         );
                         let image_ref = format!("{image_base}:{tag}");
+                        let _ = sqlx::query(
+                            "UPDATE services SET image = $1, updated_at = NOW()
+                             WHERE id = $2 AND COALESCE(image, '') <> $1",
+                        )
+                        .bind(&image_ref)
+                        .bind(service_id)
+                        .execute(&self.db)
+                        .await;
                         let pull_msg = format!("Pulling image from internal registry: {image_ref}");
                         self.insert_log(deployment_id, Some(step_id), "info", &pull_msg).await;
                         self.publish_step_log(org_id, project_id, service_id, deployment_id, step_id, "info", &pull_msg).await;
@@ -4740,17 +4751,12 @@ impl DeploymentEngine {
             registry_auth,
         };
 
-        // Snapshot existing task IDs before updating so convergence verification
-        // only counts newly scheduled tasks with the target image/digest, never
-        // stale tasks or stale UpdateStatus from a previous deploy.
-        let pre_update_task_ids: HashSet<String> = self
-            .docker
-            .list_tasks(&docker_svc_name)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|t| t.id)
-            .collect();
+        // Snapshot existing task IDs and UpdateStatus before updating so convergence
+        // verification only counts newly scheduled tasks with the target image/digest
+        // and never trips on a stale rollback/paused UpdateStatus from a prior deploy.
+        // If a prior rollback is still in flight, wait up to 10s for it to settle first.
+        let (pre_update_task_ids, pre_update_status) =
+            self.snapshot_and_settle_service_state(&docker_svc_name).await;
 
         // Upsert: try update first; create when the service doesn't exist yet.
         // This avoids the name-vs-ID mismatch that plagued the old list+check approach.
@@ -4765,25 +4771,66 @@ impl DeploymentEngine {
                 s.contains("not found") || s.contains("no such service")
             } => {
                 tracing::info!("Creating new swarm service: {docker_svc_name}");
-                let svc_id = self.docker.create_service(spec).await?;
+                let svc_id = self.docker.create_service(spec.clone()).await?;
                 tracing::info!("Created swarm service with Docker ID: {svc_id}");
                 false
             }
             Err(e) => return Err(e),
         };
 
-        self.wait_for_service_convergence(
-            org_id,
-            project_id,
-            service_id,
-            deploy_ctx,
-            &docker_svc_name,
-            image_ref,
-            intended_replicas,
-            is_update,
-            &pre_update_task_ids,
-        )
-        .await?;
+        let conv_result = self
+            .wait_for_service_convergence(
+                org_id,
+                project_id,
+                service_id,
+                deploy_ctx,
+                &docker_svc_name,
+                image_ref,
+                intended_replicas,
+                is_update,
+                &pre_update_task_ids,
+                pre_update_status.as_ref(),
+            )
+            .await;
+
+        if let Err(err) = conv_result {
+            if is_update && is_retryable_swarm_rejection(&err.to_string()) {
+                let retry_msg = "Swarm task was rejected; retrying service update once...";
+                tracing::warn!(service = %docker_svc_name, "{retry_msg}");
+                if let Some((deployment_id, step_id)) = deploy_ctx {
+                    self.insert_log(deployment_id, Some(step_id), "warn", retry_msg).await;
+                    self.publish_step_log(
+                        org_id,
+                        project_id,
+                        service_id,
+                        deployment_id,
+                        step_id,
+                        "warn",
+                        retry_msg,
+                    )
+                    .await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let (retry_pre_task_ids, retry_pre_status) =
+                    self.snapshot_and_settle_service_state(&docker_svc_name).await;
+                self.docker.update_service(&docker_svc_name, spec.clone()).await?;
+                self.wait_for_service_convergence(
+                    org_id,
+                    project_id,
+                    service_id,
+                    deploy_ctx,
+                    &docker_svc_name,
+                    image_ref,
+                    intended_replicas,
+                    true,
+                    &retry_pre_task_ids,
+                    retry_pre_status.as_ref(),
+                )
+                .await?;
+            } else {
+                return Err(err);
+            }
+        }
 
         // Create bridge-mode socat proxy containers for each mapped port.
         // Swarm iptables-based port forwarding is not proxied by Docker Desktop
@@ -4797,6 +4844,48 @@ impl DeploymentEngine {
         self.manage_port_proxies(&docker_svc_name, &proxy_network, &proxy_ports).await?;
 
         Ok(())
+    }
+
+    /// Snapshot current task IDs and `UpdateStatus` for a Swarm service. If a
+    /// prior `rollback_started` is still active, polls every 1s for up to 10s
+    /// until it settles before returning a fresh snapshot.
+    async fn snapshot_and_settle_service_state(
+        &self,
+        docker_svc_name: &str,
+    ) -> (HashSet<String>, Option<(String, String)>) {
+        let mut status = self
+            .docker
+            .service_update_status(docker_svc_name)
+            .await
+            .ok()
+            .flatten();
+        if status.as_ref().is_some_and(|(state, _)| state == "rollback_started") {
+            tracing::info!(
+                service = %docker_svc_name,
+                "Prior Swarm rollback still in flight; waiting up to 10s for it to settle"
+            );
+            for _ in 0..10 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                status = self
+                    .docker
+                    .service_update_status(docker_svc_name)
+                    .await
+                    .ok()
+                    .flatten();
+                if !status.as_ref().is_some_and(|(state, _)| state == "rollback_started") {
+                    break;
+                }
+            }
+        }
+        let task_ids: HashSet<String> = self
+            .docker
+            .list_tasks(docker_svc_name)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        (task_ids, status)
     }
 
     /// Poll Docker Swarm until newly scheduled tasks matching `image_ref` reach
@@ -4815,6 +4904,7 @@ impl DeploymentEngine {
         intended_replicas: u64,
         is_update: bool,
         pre_update_task_ids: &HashSet<String>,
+        pre_update_status: Option<&(String, String)>,
     ) -> AppResult<()> {
         const MAX_WAIT_SECS: u64 = 90;
 
@@ -4829,6 +4919,7 @@ impl DeploymentEngine {
 
         let mut saw_updating = false;
         let mut last_tasks: Vec<TaskInfo> = Vec::new();
+        let mut seen_tasks: HashMap<String, TaskInfo> = HashMap::new();
         let mut last_status: Option<(String, String)> = None;
 
         for attempt in 0..MAX_WAIT_SECS {
@@ -4851,6 +4942,7 @@ impl DeploymentEngine {
                     Vec::new()
                 }
             };
+            merge_seen_tasks(&mut seen_tasks, &tasks);
 
             let decision = evaluate_convergence(
                 &tasks,
@@ -4859,6 +4951,7 @@ impl DeploymentEngine {
                 intended_replicas,
                 is_update,
                 update_status.as_ref(),
+                pre_update_status,
                 saw_updating,
             );
 
@@ -4914,6 +5007,21 @@ impl DeploymentEngine {
                     return Ok(());
                 }
                 ConvergenceDecision::Failed { reason, failed_task } => {
+                    let mut resolved_failed_task = failed_task;
+                    if resolved_failed_task.as_ref().is_none_or(is_incomplete_task) {
+                        if let Some(tid) = extract_task_id_from_message(&reason) {
+                            if !pre_update_task_ids.contains(tid) {
+                                if let Some(seen) = seen_tasks.get(tid) {
+                                    if resolved_failed_task.is_none()
+                                        || !is_incomplete_task(seen)
+                                        || is_terminated_task(seen)
+                                    {
+                                        resolved_failed_task = Some(seen.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return Err(
                         self.format_convergence_failure(
                             org_id,
@@ -4922,7 +5030,7 @@ impl DeploymentEngine {
                             deploy_ctx,
                             docker_svc_name,
                             &reason,
-                            failed_task.as_ref(),
+                            resolved_failed_task.as_ref(),
                         )
                         .await,
                     );
@@ -4975,36 +5083,82 @@ impl DeploymentEngine {
         failed_task: Option<&TaskInfo>,
     ) -> AppError {
         let mut details = reason.to_string();
-        let mut container_id_opt: Option<&str> = None;
-        let mut task_id_opt: Option<String> = None;
+        let named_tid = extract_task_id_from_message(reason);
+        let mut task_id_opt: Option<String> = failed_task.map(|t| t.id.clone());
+        let mut status_opt: Option<String> =
+            failed_task.map(|t| t.status.clone()).filter(|s| !s.is_empty());
+        let mut error_opt: Option<String> = failed_task
+            .and_then(|t| t.error.clone())
+            .filter(|s| !s.trim().is_empty());
+        let mut message_opt: Option<String> = None;
+        let mut exit_code_opt: Option<i64> = failed_task.and_then(|t| t.exit_code);
+        let mut node_id_opt: Option<String> = failed_task
+            .and_then(|t| t.node_id.clone())
+            .filter(|s| !s.trim().is_empty());
+        let mut container_id_opt: Option<String> = failed_task
+            .and_then(|t| t.container_id.clone())
+            .filter(|s| !s.is_empty());
 
-        if let Some(task) = failed_task {
-            task_id_opt = Some(task.id.clone());
-            if !task.status.is_empty() {
-                details.push_str(&format!(" | task status: {}", task.status));
-            }
-            if let Some(ref err) = task.error {
-                if !err.trim().is_empty() {
-                    details.push_str(&format!(" | task error: {}", err.trim()));
+        // When Swarm reports rollback/failure before Status.Err or ExitCode settles
+        // (or after --task-history-limit evicts the failed task from list_tasks),
+        // wait briefly and re-inspect the exact failed task.
+        let needs_inspect = failed_task.is_none_or(is_incomplete_task);
+        if needs_inspect {
+            let inspect_tid = named_tid
+                .map(String::from)
+                .or_else(|| failed_task.map(|t| t.id.clone()));
+            if let Some(tid) = inspect_tid {
+                task_id_opt = Some(tid.clone());
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if let Ok(detail) = self.docker.inspect_task(&tid).await {
+                    if !detail.status.is_empty()
+                        && (status_opt.is_none() || detail.status != "unknown")
+                    {
+                        status_opt = Some(detail.status);
+                    }
+                    if let Some(err) = detail.error.filter(|s| !s.trim().is_empty()) {
+                        error_opt = Some(err);
+                    }
+                    if let Some(msg) = detail.message.filter(|s| !s.trim().is_empty()) {
+                        message_opt = Some(msg);
+                    }
+                    if detail.exit_code.is_some() {
+                        exit_code_opt = detail.exit_code;
+                    }
+                    if let Some(nid) = detail.node_id.filter(|s| !s.trim().is_empty()) {
+                        node_id_opt = Some(nid);
+                    }
+                    if let Some(cid) = detail.container_id.filter(|s| !s.is_empty()) {
+                        container_id_opt = Some(cid);
+                    }
                 }
             }
-            if let Some(code) = task.exit_code {
-                details.push_str(&format!(" | exit code: {code}"));
+        }
+
+        if let Some(ref status) = status_opt {
+            details.push_str(&format!(" | task status: {status}"));
+        }
+        if let Some(ref err) = error_opt {
+            details.push_str(&format!(" | task error: {}", err.trim()));
+        }
+        if let Some(ref msg) = message_opt {
+            let trimmed_msg = msg.trim();
+            if error_opt.as_deref().map(str::trim) != Some(trimmed_msg) {
+                details.push_str(&format!(" | task message: {trimmed_msg}"));
             }
-            if let Some(ref cid) = task.container_id {
-                if !cid.is_empty() {
-                    container_id_opt = Some(cid.as_str());
-                }
-            }
-        } else if let Some(tid) = extract_task_id_from_message(reason) {
-            task_id_opt = Some(tid.to_string());
+        }
+        if let Some(code) = exit_code_opt {
+            details.push_str(&format!(" | exit code: {code}"));
+        }
+        if let Some(ref node_id) = node_id_opt {
+            details.push_str(&format!(" | node: {}", node_id.trim()));
         }
 
         // Fetch container startup logs: try local container_logs first, then fall back
         // to Swarm's cluster-wide task_logs endpoint (which works when the task ran on a
         // worker node or when list_tasks didn't return a container ID).
         let mut raw_logs: Vec<String> = Vec::new();
-        if let Some(cid) = container_id_opt {
+        if let Some(ref cid) = container_id_opt {
             if let Ok(lines) = self
                 .docker
                 .container_logs(
@@ -6818,11 +6972,149 @@ fn extract_task_id_from_message(message: &str) -> Option<&str> {
     (!tid.is_empty()).then_some(tid)
 }
 
+fn is_internal_artifact_image(
+    image_col: &str,
+    registry_hostname: &str,
+    ns_slug: &str,
+    repo: &str,
+) -> bool {
+    let trimmed = image_col.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    let without_digest = trimmed.split('@').next().unwrap_or(trimmed);
+    let repo_path = match without_digest.rfind('/') {
+        Some(slash_pos) => match without_digest[slash_pos..].rfind(':') {
+            Some(offset) => &without_digest[..slash_pos + offset],
+            None => without_digest,
+        },
+        None => match without_digest.rfind(':') {
+            Some(colon_pos) => &without_digest[..colon_pos],
+            None => without_digest,
+        },
+    };
+
+    let host = registry_hostname.trim().trim_end_matches('/');
+    let ns = ns_slug.trim_matches('/');
+    let r = repo.trim_matches('/');
+
+    if !host.is_empty() {
+        repo_path == format!("{host}/{ns}/{r}") || repo_path == format!("{host}/{r}")
+    } else {
+        repo_path == format!("{ns}/{r}") || repo_path == r
+    }
+}
+
 fn is_failed_task(task: &TaskInfo) -> bool {
     matches!(task.status.as_str(), "failed" | "rejected")
         || (task.desired_state == "shutdown"
             && (task.exit_code.unwrap_or(0) != 0
                 || task.error.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false)))
+}
+
+fn is_terminated_task(task: &TaskInfo) -> bool {
+    matches!(
+        task.status.as_str(),
+        "failed" | "rejected" | "complete" | "shutdown" | "orphaned" | "remove"
+    ) || is_failed_task(task)
+}
+
+fn is_incomplete_task(task: &TaskInfo) -> bool {
+    matches!(
+        task.status.as_str(),
+        "new" | "pending" | "assigned" | "accepted" | "preparing" | "ready" | "starting"
+    ) && task.error.as_deref().is_none_or(|s| s.trim().is_empty())
+        && task.exit_code.is_none()
+}
+
+fn merge_seen_tasks(seen: &mut HashMap<String, TaskInfo>, tasks: &[TaskInfo]) {
+    for task in tasks {
+        match seen.get_mut(&task.id) {
+            None => {
+                seen.insert(task.id.clone(), task.clone());
+            }
+            Some(existing) => {
+                let existing_terminated = is_terminated_task(existing);
+                let incoming_terminated = is_terminated_task(task);
+                if existing_terminated && !incoming_terminated {
+                    // Never regress a terminated task back to a non-terminal state,
+                    // but still fill in any missing diagnostic metadata.
+                    if existing.error.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        if let Some(ref err) = task.error {
+                            if !err.trim().is_empty() {
+                                existing.error = Some(err.clone());
+                            }
+                        }
+                    }
+                    if existing.exit_code.is_none() && task.exit_code.is_some() {
+                        existing.exit_code = task.exit_code;
+                    }
+                    if existing.container_id.as_deref().is_none_or(str::is_empty) {
+                        if let Some(ref cid) = task.container_id {
+                            if !cid.is_empty() {
+                                existing.container_id = Some(cid.clone());
+                            }
+                        }
+                    }
+                    if existing.node_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        if let Some(ref nid) = task.node_id {
+                            if !nid.trim().is_empty() {
+                                existing.node_id = Some(nid.clone());
+                            }
+                        }
+                    }
+                } else {
+                    let mut merged = task.clone();
+                    if merged.error.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        if let Some(ref err) = existing.error {
+                            if !err.trim().is_empty() {
+                                merged.error = Some(err.clone());
+                            }
+                        }
+                    }
+                    if merged.exit_code.is_none() && existing.exit_code.is_some() {
+                        merged.exit_code = existing.exit_code;
+                    }
+                    if merged.container_id.as_deref().is_none_or(str::is_empty) {
+                        if let Some(ref cid) = existing.container_id {
+                            if !cid.is_empty() {
+                                merged.container_id = Some(cid.clone());
+                            }
+                        }
+                    }
+                    if merged.node_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                        if let Some(ref nid) = existing.node_id {
+                            if !nid.trim().is_empty() {
+                                merged.node_id = Some(nid.clone());
+                            }
+                        }
+                    }
+                    *existing = merged;
+                }
+            }
+        }
+    }
+}
+
+fn is_retryable_swarm_rejection(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    if !lower.contains("task status: rejected") {
+        return false;
+    }
+    if let Some(idx) = lower.find("exit code:") {
+        let after = lower[idx + "exit code:".len()..].trim_start();
+        let num_str: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-')
+            .collect();
+        if let Ok(code) = num_str.parse::<i64>() {
+            if code != 0 {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn latest_failed_new_task<'a>(
@@ -6840,6 +7132,7 @@ fn latest_failed_new_task<'a>(
         .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.created_at.cmp(&b.created_at)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_convergence(
     tasks: &[TaskInfo],
     pre_update_task_ids: &HashSet<String>,
@@ -6847,6 +7140,7 @@ fn evaluate_convergence(
     intended_replicas: u64,
     is_update: bool,
     update_status: Option<&(String, String)>,
+    pre_update_status: Option<&(String, String)>,
     saw_updating: bool,
 ) -> ConvergenceDecision {
     let new_tasks: Vec<&TaskInfo> = tasks
@@ -6878,26 +7172,43 @@ fn evaluate_convergence(
         if let Some((state, message)) = update_status {
             match state.as_str() {
                 "rollback_started" | "rollback_completed" | "rollback_paused" | "paused" => {
-                    // Only fail if Swarm has actually begun processing THIS update
-                    // (avoid tripping on a stale rollback/paused status from a prior deploy).
-                    if saw_updating || !new_tasks.is_empty() {
-                        // Prefer the exact task named in Swarm's rollback message,
-                        // then latest_failure, then newest new task (catches exit-0 early termination).
-                        let named_task = extract_task_id_from_message(message)
-                            .and_then(|tid| tasks.iter().find(|t| t.id == tid).cloned());
-                        let fallback_new = new_tasks
-                            .iter()
-                            .copied()
-                            .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.created_at.cmp(&b.created_at)))
-                            .cloned();
-                        return ConvergenceDecision::Failed {
-                            reason: format!(
-                                "Docker Swarm rolled back or paused update (state={state}): {message}"
-                            ),
-                            failed_task: named_task.or(latest_failure).or(fallback_new),
-                        };
+                    let msg_task_id = extract_task_id_from_message(message);
+                    let pre_msg_task_id = pre_update_status
+                        .and_then(|(_, pre_msg)| extract_task_id_from_message(pre_msg));
+
+                    // Ignore stale rollback/paused status left over from a prior deploy.
+                    let is_stale = msg_task_id.is_some_and(|tid| pre_update_task_ids.contains(tid))
+                        || (!saw_updating && pre_update_status == update_status)
+                        || (!saw_updating
+                            && msg_task_id.is_some()
+                            && msg_task_id == pre_msg_task_id)
+                        || (!saw_updating && new_tasks.is_empty());
+
+                    if is_stale {
+                        return ConvergenceDecision::Pending;
                     }
-                    return ConvergenceDecision::Pending;
+
+                    // Prefer the exact new task named in Swarm's rollback message,
+                    // then latest_failure, then newest terminated new task.
+                    // Never attach a healthy/ready/starting task as `failed_task`.
+                    let named_task = msg_task_id.and_then(|tid| {
+                        tasks
+                            .iter()
+                            .find(|t| t.id == tid && !pre_update_task_ids.contains(&t.id))
+                            .cloned()
+                    });
+                    let terminated_new = new_tasks
+                        .iter()
+                        .copied()
+                        .filter(|t| is_terminated_task(t))
+                        .max_by(|a, b| a.updated_at.cmp(&b.updated_at).then_with(|| a.created_at.cmp(&b.created_at)))
+                        .cloned();
+                    return ConvergenceDecision::Failed {
+                        reason: format!(
+                            "Docker Swarm rolled back or paused update (state={state}): {message}"
+                        ),
+                        failed_task: named_task.or(latest_failure).or(terminated_new),
+                    };
                 }
                 "updating" => {
                     // Still rolling out or within Swarm's 5s monitor window.
@@ -7419,7 +7730,7 @@ services:
 
         // Must stay Pending — old task is still running, no new task with new digest yet.
         assert_eq!(
-            evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&stale_completed), false),
+            evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&stale_completed), None, false),
             ConvergenceDecision::Pending
         );
     }
@@ -7437,14 +7748,14 @@ services:
         // While Swarm is still in monitor window (`updating`), remain Pending.
         let updating = ("updating".to_string(), "update in progress".to_string());
         assert_eq!(
-            evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&updating), true),
+            evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&updating), None, true),
             ConvergenceDecision::Pending
         );
 
         // Once Swarm reports `completed` AND the new task on the new digest is running -> Converged.
         let completed = ("completed".to_string(), "update completed".to_string());
         assert_eq!(
-            evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&completed), true),
+            evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&completed), None, true),
             ConvergenceDecision::Converged
         );
     }
@@ -7470,7 +7781,7 @@ services:
             "rolled back to previous version".to_string(),
         );
 
-        match evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&rolled_back), true) {
+        match evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&rolled_back), None, true) {
             ConvergenceDecision::Failed { reason, failed_task } => {
                 assert!(reason.contains("rollback_completed"));
                 let ft = failed_task.expect("should attach failed new task");
@@ -7479,6 +7790,108 @@ services:
             }
             other => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn evaluate_convergence_ignores_stale_rollback_status_when_new_task_is_ready() {
+        let new_img = "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c";
+        let pre = HashSet::from(["old-failed-task".to_string()]);
+        let tasks = vec![sample_task("new-ready-task", new_img, "running", "ready", None, None)];
+        let stale_rollback = (
+            "rollback_started".to_string(),
+            "update rolled back due to failure or early termination of task old-failed-task".to_string(),
+        );
+
+        assert_eq!(
+            evaluate_convergence(
+                &tasks,
+                &pre,
+                new_img,
+                1,
+                true,
+                Some(&stale_rollback),
+                Some(&stale_rollback),
+                false
+            ),
+            ConvergenceDecision::Pending
+        );
+    }
+
+    #[test]
+    fn evaluate_convergence_ignores_stale_rollback_progressing_for_same_old_task() {
+        let new_img = "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c";
+        let pre = HashSet::from(["other-task".to_string()]);
+        let tasks = vec![sample_task("new-ready-task", new_img, "running", "ready", None, None)];
+        let pre_status = (
+            "rollback_started".to_string(),
+            "update rolled back due to failure or early termination of task evicted-old-tid".to_string(),
+        );
+        let cur_status = (
+            "rollback_completed".to_string(),
+            "update rolled back due to failure or early termination of task evicted-old-tid".to_string(),
+        );
+
+        assert_eq!(
+            evaluate_convergence(
+                &tasks,
+                &pre,
+                new_img,
+                1,
+                true,
+                Some(&cur_status),
+                Some(&pre_status),
+                false
+            ),
+            ConvergenceDecision::Pending
+        );
+    }
+
+    #[test]
+    fn evaluate_convergence_does_not_attach_ready_task_as_failed_task() {
+        let new_img = "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c";
+        let pre = HashSet::from(["task-old".to_string()]);
+        let tasks = vec![sample_task("new-ready-task", new_img, "running", "ready", None, None)];
+        let rollback = (
+            "rollback_started".to_string(),
+            "update rolled back due to failure or early termination of task missing-new-tid".to_string(),
+        );
+
+        match evaluate_convergence(&tasks, &pre, new_img, 1, true, Some(&rollback), None, true) {
+            ConvergenceDecision::Failed { reason, failed_task } => {
+                assert!(reason.contains("missing-new-tid"));
+                assert!(failed_task.is_none(), "must not misattribute a ready task as failed");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn is_internal_artifact_image_distinguishes_internal_vs_external_registries() {
+        assert!(is_internal_artifact_image("", "registry.nomi.build", "nomi/app", "backend"));
+        assert!(is_internal_artifact_image(
+            "registry.nomi.build/nomi/app/backend:v1.2.3",
+            "registry.nomi.build",
+            "nomi/app",
+            "backend"
+        ));
+        assert!(is_internal_artifact_image(
+            "registry.nomi.build/nomi/app/backend@sha256:abcdef",
+            "registry.nomi.build",
+            "nomi/app",
+            "backend"
+        ));
+        assert!(!is_internal_artifact_image(
+            "ghcr.io/user/backend:v2",
+            "registry.nomi.build",
+            "nomi/app",
+            "backend"
+        ));
+        assert!(!is_internal_artifact_image(
+            "registry.other.com/nomi/app/backend:v2",
+            "registry.nomi.build",
+            "nomi/app",
+            "backend"
+        ));
     }
 
     #[test]
@@ -7494,7 +7907,7 @@ services:
             None,
         )];
 
-        match evaluate_convergence(&tasks, &pre, new_img, 1, false, None, false) {
+        match evaluate_convergence(&tasks, &pre, new_img, 1, false, None, None, false) {
             ConvergenceDecision::Failed { failed_task, .. } => {
                 assert_eq!(failed_task.unwrap().id, "task-1");
             }
@@ -7523,6 +7936,53 @@ services:
             ),
             "registry.nomi.build/nomi/nomi-dock-production/builder:33fcc5f"
         );
+    }
+
+    #[test]
+    fn merge_seen_tasks_retains_evicted_failed_task_and_never_regresses_status() {
+        let img = "registry.nomi.build/nomi/backend@sha256:3d5f1ed2955c";
+        let mut seen: HashMap<String, TaskInfo> = HashMap::new();
+
+        // Tick 1: task fails with error, exit code, and container_id.
+        let failed = TaskInfo {
+            container_id: Some("cid-fail".to_string()),
+            node_id: Some("node-1".to_string()),
+            ..sample_task("task-fail", img, "shutdown", "failed", Some("non-zero exit (1)"), Some(1))
+        };
+        merge_seen_tasks(&mut seen, &[failed]);
+
+        // Tick 2: failed task is evicted from list_tasks; only a replacement ready task appears.
+        let replacement = sample_task("task-next", img, "running", "ready", None, None);
+        merge_seen_tasks(&mut seen, &[replacement]);
+        assert!(seen.contains_key("task-fail"));
+        assert_eq!(seen["task-fail"].status, "failed");
+        assert_eq!(seen["task-fail"].error.as_deref(), Some("non-zero exit (1)"));
+        assert_eq!(seen["task-fail"].exit_code, Some(1));
+        assert_eq!(seen["task-fail"].container_id.as_deref(), Some("cid-fail"));
+
+        // Tick 3: stale non-terminal snapshot for task-fail must not regress status/metadata.
+        let stale_ready = sample_task("task-fail", img, "running", "ready", None, None);
+        merge_seen_tasks(&mut seen, &[stale_ready]);
+        assert_eq!(seen["task-fail"].status, "failed");
+        assert_eq!(seen["task-fail"].error.as_deref(), Some("non-zero exit (1)"));
+        assert_eq!(seen["task-fail"].exit_code, Some(1));
+        assert_eq!(seen["task-fail"].container_id.as_deref(), Some("cid-fail"));
+    }
+
+    #[test]
+    fn is_retryable_swarm_rejection_matches_rejected_without_nonzero_exit() {
+        assert!(is_retryable_swarm_rejection(
+            "Docker Swarm rolled back or paused update (state=rollback_started): update rolled back | task status: rejected | node: node-1"
+        ));
+        assert!(is_retryable_swarm_rejection(
+            "Docker Swarm rolled back or paused update | task status: rejected | exit code: 0"
+        ));
+        assert!(!is_retryable_swarm_rejection(
+            "Docker Swarm rolled back or paused update | task status: rejected | exit code: 137"
+        ));
+        assert!(!is_retryable_swarm_rejection(
+            "Docker Swarm rolled back or paused update | task status: failed | exit code: 1"
+        ));
     }
 }
 

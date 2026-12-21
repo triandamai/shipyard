@@ -133,6 +133,8 @@ pub struct TaskDetail {
     pub container_id: Option<String>,
     pub status: String,
     pub message: Option<String>,
+    pub error: Option<String>,
+    pub exit_code: Option<i64>,
     pub image: String,
     pub slot: Option<i64>,
 }

@@ -246,7 +246,8 @@
 
 	// ── Webhook / Git deploy config ───────────────────────────────────
 	let webhookToken      = $state('');
-	let webhookProvider   = $state<'github' | 'gitlab' | 'gitea'>('github');
+	let webhookProvider   = $state<'deploy' | 'github' | 'gitlab' | 'gitea'>('github');
+	let webhookProviderInitialized = $state(false);
 	let isLoadingWebhook  = $state(false);
 	let webhookCopied     = $state(false);
 	let isRotatingWebhook = $state(false);
@@ -322,10 +323,12 @@
 		}
 	}
 
-	const webhookProviderTabs = (['github', 'gitlab', 'gitea'] as const).map((p) => ({
-		id: p,
-		label: p.charAt(0).toUpperCase() + p.slice(1)
-	}));
+	const webhookProviderTabs = [
+		{ id: 'deploy', label: 'CI / Deploy' },
+		{ id: 'github', label: 'GitHub' },
+		{ id: 'gitlab', label: 'GitLab' },
+		{ id: 'gitea',  label: 'Gitea' },
+	];
 
 	let webhookItems = $derived<KeyValueItem[]>([
 		{
@@ -366,7 +369,14 @@
 		serviceError = null;
 		const res = await api.get<Service>(`/projects/${projectId}/services/${serviceId}`);
 		if (res.error) serviceError = res.error.message;
-		else if (res.data) { service = res.data; serviceStore.setActiveService(res.data); }
+		else if (res.data) {
+			service = res.data;
+			serviceStore.setActiveService(res.data);
+			if (!webhookProviderInitialized) {
+				webhookProvider = res.data.type === 'git' ? 'github' : 'deploy';
+				webhookProviderInitialized = true;
+			}
+		}
 		isLoadingService = false;
 	}
 
@@ -658,6 +668,12 @@
 			// Unsubscribe on terminal states only.
 			if (newStatus === 'success' || newStatus === 'failed' || newStatus === 'cancelled') {
 				eventBus.off(depStatusTopic, onDepStatus);
+				void loadService().then(() => {
+					if (activeTab === 'settings') {
+						initSettingsFromService();
+						void loadArtifactSource();
+					}
+				});
 				void loadDeployments();
 				void loadContainers();
 			}
@@ -1018,6 +1034,7 @@
 		if (tab === 'volumes' && volumes.length === 0) await loadVolumes();
 		if (tab === 'domains' && domains.length === 0) await loadDomains();
 		if (tab === 'settings') {
+			await loadService();
 			initSettingsFromService();
 			editRegistryUrl = '';
 			editRegistryUser = '';
@@ -1675,7 +1692,9 @@
 									</Button>
 								{/if}
 							</div>
-							{#if service.git_provider_id && (webhookProvider === 'github' || webhookProvider === 'gitlab')}
+							{#if webhookProvider === 'deploy'}
+								<InlineAlert tone="info">Trigger from GitHub Actions or CI with <code>?tag=&lt;version&gt;</code> or JSON <code>{`{"tag": "<version>"}`}</code> to update the image tag automatically before deploying.</InlineAlert>
+							{:else if service.git_provider_id && (webhookProvider === 'github' || webhookProvider === 'gitlab')}
 								<InlineAlert tone="info">Webhook is auto-registered on {webhookProvider === 'github' ? 'GitHub' : 'GitLab'} when auto deploy is enabled.</InlineAlert>
 							{/if}
 						{/if}
