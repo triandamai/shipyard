@@ -49,6 +49,55 @@ pub struct DeploymentResponse {
 pub struct TriggerRequest {
     #[serde(default)]
     pub source_ref: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+}
+
+fn normalize_tag(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.strip_prefix("refs/tags/").unwrap_or(trimmed).trim();
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
+fn update_image_tag_local(
+    current_image: &str,
+    new_image: Option<&str>,
+    new_tag: Option<&str>,
+) -> Option<String> {
+    if let Some(img) = new_image.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(img.to_string());
+    }
+    let tag = new_tag.map(str::trim).filter(|s| !s.is_empty())?;
+    let trimmed = current_image.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_digest = trimmed.split('@').next().unwrap_or(trimmed);
+    let base = match without_digest.rfind('/') {
+        Some(slash_pos) => match without_digest[slash_pos..].rfind(':') {
+            Some(offset) => &without_digest[..slash_pos + offset],
+            None => without_digest,
+        },
+        None => match without_digest.rfind(':') {
+            Some(colon_pos) => &without_digest[..colon_pos],
+            None => without_digest,
+        },
+    };
+    Some(format!("{base}:{tag}"))
+}
+
+fn extract_tag_local(image_ref: &str) -> Option<&str> {
+    let without_digest = image_ref.split('@').next().unwrap_or(image_ref);
+    let last_slash = without_digest.rfind('/').unwrap_or(0);
+    without_digest[last_slash..]
+        .rfind(':')
+        .map(|offset| &without_digest[last_slash + offset + 1..])
+        .filter(|t| !t.is_empty())
 }
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
@@ -79,6 +128,89 @@ async fn trigger_deploy(
     }
 
     let triggered_by = format!("api-key:{}", caller.key_name);
+    let req_tag = normalize_tag(body.tag.as_deref());
+    let req_image = body
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if req_tag.is_some() || req_image.is_some() {
+        let mut base_image: String = sqlx::query_scalar(
+            "SELECT COALESCE(image, '') FROM services WHERE id = $1",
+        )
+        .bind(service_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| OpenApiError::Database(e.to_string()))?
+        .unwrap_or_default();
+
+        if base_image.trim().is_empty() {
+            if let Ok(Some((ns_slug, repo, tag))) = sqlx::query_as::<_, (String, String, String)>(
+                "SELECT rn.slug, sas.repo, sas.tag
+                 FROM service_artifact_sources sas
+                 JOIN registry_namespaces rn ON rn.id = sas.namespace_id
+                 WHERE sas.service_id = $1",
+            )
+            .bind(service_id)
+            .fetch_optional(&state.db)
+            .await
+            {
+                let host = state.config.registry.hostname.trim().trim_end_matches('/');
+                base_image = if host.is_empty() {
+                    format!("{ns_slug}/{repo}:{tag}")
+                } else {
+                    format!("{host}/{ns_slug}/{repo}:{tag}")
+                };
+            }
+        }
+
+        if let Some(new_img) = update_image_tag_local(&base_image, req_image, req_tag.as_deref()) {
+            sqlx::query("UPDATE services SET image = $1, updated_at = NOW() WHERE id = $2")
+                .bind(&new_img)
+                .bind(service_id)
+                .execute(&state.db)
+                .await
+                .map_err(|e| OpenApiError::Database(e.to_string()))?;
+
+            let _ = sqlx::query(
+                "UPDATE service_envs SET value_encrypted = $1 WHERE service_id = $2 AND key = '__IMAGE__'",
+            )
+            .bind(&new_img)
+            .bind(service_id)
+            .execute(&state.db)
+            .await;
+
+            if let Some(tag) = req_tag.as_deref().or_else(|| extract_tag_local(&new_img)) {
+                let _ = sqlx::query(
+                    "UPDATE service_artifact_sources SET tag = $1, updated_at = NOW() WHERE service_id = $2",
+                )
+                .bind(tag)
+                .bind(service_id)
+                .execute(&state.db)
+                .await;
+            }
+        } else if let Some(ref tag) = req_tag {
+            let _ = sqlx::query(
+                "UPDATE service_artifact_sources SET tag = $1, updated_at = NOW() WHERE service_id = $2",
+            )
+            .bind(tag)
+            .bind(service_id)
+            .execute(&state.db)
+            .await;
+        }
+    }
+
+    let source_ref = if (body.source_ref.trim().is_empty() || body.source_ref == "manual")
+        && (req_tag.is_some() || req_image.is_some())
+    {
+        req_tag
+            .clone()
+            .or_else(|| req_image.map(str::to_string))
+            .unwrap_or_else(|| body.source_ref.clone())
+    } else {
+        body.source_ref.clone()
+    };
 
     // Parallelism gate — mirror the logic in the internal API
     let max_parallel = sqlx::query_as::<_, (String,)>(
@@ -108,7 +240,7 @@ async fn trigger_deploy(
             .bind(deployment_id)
             .bind(service_id)
             .bind(&triggered_by)
-            .bind(&body.source_ref)
+            .bind(&source_ref)
             .execute(&state.db)
             .await
             .map_err(|e| OpenApiError::Database(e.to_string()))?;
@@ -131,7 +263,7 @@ async fn trigger_deploy(
     .bind(deployment_id)
     .bind(service_id)
     .bind(&triggered_by)
-    .bind(&body.source_ref)
+    .bind(&source_ref)
     .execute(&state.db)
     .await
     .map_err(|e| OpenApiError::Database(e.to_string()))?;
@@ -148,7 +280,6 @@ async fn trigger_deploy(
         state.config.static_server.retention_versions,
     );
 
-    let source_ref = body.source_ref.clone();
     tokio::spawn(async move {
         if let Err(e) = engine.deploy(deployment_id, service_id, &triggered_by, &source_ref).await {
             tracing::error!(deployment_id = %deployment_id, "Open API deployment error: {e}");

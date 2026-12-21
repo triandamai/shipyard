@@ -24,6 +24,10 @@ use crate::AppState;
 pub struct TriggerDeployRequest {
     #[serde(default = "default_source_ref")]
     pub source_ref: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
 }
 
 fn default_source_ref() -> String {
@@ -111,7 +115,33 @@ async fn trigger_deploy(
     check_billing_allows_deploy(&state.db, service_id).await?;
 
     let triggered_by = auth_user.email.clone();
-    let source_ref = body.source_ref.clone();
+    let req_tag = crate::webhooks::normalize_webhook_tag(body.tag.as_deref());
+    let req_image = body
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if req_tag.is_some() || req_image.is_some() {
+        let _ = crate::webhooks::apply_webhook_image_override(
+            &state,
+            service_id,
+            req_image,
+            req_tag.as_deref(),
+        )
+        .await?;
+    }
+
+    let source_ref = if (body.source_ref.trim().is_empty() || body.source_ref == "manual")
+        && (req_tag.is_some() || req_image.is_some())
+    {
+        req_tag
+            .clone()
+            .or_else(|| req_image.map(str::to_string))
+            .unwrap_or_else(|| body.source_ref.clone())
+    } else {
+        body.source_ref.clone()
+    };
     let source_ref_log = source_ref.clone();
 
     // ── Parallelism gate ─────────────────────────────────────────────────────

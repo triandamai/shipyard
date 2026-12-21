@@ -527,12 +527,13 @@ impl BollardDockerEngine {
         // shutdown task per update (task history), which we keep at 1 via
         // the install-time `docker swarm update --task-history-limit 1`.
         //
-        // Exception: a service with writable persistent storage must stop the
-        // old task first. Two containers sharing one data directory (e.g. two
-        // Postgres servers on the same PGDATA) can corrupt it.
+        // Exception: a service with writable persistent storage or published
+        // host-mode ports must stop the old task first. Two containers sharing
+        // one data directory can corrupt it, and two tasks publishing the same
+        // host port cannot run simultaneously on the same node.
         let update_config = Some(ServiceSpecUpdateConfig {
             parallelism: Some(1),
-            order: Some(Self::update_order_for(&spec.mounts)),
+            order: Some(Self::update_order_for(&spec.mounts, &spec.ports)),
             failure_action: Some(ServiceSpecUpdateConfigFailureActionEnum::ROLLBACK),
             monitor: Some(5_000_000_000), // 5 s in nanoseconds
             ..Default::default()
@@ -564,13 +565,17 @@ impl BollardDockerEngine {
         }
     }
 
-    /// Stop-first when the service has a writable volume or bind mount,
-    /// start-first otherwise.
-    fn update_order_for(mounts: &[MountSpec]) -> ServiceSpecUpdateConfigOrderEnum {
+    /// Stop-first when the service has a writable volume/bind mount or publishes
+    /// host-mode ports, start-first otherwise.
+    fn update_order_for(
+        mounts: &[MountSpec],
+        ports: &[PortSpec],
+    ) -> ServiceSpecUpdateConfigOrderEnum {
         let has_writable_storage = mounts
             .iter()
             .any(|m| !m.readonly && matches!(m.mount_type, MountType::Volume | MountType::Bind));
-        if has_writable_storage {
+        let has_published_port = ports.iter().any(|p| p.published.is_some());
+        if has_writable_storage || has_published_port {
             ServiceSpecUpdateConfigOrderEnum::STOP_FIRST
         } else {
             ServiceSpecUpdateConfigOrderEnum::START_FIRST
@@ -1740,7 +1745,11 @@ impl DockerEngine for BollardDockerEngine {
     }
 
     async fn resolve_image_digest(&self, image: &str, tag: &str) -> AppResult<String> {
-        let image_ref = format!("{image}:{tag}");
+        let image_ref = if tag.is_empty() {
+            image.to_string()
+        } else {
+            format!("{image}:{tag}")
+        };
         match self.client.inspect_image(&image_ref).await {
             Ok(info) => {
                 // repo_digests entries look like "repo/name@sha256:..."
@@ -3051,6 +3060,8 @@ fn task_value_to_detail(v: &serde_json::Value) -> TaskDetail {
         .unwrap_or("unknown")
         .to_string();
     let message = v["Status"]["Message"].as_str().map(String::from);
+    let error = v["Status"]["Err"].as_str().map(String::from);
+    let exit_code = v["Status"]["ContainerStatus"]["ExitCode"].as_i64();
     let image = v["Spec"]["ContainerSpec"]["Image"]
         .as_str()
         .unwrap_or("")
@@ -3064,6 +3075,8 @@ fn task_value_to_detail(v: &serde_json::Value) -> TaskDetail {
         container_id,
         status,
         message,
+        error,
+        exit_code,
         image,
         slot,
     }
@@ -3351,6 +3364,47 @@ mod exec_oneshot_tests {
     }
 
     #[test]
+    fn update_order_for_uses_stop_first_for_writable_mounts_or_published_ports() {
+        let no_ports: Vec<PortSpec> = vec![];
+        let no_mounts: Vec<MountSpec> = vec![];
+        assert_eq!(
+            BollardDockerEngine::update_order_for(&no_mounts, &no_ports),
+            ServiceSpecUpdateConfigOrderEnum::START_FIRST
+        );
+
+        let exposed_only = vec![PortSpec {
+            target: 8080,
+            published: None,
+            protocol: "tcp".to_string(),
+        }];
+        assert_eq!(
+            BollardDockerEngine::update_order_for(&no_mounts, &exposed_only),
+            ServiceSpecUpdateConfigOrderEnum::START_FIRST
+        );
+
+        let host_published = vec![PortSpec {
+            target: 8080,
+            published: Some(8080),
+            protocol: "tcp".to_string(),
+        }];
+        assert_eq!(
+            BollardDockerEngine::update_order_for(&no_mounts, &host_published),
+            ServiceSpecUpdateConfigOrderEnum::STOP_FIRST
+        );
+
+        let writable_vol = vec![MountSpec {
+            source: "data".to_string(),
+            target: "/data".to_string(),
+            mount_type: MountType::Volume,
+            readonly: false,
+        }];
+        assert_eq!(
+            BollardDockerEngine::update_order_for(&writable_vol, &no_ports),
+            ServiceSpecUpdateConfigOrderEnum::STOP_FIRST
+        );
+    }
+
+    #[test]
     fn demux_docker_log_frames_parses_multiplexed_stdout_and_stderr() {
         let mut raw = Vec::new();
         let line1 = b"starting server\n";
@@ -3374,6 +3428,42 @@ mod exec_oneshot_tests {
             demux_docker_log_frames(b"plain line 1\nplain line 2\n"),
             vec!["plain line 1".to_string(), "plain line 2".to_string()]
         );
+    }
+
+    #[test]
+    fn task_value_to_detail_extracts_err_and_exit_code() {
+        let payload = serde_json::json!({
+            "ID": "task-abc123",
+            "ServiceID": "svc-xyz",
+            "NodeID": "node-worker-1",
+            "Slot": 1,
+            "Spec": {
+                "ContainerSpec": {
+                    "Image": "registry.nomi.build/nomi/backend:latest"
+                }
+            },
+            "Status": {
+                "State": "failed",
+                "Message": "started",
+                "Err": "task: non-zero exit (137)",
+                "ContainerStatus": {
+                    "ContainerID": "container-deadbeef",
+                    "ExitCode": 137
+                }
+            }
+        });
+
+        let detail = task_value_to_detail(&payload);
+        assert_eq!(detail.id, "task-abc123");
+        assert_eq!(detail.service_id, "svc-xyz");
+        assert_eq!(detail.node_id.as_deref(), Some("node-worker-1"));
+        assert_eq!(detail.container_id.as_deref(), Some("container-deadbeef"));
+        assert_eq!(detail.status, "failed");
+        assert_eq!(detail.message.as_deref(), Some("started"));
+        assert_eq!(detail.error.as_deref(), Some("task: non-zero exit (137)"));
+        assert_eq!(detail.exit_code, Some(137));
+        assert_eq!(detail.image, "registry.nomi.build/nomi/backend:latest");
+        assert_eq!(detail.slot, Some(1));
     }
 }
 

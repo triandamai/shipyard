@@ -589,7 +589,7 @@ async fn async_main() {
                     _ => 0,
                 };
 
-                if max_parallel > 0 {
+                let slots: usize = if max_parallel > 0 {
                     let running: i64 = match sqlx::query_as::<_, (i64,)>(
                         "SELECT COUNT(*) FROM deployments WHERE status = 'running'::deployment_status",
                     )
@@ -599,66 +599,65 @@ async fn async_main() {
                         Ok((n,)) => n,
                         Err(e) => { tracing::warn!("scheduler: running count query failed: {e}"); 0 }
                     };
+                    (max_parallel - running).max(0) as usize
+                } else {
+                    // Always drain webhook / registry-push queued rows even when
+                    // max_parallel_deployments is disabled (<= 0).
+                    10
+                };
 
-                    let slots = (max_parallel - running).max(0) as usize;
-                    if slots > 0 {
-                        let queued = match sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid, String, String)>(
-                            "SELECT id, service_id, triggered_by, source_ref
-                             FROM deployments
-                             WHERE status = 'queued'::deployment_status
-                             ORDER BY created_at ASC
-                             LIMIT $1",
+                if slots > 0 {
+                    let queued = match sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid, String, String)>(
+                        "SELECT id, service_id, triggered_by, source_ref
+                         FROM deployments
+                         WHERE status = 'queued'::deployment_status
+                         ORDER BY created_at ASC
+                         LIMIT $1",
+                    )
+                    .bind(slots as i64)
+                    .fetch_all(&sched_db)
+                    .await
+                    {
+                        Ok(rows) => rows,
+                        Err(e) => { tracing::warn!("scheduler: queued fetch failed: {e}"); vec![] }
+                    };
+
+                    for (dep_id, svc_id, triggered_by, source_ref) in queued {
+                        if let Err(e) = sqlx::query(
+                            "UPDATE deployments SET status = 'running'::deployment_status WHERE id = $1"
                         )
-                        .bind(slots as i64)
-                        .fetch_all(&sched_db)
+                        .bind(dep_id)
+                        .execute(&sched_db)
                         .await
                         {
-                            Ok(rows) => rows,
-                            Err(e) => { tracing::warn!("scheduler: queued fetch failed: {e}"); vec![] }
-                        };
-
-                        for (dep_id, svc_id, triggered_by, source_ref) in queued {
-                            if let Err(e) = sqlx::query(
-                                "UPDATE deployments SET status = 'running'::deployment_status WHERE id = $1"
-                            )
-                            .bind(dep_id)
-                            .execute(&sched_db)
-                            .await
-                            {
-                                tracing::error!("scheduler: failed to mark deployment {dep_id} as running: {e}");
-                                continue;
-                            }
-
-                            let engine = shipyard_engine::DeploymentEngine::new(
-                                Arc::clone(&sched_docker),
-                                sched_db.clone(),
-                                Arc::clone(&sched_mqtt),
-                                sched_config.docker.label_prefix.clone(),
-                                sched_config.traefik.network.clone(),
-                                sched_config.auth.secret_key.clone(),
-                                sched_config.docker.port_proxy,
-                                sched_config.data_dir.clone(),
-                                sched_config.static_server.retention_versions,
-                            ).with_registry(shipyard_registry::push::ArtifactPusher::new(
-                                sched_db.clone(),
-                                Arc::clone(&sched_storage),
-                            ))
-                            .with_registry_hostname(sched_config.registry.hostname.clone());
-                            tokio::spawn(async move {
-                                if let Err(e) = engine.deploy_queued(dep_id, svc_id, &triggered_by, &source_ref).await {
-                                    tracing::error!(deployment_id = %dep_id, "scheduled deployment failed: {e}");
-                                }
-                            });
+                            tracing::error!("scheduler: failed to mark deployment {dep_id} as running: {e}");
+                            continue;
                         }
+
+                        let engine = shipyard_engine::DeploymentEngine::new(
+                            Arc::clone(&sched_docker),
+                            sched_db.clone(),
+                            Arc::clone(&sched_mqtt),
+                            sched_config.docker.label_prefix.clone(),
+                            sched_config.traefik.network.clone(),
+                            sched_config.auth.secret_key.clone(),
+                            sched_config.docker.port_proxy,
+                            sched_config.data_dir.clone(),
+                            sched_config.static_server.retention_versions,
+                        ).with_registry(shipyard_registry::push::ArtifactPusher::new(
+                            sched_db.clone(),
+                            Arc::clone(&sched_storage),
+                        ))
+                        .with_registry_hostname(sched_config.registry.hostname.clone());
+                        tokio::spawn(async move {
+                            if let Err(e) = engine.deploy_queued(dep_id, svc_id, &triggered_by, &source_ref).await {
+                                tracing::error!(deployment_id = %dep_id, "scheduled deployment failed: {e}");
+                            }
+                        });
                     }
                 }
 
-                // When the feature is disabled back off to 60 s; 5 s when active.
-                tokio::time::sleep(if max_parallel <= 0 {
-                    Duration::from_secs(60)
-                } else {
-                    Duration::from_secs(5)
-                }).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
     }

@@ -74,6 +74,7 @@ fn matches_pattern(pattern: &str, text: &str) -> bool {
 /// POST /webhooks/github/:service_id/:token
 async fn github_webhook(
     Path((service_id, token)): Path<(Uuid, String)>,
+    Query(query): Query<DeployWebhookParams>,
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Bytes,
@@ -141,12 +142,6 @@ async fn github_webhook(
         None => return Err(ApiAppError(AppError::NotFound(format!("Service '{}' not found", service_id)))),
     };
 
-    if !auto_deploy {
-        return Ok(Json(ApiResponse::ok(serde_json::json!({
-            "message": "auto-deploy disabled for this service",
-        }))));
-    }
-
     let (strategy, git_deploy_branch, git_deploy_tag_pattern) = if service_type == "static" {
         let static_row = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
             "SELECT git_deploy_strategy, git_deploy_branch, git_deploy_tag_pattern
@@ -166,9 +161,46 @@ async fn github_webhook(
     };
 
     let target_branch = git_deploy_branch.as_deref().unwrap_or(&services_git_branch);
+    let is_image_service = !matches!(service_type.as_str(), "git" | "static");
 
     if event_type_opt.is_none() {
-        // Manual trigger (copied URL, curl, etc.)
+        // Manual trigger (copied URL, curl, GitHub Actions, etc.)
+        if is_image_service {
+            let deploy_payload: DeployWebhookPayload = serde_json::from_value(payload.clone())
+                .unwrap_or_else(|_| parse_deploy_webhook_body(&body));
+            let req_tag = normalize_webhook_tag(
+                deploy_payload
+                    .tag
+                    .as_deref()
+                    .or(deploy_payload.version.as_deref())
+                    .or(deploy_payload.image_tag.as_deref())
+                    .or_else(|| deploy_payload.push_data.as_ref().and_then(|pd| pd.tag.as_deref()))
+                    .or(deploy_payload.r#ref.as_deref())
+                    .or(query.tag.as_deref())
+                    .or(query.version.as_deref())
+                    .or(query.image_tag.as_deref()),
+            );
+            let req_image = deploy_payload
+                .image
+                .or(query.image)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if req_tag.is_some() || req_image.is_some() {
+                let _ = apply_webhook_image_override(
+                    &state,
+                    service_id,
+                    req_image.as_deref(),
+                    req_tag.as_deref(),
+                )
+                .await?;
+                let source_ref = req_tag
+                    .or(req_image)
+                    .unwrap_or_else(|| target_branch.to_string());
+                return trigger_deploy(&state, service_id, &source_ref).await;
+            }
+        }
+
         let pushed_ref = payload.get("ref").and_then(|v| v.as_str()).unwrap_or_default();
         let target = if pushed_ref.is_empty() {
             target_branch
@@ -179,6 +211,12 @@ async fn github_webhook(
     }
 
     let event_type = event_type_opt.unwrap_or("push");
+
+    if !auto_deploy {
+        return Ok(Json(ApiResponse::ok(serde_json::json!({
+            "message": "auto-deploy disabled for this service",
+        }))));
+    }
 
     match strategy.as_str() {
         "push" => {
@@ -224,6 +262,9 @@ async fn github_webhook(
                         "pattern": pattern,
                     }))));
                 }
+            }
+            if is_image_service {
+                let _ = apply_webhook_image_override(&state, service_id, None, Some(tag_name)).await?;
             }
             trigger_deploy(&state, service_id, tag_name).await
         }
@@ -409,6 +450,8 @@ async fn gitea_webhook(
 #[derive(Debug, Default, Deserialize)]
 pub struct DeployWebhookParams {
     pub tag: Option<String>,
+    pub version: Option<String>,
+    pub image_tag: Option<String>,
     pub image: Option<String>,
 }
 
@@ -420,8 +463,183 @@ pub struct DockerHubPushData {
 #[derive(Debug, Default, Deserialize)]
 pub struct DeployWebhookPayload {
     pub tag: Option<String>,
+    pub version: Option<String>,
+    pub image_tag: Option<String>,
     pub image: Option<String>,
+    #[serde(rename = "ref")]
+    pub r#ref: Option<String>,
     pub push_data: Option<DockerHubPushData>,
+}
+
+pub fn normalize_webhook_tag(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.strip_prefix("refs/tags/").unwrap_or(trimmed).trim();
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
+pub fn parse_deploy_webhook_body(body: &[u8]) -> DeployWebhookPayload {
+    if body.is_empty() {
+        return DeployWebhookPayload::default();
+    }
+    if let Ok(parsed) = serde_json::from_slice::<DeployWebhookPayload>(body) {
+        return parsed;
+    }
+    let mut payload = DeployWebhookPayload::default();
+    if let Ok(text) = std::str::from_utf8(body) {
+        for part in text.split('&') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            let key = urlencoding::decode(k).ok().map(|s| s.into_owned()).unwrap_or_default();
+            let val = urlencoding::decode(&v.replace('+', " "))
+                .ok()
+                .map(|s| s.into_owned())
+                .unwrap_or_default();
+            if val.trim().is_empty() {
+                continue;
+            }
+            match key.as_str() {
+                "tag" => payload.tag = Some(val),
+                "version" => payload.version = Some(val),
+                "image_tag" => payload.image_tag = Some(val),
+                "image" => payload.image = Some(val),
+                "ref" => payload.r#ref = Some(val),
+                _ => {}
+            }
+        }
+    }
+    payload
+}
+
+pub fn extract_image_tag(image_ref: &str) -> Option<&str> {
+    let without_digest = image_ref.split('@').next().unwrap_or(image_ref);
+    let last_slash = without_digest.rfind('/').unwrap_or(0);
+    without_digest[last_slash..]
+        .rfind(':')
+        .map(|offset| &without_digest[last_slash + offset + 1..])
+        .filter(|t| !t.is_empty())
+}
+
+pub async fn apply_webhook_image_override(
+    state: &AppState,
+    service_id: Uuid,
+    req_image: Option<&str>,
+    req_tag: Option<&str>,
+) -> Result<Option<String>, ApiAppError> {
+    let normalized_tag = normalize_webhook_tag(req_tag);
+    let normalized_image = req_image.map(str::trim).filter(|s| !s.is_empty());
+
+    let svc_row: Option<(String, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT COALESCE(s.image, ''), s.project_id, p.org_id
+         FROM services s
+         JOIN projects p ON p.id = s.project_id
+         WHERE s.id = $1",
+    )
+    .bind(service_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+    let (current_image, project_id, org_id) = match svc_row {
+        Some(row) => row,
+        None => {
+            return Err(ApiAppError(AppError::NotFound(format!(
+                "Service '{service_id}' not found"
+            ))));
+        }
+    };
+
+    // Resolve base image from services.image, else __IMAGE__ env var, else service_artifact_sources.
+    let mut base_image = current_image.trim().to_string();
+    if base_image.is_empty() {
+        if let Ok(Some((stored_img,))) = sqlx::query_as::<_, (String,)>(
+            "SELECT value_encrypted FROM service_envs WHERE service_id = $1 AND key = '__IMAGE__'",
+        )
+        .bind(service_id)
+        .fetch_optional(&state.db)
+        .await
+        {
+            let plain = shipyard_common::crypto::decrypt_or_passthrough(
+                &state.config.auth.secret_key,
+                &stored_img,
+            );
+            if !plain.trim().is_empty() {
+                base_image = plain.trim().to_string();
+            }
+        }
+    }
+    if base_image.is_empty() {
+        if let Ok(Some((ns_slug, repo, tag))) = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT rn.slug, sas.repo, sas.tag
+             FROM service_artifact_sources sas
+             JOIN registry_namespaces rn ON rn.id = sas.namespace_id
+             WHERE sas.service_id = $1",
+        )
+        .bind(service_id)
+        .fetch_optional(&state.db)
+        .await
+        {
+            let host = state.config.registry.hostname.trim().trim_end_matches('/');
+            base_image = if host.is_empty() {
+                format!("{ns_slug}/{repo}:{tag}")
+            } else {
+                format!("{host}/{ns_slug}/{repo}:{tag}")
+            };
+        }
+    }
+
+    let updated_image = update_image_tag(&base_image, normalized_image, normalized_tag.as_deref());
+
+    if let Some(ref new_img) = updated_image {
+        sqlx::query("UPDATE services SET image = $1, updated_at = NOW() WHERE id = $2")
+            .bind(new_img)
+            .bind(service_id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
+
+        let _ = sqlx::query(
+            "UPDATE service_envs SET value_encrypted = $1 WHERE service_id = $2 AND key = '__IMAGE__'",
+        )
+        .bind(new_img)
+        .bind(service_id)
+        .execute(&state.db)
+        .await;
+
+        let extracted_tag = normalized_tag
+            .as_deref()
+            .or_else(|| extract_image_tag(new_img));
+        if let Some(tag) = extracted_tag {
+            let _ = sqlx::query(
+                "UPDATE service_artifact_sources SET tag = $1, updated_at = NOW() WHERE service_id = $2",
+            )
+            .bind(tag)
+            .bind(service_id)
+            .execute(&state.db)
+            .await;
+        }
+
+        let topic = shipyard_mqtt::topics::topology(org_id, project_id);
+        let payload = shipyard_common::types::MqttPayload::new("service.updated")
+            .with_meta(serde_json::json!({
+                "service_id": service_id,
+                "image": new_img,
+            }));
+        state.mqtt.publish_status(&topic, &payload).await.ok();
+    } else if let Some(ref tag) = normalized_tag {
+        let _ = sqlx::query(
+            "UPDATE service_artifact_sources SET tag = $1, updated_at = NOW() WHERE service_id = $2",
+        )
+        .bind(tag)
+        .bind(service_id)
+        .execute(&state.db)
+        .await;
+    }
+
+    Ok(updated_image)
 }
 
 /// Resolves the updated image string.
@@ -489,76 +707,36 @@ async fn deploy_webhook(
         )));
     }
 
-    // Parse optional JSON body if provided
-    let payload: Option<DeployWebhookPayload> = if !body.is_empty() {
-        serde_json::from_slice(&body).ok()
-    } else {
-        None
-    };
+    // Parse optional JSON or form-encoded body if provided
+    let payload = parse_deploy_webhook_body(&body);
 
     // Extract tag/image from payload (takes precedence) or query params
-    let req_tag = payload
-        .as_ref()
-        .and_then(|p| p.tag.clone().or_else(|| p.push_data.as_ref().and_then(|pd| pd.tag.clone())))
-        .or(query.tag)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let req_tag = normalize_webhook_tag(
+        payload
+            .tag
+            .as_deref()
+            .or(payload.version.as_deref())
+            .or(payload.image_tag.as_deref())
+            .or_else(|| payload.push_data.as_ref().and_then(|pd| pd.tag.as_deref()))
+            .or(payload.r#ref.as_deref())
+            .or(query.tag.as_deref())
+            .or(query.version.as_deref())
+            .or(query.image_tag.as_deref()),
+    );
 
     let req_image = payload
-        .as_ref()
-        .and_then(|p| p.image.clone())
+        .image
         .or(query.image)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    // Fetch existing image to update tag or record new image
-    let svc_row: Option<(String,)> = sqlx::query_as(
-        "SELECT COALESCE(image, '') FROM services WHERE id = $1"
+    let updated_image = apply_webhook_image_override(
+        &state,
+        service_id,
+        req_image.as_deref(),
+        req_tag.as_deref(),
     )
-    .bind(service_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
-
-    let current_image = match svc_row {
-        Some((img,)) => img,
-        None => return Err(ApiAppError(AppError::NotFound(format!("Service '{service_id}' not found")))),
-    };
-
-    let updated_image = update_image_tag(&current_image, req_image.as_deref(), req_tag.as_deref());
-
-    if let Some(ref new_img) = updated_image {
-        sqlx::query("UPDATE services SET image = $1, updated_at = NOW() WHERE id = $2")
-            .bind(new_img)
-            .bind(service_id)
-            .execute(&state.db)
-            .await
-            .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
-
-        // If service uses internal artifact source, update its tag
-        let extracted_tag = req_tag.as_deref().or_else(|| {
-            let without_digest = new_img.split('@').next().unwrap_or(new_img);
-            let last_slash = without_digest.rfind('/').unwrap_or(0);
-            without_digest[last_slash..]
-                .rfind(':')
-                .map(|offset| &without_digest[last_slash + offset + 1..])
-                .filter(|t| !t.is_empty())
-        });
-        if let Some(tag) = extracted_tag {
-            let _ = sqlx::query("UPDATE service_artifact_sources SET tag = $1 WHERE service_id = $2")
-                .bind(tag)
-                .bind(service_id)
-                .execute(&state.db)
-                .await;
-        }
-    } else if let Some(ref tag) = req_tag {
-        // Even if services.image was empty, update service_artifact_sources if present
-        let _ = sqlx::query("UPDATE service_artifact_sources SET tag = $1 WHERE service_id = $2")
-            .bind(tag)
-            .bind(service_id)
-            .execute(&state.db)
-            .await;
-    }
+    .await?;
 
     // Determine source_ref for deployment tracking
     let source_ref = if let Some(ref tag) = req_tag {
@@ -1061,5 +1239,27 @@ mod tests {
         assert_eq!(payload.tag, None);
         assert_eq!(payload.image, None);
         assert!(payload.push_data.is_none());
+    }
+
+    #[test]
+    fn test_normalize_webhook_tag_strips_refs_tags_and_whitespace() {
+        assert_eq!(normalize_webhook_tag(Some("  refs/tags/v1.2.3  ")), Some("v1.2.3".to_string()));
+        assert_eq!(normalize_webhook_tag(Some("v2.0.0")), Some("v2.0.0".to_string()));
+        assert_eq!(normalize_webhook_tag(Some("refs/tags/")), None);
+        assert_eq!(normalize_webhook_tag(Some("   ")), None);
+        assert_eq!(normalize_webhook_tag(None), None);
+    }
+
+    #[test]
+    fn test_parse_deploy_webhook_body_json_and_form_encoded() {
+        let json_version = parse_deploy_webhook_body(br#"{"version":"v0.9.1"}"#);
+        assert_eq!(json_version.version.as_deref(), Some("v0.9.1"));
+
+        let json_image_tag = parse_deploy_webhook_body(br#"{"image_tag":"sha-abc123"}"#);
+        assert_eq!(json_image_tag.image_tag.as_deref(), Some("sha-abc123"));
+
+        let form = parse_deploy_webhook_body(b"tag=v1.4.2&image=ghcr.io%2Forg%2Fapp%3Av1.4.2");
+        assert_eq!(form.tag.as_deref(), Some("v1.4.2"));
+        assert_eq!(form.image.as_deref(), Some("ghcr.io/org/app:v1.4.2"));
     }
 }
