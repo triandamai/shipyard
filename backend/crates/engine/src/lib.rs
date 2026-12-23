@@ -7286,9 +7286,13 @@ fn convergence_timeout_secs(healthcheck: Option<&HealthcheckSpec>) -> u64 {
                 .start_period_secs
                 .saturating_add(hc.interval_secs.saturating_mul(hc.retries as u64))
                 .saturating_add(30);
-            90u64.max(probe_budget)
+            180u64.max(probe_budget)
         }
-        None => 90,
+        // A newly built image may still need to be pulled by a remote Swarm
+        // worker. Allow for a cold pull before declaring the service update
+        // stuck; the old 90s budget expired while valid images were still
+        // downloading on slower or intermittently connected nodes.
+        None => 180,
     }
 }
 
@@ -8275,7 +8279,7 @@ services:
 
     #[test]
     fn convergence_timeout_secs_expands_for_readiness_probe() {
-        assert_eq!(convergence_timeout_secs(None), 90);
+        assert_eq!(convergence_timeout_secs(None), 180);
 
         let short_hc = HealthcheckSpec {
             path: "/health".to_string(),
@@ -8285,7 +8289,7 @@ services:
             retries: 6,
             start_period_secs: 15,
         };
-        assert_eq!(convergence_timeout_secs(Some(&short_hc)), 90);
+        assert_eq!(convergence_timeout_secs(Some(&short_hc)), 180);
 
         let slow_hc = HealthcheckSpec {
             path: "/ready".to_string(),

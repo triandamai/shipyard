@@ -1087,6 +1087,7 @@ mod tests {
             http_client,
             auth_limiter,
             swarm_sync_trigger,
+            deployment_queue_trigger: Arc::new(tokio::sync::Notify::new()),
             registry_storage,
             node_metrics: crate::node_metrics::new_store(),
             maintenance_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),

@@ -76,6 +76,9 @@ pub struct AppState {
     pub auth_limiter: SharedRateLimiter,
     /// Notified whenever a deployment completes so the Swarm sync loop wakes immediately.
     pub swarm_sync_trigger: Arc<Notify>,
+    /// Wakes the queued-deployment scheduler after a deployment is enqueued.
+    /// The database queue remains durable; this notification is only a wake-up hint.
+    pub deployment_queue_trigger: Arc<Notify>,
     /// Artifact registry storage backend (local or S3).
     pub registry_storage: Arc<dyn StorageBackend>,
     /// Live host metrics snapshots reported by `shipyard metrics-agent` across all Swarm nodes.

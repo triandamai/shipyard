@@ -483,6 +483,7 @@ async fn async_main() {
     let auth_limiter = middleware::rate_limit::make_auth_rate_limiter();
 
     let swarm_sync_trigger = Arc::new(Notify::new());
+    let deployment_queue_trigger = Arc::new(Notify::new());
 
     let maintenance_initial = sqlx::query_scalar::<_, serde_json::Value>(
         "SELECT value FROM system_config WHERE key = 'maintenance_mode'",
@@ -537,6 +538,7 @@ async fn async_main() {
         http_client: reqwest::Client::new(),
         auth_limiter,
         swarm_sync_trigger: Arc::clone(&swarm_sync_trigger),
+        deployment_queue_trigger: Arc::clone(&deployment_queue_trigger),
         registry_storage,
         node_metrics: node_metrics::new_store(),
         maintenance_mode: Arc::new(std::sync::atomic::AtomicBool::new(maintenance_initial)),
@@ -565,10 +567,9 @@ async fn async_main() {
     }
 
     // ── Deployment scheduler ──────────────────────────────────────────────────
-    // Polls every 5 s for queued deployments when running count is below the
-    // max_parallel_deployments setting. When max is 0 (default) the gate in
-    // trigger_deploy is off and no queued rows are ever created, so the loop
-    // is effectively a no-op in that case.
+    // Wakes when a deployment is queued, with a 5 s poll as a recovery fallback.
+    // It respects max_parallel_deployments when positive and drains up to the
+    // batch limit when that setting is disabled.
     {
         let sched_db      = state.db.clone();
         let sched_docker  = Arc::clone(&state.docker);
@@ -576,6 +577,7 @@ async fn async_main() {
         let sched_config  = Arc::clone(&state.config);
         let sched_storage = Arc::clone(&state.registry_storage);
         let sched_maint   = Arc::clone(&state.maintenance_mode);
+        let sched_trigger = Arc::clone(&state.deployment_queue_trigger);
 
         tokio::spawn(async move {
             loop {
@@ -615,11 +617,19 @@ async fn async_main() {
 
                 if slots > 0 {
                     let queued = match sqlx::query_as::<_, (uuid::Uuid, uuid::Uuid, String, String)>(
-                        "SELECT id, service_id, triggered_by, source_ref
-                         FROM deployments
-                         WHERE status = 'queued'::deployment_status
-                         ORDER BY created_at ASC
-                         LIMIT $1",
+                        "WITH queued AS (
+                             SELECT id
+                             FROM deployments
+                             WHERE status = 'queued'::deployment_status
+                             ORDER BY created_at ASC
+                             LIMIT $1
+                             FOR UPDATE SKIP LOCKED
+                         )
+                         UPDATE deployments d
+                         SET status = 'running'::deployment_status
+                         FROM queued
+                         WHERE d.id = queued.id
+                         RETURNING d.id, d.service_id, d.triggered_by, d.source_ref",
                     )
                     .bind(slots as i64)
                     .fetch_all(&sched_db)
@@ -630,17 +640,6 @@ async fn async_main() {
                     };
 
                     for (dep_id, svc_id, triggered_by, source_ref) in queued {
-                        if let Err(e) = sqlx::query(
-                            "UPDATE deployments SET status = 'running'::deployment_status WHERE id = $1"
-                        )
-                        .bind(dep_id)
-                        .execute(&sched_db)
-                        .await
-                        {
-                            tracing::error!("scheduler: failed to mark deployment {dep_id} as running: {e}");
-                            continue;
-                        }
-
                         let engine = shipyard_engine::DeploymentEngine::new(
                             Arc::clone(&sched_docker),
                             sched_db.clone(),
@@ -656,15 +655,20 @@ async fn async_main() {
                             Arc::clone(&sched_storage),
                         ))
                         .with_registry_hostname(sched_config.registry.hostname.clone());
+                        let completion_trigger = Arc::clone(&sched_trigger);
                         tokio::spawn(async move {
                             if let Err(e) = engine.deploy_queued(dep_id, svc_id, &triggered_by, &source_ref).await {
                                 tracing::error!(deployment_id = %dep_id, "scheduled deployment failed: {e}");
                             }
+                            completion_trigger.notify_one();
                         });
                     }
                 }
 
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tokio::select! {
+                    _ = sched_trigger.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
             }
         });
     }

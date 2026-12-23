@@ -2561,6 +2561,7 @@ mod multi_env_tests {
             http_client: reqwest::Client::new(),
             auth_limiter: crate::middleware::rate_limit::make_auth_rate_limiter(),
             swarm_sync_trigger: Arc::new(tokio::sync::Notify::new()),
+            deployment_queue_trigger: Arc::new(tokio::sync::Notify::new()),
             registry_storage: Arc::new(shipyard_registry::storage::local::LocalStorage::new(
                 data_dir.join("registry").to_str().unwrap(),
             )),
