@@ -21,12 +21,10 @@ use axum::{
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
-use std::sync::Arc;
 use uuid::Uuid;
 
 use shipyard_common::error::AppError;
 use shipyard_common::types::ApiResponse;
-use shipyard_engine::DeploymentEngine;
 
 use crate::error::ApiAppError;
 use crate::AppState;
@@ -817,84 +815,23 @@ async fn trigger_deploy(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiAppError> {
     let source_ref = source_ref.to_string();
 
-    let max_parallel = sqlx::query_as::<_, (String,)>(
-        "SELECT value::text FROM system_config WHERE key = 'max_parallel_deployments'",
-    )
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
-    .and_then(|(v,)| v.trim_matches('"').parse::<i64>().ok())
-    .unwrap_or(2);
-
-    let mut is_queued = false;
-    if max_parallel > 0 {
-        let running: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM deployments WHERE status = 'running'::deployment_status",
-        )
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
-
-        if running.0 >= max_parallel {
-            is_queued = true;
-        }
-    }
-
     let deployment_id = uuid::Uuid::now_v7();
-    let status = if is_queued { "queued" } else { "running" };
-
     sqlx::query(
         "INSERT INTO deployments (id, service_id, triggered_by, source_ref, status, created_at)
-         VALUES ($1, $2, 'webhook', $3, $4::deployment_status, NOW())",
+         VALUES ($1, $2, 'webhook', $3, 'queued'::deployment_status, NOW())",
     )
     .bind(deployment_id)
     .bind(service_id)
     .bind(&source_ref)
-    .bind(status)
     .execute(&state.db)
     .await
     .map_err(|e| ApiAppError(AppError::Database(e.to_string())))?;
 
-    if is_queued {
-        return Ok(Json(ApiResponse::ok(serde_json::json!({
-            "message": "webhook deployment queued",
-            "deployment_id": deployment_id,
-        }))));
-    }
-
-    let engine = DeploymentEngine::new(
-        Arc::clone(&state.docker),
-        state.db.clone(),
-        Arc::clone(&state.mqtt),
-        state.config.docker.label_prefix.clone(),
-        state.config.traefik.network.clone(),
-        state.config.auth.secret_key.clone(),
-        state.config.docker.port_proxy,
-        state.config.data_dir.clone(),
-        state.config.static_server.retention_versions,
-    ).with_registry(shipyard_registry::push::ArtifactPusher::new(
-        state.db.clone(),
-        Arc::clone(&state.registry_storage),
-    ))
-    .with_registry_hostname(state.config.registry.hostname.clone());
-
-    let webhook_notify = Arc::clone(&state.swarm_sync_trigger);
-    let source_ref_cp = source_ref.clone();
-    tokio::spawn(async move {
-        if let Err(e) = engine.deploy(deployment_id, service_id, "webhook", &source_ref_cp).await {
-            tracing::error!(
-                service_id = %service_id,
-                deployment_id = %deployment_id,
-                error = %e,
-                "webhook-triggered deployment failed"
-            );
-        }
-        webhook_notify.notify_one();
-    });
+    state.deployment_queue_trigger.notify_one();
 
     Ok(Json(ApiResponse::ok(serde_json::json!({
-        "message": "deployment triggered",
+        "message": "webhook deployment queued",
+        "deployment_id": deployment_id,
         "service_id": service_id,
         "ref": source_ref,
     }))))
