@@ -811,7 +811,6 @@ pub(crate) async fn teardown_service_runtime(
     project_id: Uuid,
     service_id: Uuid,
     svc_type: &str,
-    service_slug: &str,
     directory_path: &str,
 ) -> Result<(), ApiAppError> {
     if svc_type == "docker_compose" {
@@ -845,15 +844,15 @@ pub(crate) async fn teardown_service_runtime(
         }
 
         // --- Collect child service IDs for Swarm + Traefik cleanup ---
-        let children: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT id, slug FROM services WHERE service_parent_id = $1",
+        let children: Vec<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT id, slug, type::text FROM services WHERE service_parent_id = $1",
         )
         .bind(service_id)
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
 
-        for (child_id, child_slug) in &children {
+        for (child_id, child_slug, child_type) in &children {
             // Swarm remove (best-effort; compose services are usually standalone)
             let name = format!("{}-{}", state.config.docker.label_prefix, child_id);
             if let Err(e) = state.docker.remove_service(&name).await {
@@ -861,8 +860,7 @@ pub(crate) async fn teardown_service_runtime(
             }
             // Traefik dynamic config (best-effort)
             if let Some(dir) = state.config.traefik.dynamic_config_dir.as_deref() {
-                let path = std::path::Path::new(dir).join(format!("{child_slug}.yml"));
-                let _ = tokio::fs::remove_file(&path).await;
+                crate::resources::remove_traefik_route(dir, *child_id, child_type, child_slug).await;
             }
         }
 
@@ -913,10 +911,9 @@ pub(crate) async fn teardown_service_runtime(
         }
 
         // Remove nginx site conf
-        let conf_path = format!("{sites_base}/conf.d/{service_slug}.conf");
-        match tokio::fs::remove_file(&conf_path).await {
-            Ok(()) => tracing::info!(%service_id, "Removed nginx conf: {conf_path}"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let conf_dir = format!("{sites_base}/conf.d");
+        match shipyard_engine::route_files::remove_route_files(std::path::Path::new(&conf_dir), service_id, "conf", None).await {
+            Ok(n) => tracing::info!(%service_id, "Removed {n} nginx conf file(s) from {conf_dir}"),
             Err(e) => tracing::warn!(%service_id, "Could not remove nginx conf: {e}"),
         }
 
@@ -1014,7 +1011,7 @@ async fn delete_service(
     let (svc_type, service_slug, directory_path) = svc_info
         .ok_or_else(|| ApiAppError(AppError::NotFound(format!("Service '{}' not found", service_id))))?;
 
-    teardown_service_runtime(&state, project_id, service_id, &svc_type, &service_slug, &directory_path).await?;
+    teardown_service_runtime(&state, project_id, service_id, &svc_type, &directory_path).await?;
 
     let rows_affected = sqlx::query(
         "DELETE FROM services WHERE id = $1 AND project_id = $2",
@@ -1045,12 +1042,7 @@ async fn delete_service(
 
     // Remove Traefik dynamic config for this (root) service (best-effort).
     if let Some(dir) = state.config.traefik.dynamic_config_dir.as_deref() {
-        let path = std::path::Path::new(dir).join(format!("{service_slug}.yml"));
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => tracing::info!(%service_id, "Removed Traefik dynamic config: {path:?}"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::warn!(%service_id, "Could not remove Traefik dynamic config: {e}"),
-        }
+        crate::resources::remove_traefik_route(dir, service_id, &svc_type, &service_slug).await;
     }
 
     // Publish MQTT topology event so connected clients refresh their topology view.

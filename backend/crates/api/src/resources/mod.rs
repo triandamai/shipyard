@@ -12,11 +12,14 @@ use shipyard_common::error::AppError;
 use shipyard_common::types::{ApiResponse, MqttPayload};
 use shipyard_db::events;
 use shipyard_db::models::{Domain, Network, Volume};
+use shipyard_engine::route_files::{find_route_file, remove_route_files, route_file_stem};
 
 use crate::auth::AuthUser;
 use crate::error::ApiAppError;
 use crate::middleware::rbac::{require_project_access, require_project_permission, require_service_access, require_service_permission};
 use crate::AppState;
+
+pub mod route_repair;
 
 // ─── Traefik dynamic config writer ───────────────────────────────────────────
 
@@ -58,22 +61,18 @@ pub(crate) fn longest_matching_zone<'a>(hostname: &str, zones: &'a [shipyard_clo
 
 /// Regenerates the Traefik file-provider dynamic config for a service's domains.
 ///
-/// Writes `{dir}/{slug}.yml`. If there are no domains the file is removed.
-/// Regenerates (or removes) the Traefik file-provider config for a service.
-///
 /// Reads all current domains for `service_id` from the DB and writes a YAML
 /// file to `dynamic_config_dir`. If no domains remain the file is deleted.
-/// Silently skips if `dynamic_config_dir` is not configured.
+/// Silently skips if `dynamic_config_dir` is not configured. Returns `false`
+/// when the file could not be brought up to date (the reason is logged).
 ///
 /// * `upstream_override` — when `Some`, bypasses the service-derived upstream
 ///   host (use for edge functions: `"shipyard-edge-{short}"`).
 /// * `include_error_pages` — set `false` for services whose gateway error responses
 ///   must not be intercepted by the branded error-page middleware (e.g. edge fns).
 /// * `filename_override` — when `Some(name)`, writes `{dir}/{name}.yml`
-///   instead of the default `{dir}/{slug}.yml`. `services.slug` is only
-///   unique per project, so callers whose service type can collide across
-///   tenants (sandbox apps) pass a `service_id`-derived name here to avoid
-///   clobbering an unrelated service's routing file.
+///   instead of the default (see `shipyard_engine::route_files`; edge function
+///   services use their `efg-{group_id[..8]}` slug).
 pub async fn sync_traefik_dynamic_config(
     db: &sqlx::PgPool,
     service_id: Uuid,
@@ -84,22 +83,37 @@ pub async fn sync_traefik_dynamic_config(
     upstream_override: Option<&str>,
     include_error_pages: bool,
     filename_override: Option<&str>,
-) {
-    let Some(dir) = dynamic_config_dir else { return };
+) -> bool {
+    let Some(dir) = dynamic_config_dir else { return true };
 
-    // Resolve slug and type for file name / upstream selection
-    let (slug, svc_type): (String, String) = sqlx::query_as(
-        "SELECT slug, type::text FROM services WHERE id = $1",
+    // Held from reading the domains to replacing the file: otherwise an
+    // overlapping sync could write an older domain list last and drop a route.
+    static SYNC_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = SYNC_LOCK.lock().await;
+
+    // Resolve slugs and type for file name / upstream selection
+    let service: Option<(String, String, String)> = match sqlx::query_as(
+        "SELECT p.slug, s.slug, s.type::text
+         FROM services s JOIN projects p ON p.id = s.project_id WHERE s.id = $1",
     )
     .bind(service_id)
     .fetch_optional(db)
     .await
-    .ok()
-    .flatten()
-    .unwrap_or_else(|| (service_id.to_string(), String::new()));
+    {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("sync_traefik_dynamic_config: DB error: {e}");
+            return false;
+        }
+    };
+    let (project_slug, slug, svc_type) = service.unwrap_or_default();
 
-    let file_stem = filename_override.unwrap_or(slug.as_str());
-    let path = std::path::Path::new(dir).join(format!("{file_stem}.yml"));
+    let file_name = match filename_override {
+        Some(name) => format!("{name}.yml"),
+        None if svc_type == "edge_functions" => format!("{slug}.yml"),
+        None => format!("{}.yml", route_file_stem(&project_slug, &slug, service_id)),
+    };
+    let path = std::path::Path::new(dir).join(&file_name);
 
     // Fetch all current domains for this service
     let rows: Vec<(String, bool, String, Option<i32>, String)> = match sqlx::query_as(
@@ -113,14 +127,15 @@ pub async fn sync_traefik_dynamic_config(
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("sync_traefik_dynamic_config: DB error: {e}");
-            return;
+            return false;
         }
     };
 
     if rows.is_empty() {
         let _ = tokio::fs::remove_file(&path).await;
+        remove_stale_route_files(dir, service_id, "yml", None).await;
         tracing::info!("Removed Traefik dynamic config (no domains): {path:?}");
-        return;
+        return true;
     }
 
     let upstream_host = if let Some(ov) = upstream_override {
@@ -181,15 +196,31 @@ pub async fn sync_traefik_dynamic_config(
         let _ = write!(out, "          - url: \"http://{upstream_host}:{backend_port}\"\n");
     }
 
-    if let Err(e) = tokio::fs::create_dir_all(dir).await {
-        tracing::warn!("sync_traefik_dynamic_config: could not create dir '{dir}': {e}");
-        return;
-    }
-    if let Err(e) = tokio::fs::write(&path, out.as_bytes()).await {
+    // Renamed into place, so Traefik never loads a half-written file.
+    if let Err(e) = crate::dormancy::traefik::write_file(&path, &out).await {
         tracing::warn!("sync_traefik_dynamic_config: could not write '{path:?}': {e}");
-    } else {
-        tracing::info!("Wrote Traefik dynamic config: {path:?}");
+        return false;
     }
+    tracing::info!("Wrote Traefik dynamic config: {path:?}");
+    if filename_override.is_none() {
+        // Drop files left under earlier slugs (service or project was moved).
+        remove_stale_route_files(dir, service_id, "yml", Some(&file_name)).await;
+    }
+    true
+}
+
+async fn remove_stale_route_files(dir: &str, service_id: Uuid, ext: &str, keep: Option<&str>) {
+    if let Err(e) = remove_route_files(std::path::Path::new(dir), service_id, ext, keep).await {
+        tracing::warn!(%service_id, "could not remove old .{ext} route files in '{dir}': {e}");
+    }
+}
+
+/// Deletes a service's Traefik route file, for service and project teardown.
+pub(crate) async fn remove_traefik_route(dir: &str, service_id: Uuid, svc_type: &str, slug: &str) {
+    if svc_type == "edge_functions" {
+        let _ = tokio::fs::remove_file(std::path::Path::new(dir).join(format!("{slug}.yml"))).await;
+    }
+    remove_stale_route_files(dir, service_id, "yml", None).await;
 }
 
 /// Regenerates the nginx `server_name` line in the static site's conf file.
@@ -208,20 +239,27 @@ pub async fn sync_static_nginx_conf(db: &sqlx::PgPool, service_id: Uuid, data_di
         return;
     }
 
-    let slug: Option<String> = sqlx::query_scalar("SELECT slug FROM services WHERE id = $1")
-        .bind(service_id)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten();
-    let Some(slug) = slug else { return };
+    let slugs: Option<(String, String)> = sqlx::query_as(
+        "SELECT p.slug, s.slug FROM services s JOIN projects p ON p.id = s.project_id WHERE s.id = $1",
+    )
+    .bind(service_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let Some((project_slug, slug)) = slugs else { return };
 
     let sites_base = format!("{data_dir}/static");
-    let conf_path = format!("{sites_base}/conf.d/{slug}.conf");
+    let conf_name = format!("{}.conf", route_file_stem(&project_slug, &slug, service_id));
+    let conf_path = format!("{sites_base}/conf.d/{conf_name}");
 
+    // After a move the conf is still under the old slugs: keep its settings.
     let existing = match tokio::fs::read_to_string(&conf_path).await {
         Ok(c) => Some(c),
-        Err(_) => None,
+        Err(_) => match find_route_file(std::path::Path::new(&format!("{sites_base}/conf.d")), service_id, "conf").await {
+            Some(old) => tokio::fs::read_to_string(old).await.ok(),
+            None => None,
+        },
     };
 
     // Fetch the current full domain list (after the DB mutation that triggered this call)
@@ -291,6 +329,8 @@ pub async fn sync_static_nginx_conf(db: &sqlx::PgPool, service_id: Uuid, data_di
         }
         tracing::info!("sync_static_nginx_conf: wrote {conf_path}");
     }
+    let keep = (!domains.is_empty()).then_some(conf_name.as_str());
+    remove_stale_route_files(&format!("{sites_base}/conf.d"), service_id, "conf", keep).await;
 
     let reload = tokio::process::Command::new("docker")
         .args(["exec", "shipyard-nginx-static", "nginx", "-s", "reload"])

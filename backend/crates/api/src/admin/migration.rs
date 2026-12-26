@@ -3369,6 +3369,12 @@ async fn run_reconcile_internal(
             .map_err(|e| AppError::Database(e.to_string()))?
     };
 
+    // Bundles from older servers restore slug-named route files. Before the
+    // loop, whose per-service syncs would write default confs over them.
+    if !dry_run {
+        crate::resources::route_repair::repair_route_files(&state.db, &state.config).await;
+    }
+
     let engine = build_engine(state);
     let mut reports: Vec<ReconcileServiceReport> = Vec::new();
 
