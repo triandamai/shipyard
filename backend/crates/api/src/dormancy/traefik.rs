@@ -114,7 +114,7 @@ pub async fn write_dormant_route(state: &AppState, project_id: Uuid) -> AppResul
     Ok(())
 }
 
-pub(super) async fn write_file(path: &std::path::Path, yaml: &str) -> AppResult<()> {
+pub(crate) async fn write_file(path: &std::path::Path, yaml: &str) -> AppResult<()> {
     let io = |e: std::io::Error| AppError::Internal(format!("writing dormant route {path:?}: {e}"));
     let dir = path.parent().ok_or_else(|| AppError::Internal(format!("bad dormant route path {path:?}")))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("dormant.yml");

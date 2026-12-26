@@ -566,6 +566,16 @@ async fn async_main() {
         });
     }
 
+    // Move slug-named route files (which two projects could share) to per-service
+    // names and rebuild every route from the database.
+    {
+        let repair_db = state.db.clone();
+        let repair_config = Arc::clone(&state.config);
+        tokio::spawn(async move {
+            resources::route_repair::repair_route_files(&repair_db, &repair_config).await;
+        });
+    }
+
     // ── Deployment scheduler ──────────────────────────────────────────────────
     // Wakes when a deployment is queued, with a 5 s poll as a recovery fallback.
     // It respects max_parallel_deployments when positive and drains up to the

@@ -3,6 +3,7 @@
 pub mod static_site;
 pub mod error_pages;
 pub mod dormancy;
+pub mod route_files;
 pub mod ssr;
 pub mod edge_fn_config;
 pub mod edge_fn_detector;
@@ -1079,9 +1080,8 @@ impl DeploymentEngine {
         deployment_id: Uuid,
         step_id: Uuid,
     ) -> AppResult<()> {
-        // Fetch slug and domains in one round-trip
-        let slug: String = sqlx::query_scalar(
-            "SELECT slug FROM services WHERE id = $1",
+        let (project_slug, slug): (String, String) = sqlx::query_as(
+            "SELECT p.slug, s.slug FROM services s JOIN projects p ON p.id = s.project_id WHERE s.id = $1",
         )
         .bind(service_id)
         .fetch_one(&self.db)
@@ -1096,7 +1096,8 @@ impl DeploymentEngine {
         .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let conf_path = format!("{conf_dir}/{slug}.conf");
+        let conf_name = format!("{}.conf", route_files::route_file_stem(&project_slug, &slug, service_id));
+        let conf_path = format!("{conf_dir}/{conf_name}");
 
         if domains.is_empty() {
             // No domains assigned yet — remove any stale conf so the app is not served
@@ -1130,6 +1131,12 @@ impl DeploymentEngine {
                 deployment_id, Some(step_id), "info",
                 &format!("Wrote nginx config to {conf_path} ({} domain(s))", domains.len()),
             ).await;
+        }
+
+        // Drop files left under earlier slugs (service or project was moved).
+        let keep = (!domains.is_empty()).then_some(conf_name.as_str());
+        if let Err(e) = route_files::remove_route_files(std::path::Path::new(conf_dir), service_id, "conf", keep).await {
+            tracing::warn!(%service_id, "Could not remove old nginx confs: {e}");
         }
 
         // Reload nginx inside the managed container so the new server block takes effect.

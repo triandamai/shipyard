@@ -198,7 +198,6 @@ pub async fn teardown_project(
             project_id,
             *service_id,
             svc_type,
-            slug,
             dir,
         )
         .await
@@ -206,8 +205,7 @@ pub async fn teardown_project(
             tracing::warn!(%project_id, %service_id, "service teardown: {}", e.0);
         }
         if let Some(dir) = state.config.traefik.dynamic_config_dir.as_deref() {
-            let _ =
-                tokio::fs::remove_file(std::path::Path::new(dir).join(format!("{slug}.yml"))).await;
+            crate::resources::remove_traefik_route(dir, *service_id, svc_type, slug).await;
         }
         // Source repos written by integration publish.
         let _ = tokio::fs::remove_dir_all(format!(

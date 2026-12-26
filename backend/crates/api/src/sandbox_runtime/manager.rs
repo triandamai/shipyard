@@ -26,9 +26,8 @@ fn preview_hostname(service_id: Uuid, base_domain: &str) -> String {
 }
 
 /// The Traefik dynamic-config filename for a sandbox's route. Keyed by
-/// `service_id` for the same reason as `preview_hostname` — the default
-/// slug-derived filename would let a sandbox clobber an unrelated service's
-/// routing file.
+/// `service_id` for the same reason as `preview_hostname`: slugs are not
+/// unique across projects.
 fn sandbox_traefik_config_name(service_id: Uuid) -> String {
     format!("sbx-{}", &service_id.to_string()[..8])
 }
